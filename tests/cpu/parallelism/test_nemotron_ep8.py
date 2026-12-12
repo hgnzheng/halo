@@ -415,6 +415,15 @@ def test_receive_plan_handles_nonlocal_slots_and_padded_stride(monkeypatch):
         assert torch.equal(a, b)
     assert torch.equal(ordered, x[ref.token_indices])
 
+    class MismatchedCount(_HostModule):
+        def launch(self, name, blocks, threads, args, *, cooperative=False):
+            super().launch(name, blocks, threads, args, cooperative=cooperative)
+            args[7][-1] = 0
+
+    monkeypatch.setattr(nemotron_experts, "warmed", lambda *_: MismatchedCount())
+    with pytest.raises(RuntimeError, match=nemotron_experts.RECEIVE_COUNTS_DISAGREE):
+        nemotron_experts.receive_plan(x, ids, 16, counts)
+
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

@@ -5,7 +5,7 @@ import torch
 from halo.kernels.cuda_nvrtc.runtime import warmed
 
 
-def projection(p, w, b, dt, ids, y, delta, limits):
+def projection(p, w, b, dt, ids, delta, limits):
     module = warmed("mamba", p)
     if (
         module is None
@@ -20,16 +20,17 @@ def projection(p, w, b, dt, ids, y, delta, limits):
         or (ids is not None and (ids.dtype != torch.int32 or ids.shape != p.shape[:2] or not ids.is_contiguous()))
     ):
         return None
+    x, key, query = (p.new_empty(*p.shape[:2], width) for width in (4096, 1024, 1024))
     module.launch(
         "conv",
         p.size(0) * p.size(1) * 25,
         256,
-        (p, w, b, dt, ids, y, delta, p.size(1), int(dt.dtype == torch.float32), *map(float, limits)),
+        (p, w, b, dt, ids, x, key, query, delta, p.size(1), int(dt.dtype == torch.float32), *map(float, limits)),
     )
-    return module
+    return module, x, key, query
 
 
-def projection_grad(module, p, w, b, dt, ids, dy, dg, ds, limits):
+def projection_grad(module, p, w, b, dt, ids, dx, dk, dq, dg, ds, limits):
     batch, length, _ = p.shape
     tiles = (length + 15) // 16
     dp = torch.empty_like(p)
@@ -44,7 +45,9 @@ def projection_grad(module, p, w, b, dt, ids, dy, dg, ds, limits):
             b,
             dt,
             ids,
-            dy.contiguous(),
+            dx.contiguous(),
+            dk.contiguous(),
+            dq.contiguous(),
             dg.contiguous(),
             ds.contiguous(),
             dp,
@@ -55,5 +58,6 @@ def projection_grad(module, p, w, b, dt, ids, dy, dg, ds, limits):
             *map(float, limits),
         ),
     )
-    dw, db, ddt = parts.sum(0).split((24576, 6144, 64))
-    return dp, dw.view(4, -1).T.contiguous().to(w.dtype), db.to(b.dtype), ddt.bfloat16().to(dt.dtype), None, None
+    # All three gradients round once to BF16, including a time bias stored in FP32.
+    dw, db, ddt = parts.sum(0).bfloat16().split((24576, 6144, 64))
+    return dp, dw.view(4, -1).T.contiguous(), db, ddt.to(dt.dtype), None, None

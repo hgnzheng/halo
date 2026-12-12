@@ -60,15 +60,23 @@ INLINE float delta(float dt, float bias, float low, float high, const float* gra
     return read(pack(g * e / (1.f + e)));
 }
 
+// Give the scan contiguous X, B and C planes. A block never crosses a plane boundary.
+template <typename T>
+INLINE T* scan_channel(T* x, T* b, T* c, I row, int ch) {
+    if (ch < 4096) return x + row*4096 + ch;
+    if (ch < 5120) return b + row*1024 + (ch-4096);
+    return c + row*1024 + (ch-5120);
+}
+
 // Reverse scan of the halo of three future positions. A run boundary clears all delayed gradients.
-INLINE void channel_grad(const BF* p, const BF* w, BF b, const int* ids, const BF* dy,
+INLINE void channel_grad(const BF* p, const BF* w, BF b, const int* ids, const BF* dy, int pitch,
                          BF* dp, float* sums, int length, int first, int last) {
     float delay[3] = {}, acc[5] = {};
     for (int t = (last+3 < length ? last+3 : length)-1; t>=first; --t) {
         I r = I(t)*stride;
         float taps[4];
         float a = pre(p+r,w,b,ids ? ids+t : nullptr,t,taps);
-        float g = dsilu(a,read(dy[I(t)*channels]));
+        float g = dsilu(a,read(dy[I(t)*pitch]));
         if (ids && t+1 < length && ids[t]!=ids[t+1]) delay[0]=delay[1]=delay[2]=0;
         if (t<last) {
             float dx = g*read(w[3]);
@@ -90,13 +98,14 @@ INLINE float rms_grad(float gn,float v,float inv,float dot) {
 
 #ifdef __CUDACC__
 extern "C" __global__ void conv(const BF* p, const BF* w, const BF* bias, const void* dt,
-                               const int* ids, BF* y, float* step, int length, int fp, float lo, float hi) {
+                               const int* ids, BF* x, BF* key, BF* query, float* step,
+                               int length, int fp, float lo, float hi) {
     I row = blockIdx.x / 25;
     int c = blockIdx.x % 25 * 256 + threadIdx.x;
     if (c<channels) {
         float taps[4];
         float v = pre(p+row*stride+4096+c,w+c*4,bias[c],ids ? ids+row : nullptr,row%length,taps);
-        y[row*channels+c]=pack(silu(v));
+        *scan_channel(x,key,query,row,c)=pack(silu(v));
     } else if (c<channels+64) {
         int h = c-channels;
         step[row*64+h] = delta(read(p[row*stride+10240+h]),weight(dt,h,fp),lo,hi,nullptr);
@@ -104,15 +113,16 @@ extern "C" __global__ void conv(const BF* p, const BF* w, const BF* bias, const 
 }
 
 extern "C" __global__ void conv_grad(const BF* p, const BF* w, const BF* bias, const void* dt,
-    const int* ids, const BF* dy, const BF* dg, const float* ds, BF* dp, float* sums, int length,
-    int tiles, int fp, float lo, float hi) {
+    const int* ids, const BF* dx, const BF* dk, const BF* dq, const BF* dg, const float* ds,
+    BF* dp, float* sums, int length, int tiles, int fp, float lo, float hi) {
     int tile = blockIdx.x / 49, c = blockIdx.x % 49 * 128 + threadIdx.x;
     I base = I(tile / tiles)*length;
     int first = tile % tiles * chunk, last = min(first+chunk,length);
     float* partial = sums + I(tile)*30784;
     if (c<channels) {
         I off = base*stride+4096+c;
-        channel_grad(p+off,w+4*c,bias[c],ids ? ids+base : nullptr,dy+base*channels+c,
+        const BF* dy = scan_channel(dx,dk,dq,base,c);
+        channel_grad(p+off,w+4*c,bias[c],ids ? ids+base : nullptr,dy,c<4096 ? 4096 : 1024,
                      dp+off,partial+c,length,first,last);
         if (c<4096)
             for (I r=base+first; r<base+last; ++r) dp[r*stride+c] = dg[r*4096+c];

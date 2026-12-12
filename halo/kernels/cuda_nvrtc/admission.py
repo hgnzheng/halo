@@ -55,7 +55,7 @@ def check_moe(module):
         )
         order = assignment.flatten().remainder(129).argsort(stable=True)[:55]
         ok &= (slots == order).all() & (rows == order // 6).all() & (groups == assignment.flatten()[order]).all()
-        ok &= (ordered == x[order // 6]).all() & (ends[-1] == 55)
+        ok &= (ordered == x[order // 6]).all() & (ends[-2] == 55) & (ends[-1] == 1)
         gates = x.new_full((55,), 0.5)
         module.launch("combine", 2, 256, (ordered, gates, inv, y, 55, 11, 6, 32, 0))
         de, dw = torch.empty_like(ordered), scores.new_zeros(66)
@@ -76,8 +76,9 @@ def check_mamba(module):
     p = gate.new_zeros((2, 10304))
     p[:, 4096:10240] = 1
     taps, bias, dt = gate.new_ones((6144, 4)), gate.new_zeros(6144), x.new_zeros(64)
-    out, step = gate.new_empty((2, 6144)), x.new_empty((2, 64))
-    module.launch("conv", 50, 256, (p, taps, bias, dt, None, out, step, 2, 1, 0.0, 10.0))
+    planes = tuple(gate.new_empty((2, width)) for width in (4096, 1024, 1024))
+    step = x.new_empty((2, 64))
+    module.launch("conv", 50, 256, (p, taps, bias, dt, None, *planes, step, 2, 1, 0.0, 10.0))
     dp, sums = torch.empty_like(p), x.new_empty(30784)
     module.launch(
         "conv_grad",
@@ -89,7 +90,7 @@ def check_mamba(module):
             bias,
             dt,
             None,
-            torch.ones_like(out),
+            *(torch.ones_like(plane) for plane in planes),
             gate.new_ones((2, 4096)),
             torch.ones_like(step),
             dp,
@@ -104,7 +105,7 @@ def check_mamba(module):
     ref = torch.arange(1, 3, device=x.device).float()[:, None]
     s = ref.sigmoid()
     grad = s * (1 + ref * (1 - s))
-    ok &= (out == (ref * s).bfloat16()).all() & (step == 0.69140625).all()
+    ok &= (torch.cat(planes, dim=1) == (ref * s).bfloat16()).all() & (step == 0.69140625).all()
     ok &= (dp[:, :4096] == 1).all() & (dp[:, 10240:] == 0.5).all()
     ok &= (dp[:, 4096:10240] == grad.flip(0).cumsum(0).flip(0).bfloat16()).all()
     ok &= ((sums[24576:30720] - grad.sum()).abs() < 1.0e-5).all() & (sums[30720:] == 1).all()

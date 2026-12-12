@@ -97,7 +97,7 @@ extern "C" __global__ void select_top6(const float* scores, const float* bias, I
 extern "C" __global__ void route(const float* scores, const float* bias, I* ids, float* gates,
     const BF* x, BF* sorted, int* hist, int* offsets, int* inverse, int* slots,
     int rows, int k, int experts, int width, int pitch, int live, I* tokens, I* groups) {
-    __shared__ int count[256], per_warp[8][256], sums[256];
+    __shared__ int count[256], per_warp[8][256], sums[8];
     const int t = threadIdx.x, w = t / 32, lane = t % 32, b = blockIdx.x;
     int start = I(rows)*b/gridDim.x, end = I(rows)*(b+1)/gridDim.x;
     count[t] = 0;
@@ -115,29 +115,33 @@ extern "C" __global__ void route(const float* scores, const float* bias, I* ids,
         }
     }
     __syncthreads();
-    hist[b*256 + t] = count[t];
+    if (t < experts) hist[b*256+t] = count[t];
     cooperative_groups::this_grid().sync();
 
     // Coalesced across experts. Each block also needs the number of its own predecessors.
     int total = 0, prior = 0;
-    for (int j = 0; j < gridDim.x; ++j) {
-        int n = hist[j*256+t];
-        if (j < b) prior += n;
-        total += n;
+    if (t < experts) {
+        for (int j = 0; j < gridDim.x; ++j) {
+            int n = hist[j*256+t];
+            if (j < b) prior += n;
+            total += n;
+        }
     }
-    sums[t] = total;
+    // Scan expert counts within each warp, then add the preceding warps' totals.
+    int prefix = total;
+    #pragma unroll
+    for (int d=1; d<32; d<<=1) {
+        int left = __shfl_up_sync(warp_mask, prefix, d);
+        if (lane >= d) prefix += left;
+    }
+    if (lane == 31) sums[w] = prefix;
     __syncthreads();
-    for (int s = 1; s < 256; s <<= 1) {
-        int v = t >= s ? sums[t-s] : 0;
-        __syncthreads();
-        sums[t] += v;
-        __syncthreads();
-    }
-    count[t] = sums[t] - total + prior;
+    prefix += __reduce_add_sync(warp_mask, lane < w ? sums[lane] : 0);
+    count[t] = prefix - total + prior;
     if (b == 0) {
-        // DeepEP expects cumulative ends. The local API returns exclusive offsets.
-        if (t < experts) offsets[t] = tokens ? sums[t] : sums[t] - total;
-        if (t == 255) offsets[experts] = sums[t];
+        // DeepEP needs cumulative ends and the allocation check. Local offsets end with the total.
+        if (t < experts) offsets[t] = tokens ? prefix : prefix - total;
+        if (t == 255) offsets[experts] = tokens ? int(prefix == live) : prefix;
     }
     // Warp votes rank equal IDs in lane order. Prefix across warps preserves input order.
     for (int base = start*k; base < end*k; base += 256) {

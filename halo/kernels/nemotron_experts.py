@@ -67,7 +67,7 @@ def receive_plan(x, ids, experts, counts):
         ),
         cooperative=True,
     )
-    torch._assert_async(ends[-1] == live, RECEIVE_COUNTS_DISAGREE)
+    torch._assert_async(ends[-1], RECEIVE_COUNTS_DISAGREE)
     return RoutingSortPlan(tokens, order, groups, ends[:-1], inverse), ordered
 
 

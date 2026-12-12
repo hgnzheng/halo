@@ -128,21 +128,23 @@ class ProjectionConv(torch.autograd.Function):
     @staticmethod
     def forward(ctx, source, weight, bias, dt_bias, ids, limits, linear=None):
         batch, length, _ = source.shape
-        xbc = source.new_empty((batch, length, 6144))
         delta = source.new_empty((batch, length, 64), dtype=torch.float32)
         ctx.cuda_module = None
         if linear is None:
             projected = source
-            ctx.cuda_module = projection(projected, weight, bias, dt_bias, ids, xbc, delta, limits)
-            if ctx.cuda_module is not None:
+            result = projection(projected, weight, bias, dt_bias, ids, delta, limits)
+            if result is not None:
+                ctx.cuda_module, x, key, query = result
                 ctx.save_for_backward(projected, weight, bias, dt_bias, ids)
                 ctx.limits = limits
-                return projected[..., :4096], xbc, delta
+                return projected[..., :4096], x, key, query, delta
+            xbc = source.new_empty((batch, length, 6144))
             _split_conv[(49, triton.cdiv(length, 8), batch)](
                 projected, weight, bias, dt_bias, ids, xbc, delta, length, *limits, 128, 8
             )
         else:
             projected = source.new_empty((batch, length, 10304))
+            xbc = source.new_empty((batch, length, 6144))
             _project_conv[(triton.cdiv(length, 61), 161, batch)](
                 source,
                 linear,
@@ -162,18 +164,19 @@ class ProjectionConv(torch.autograd.Function):
             )
         ctx.save_for_backward(projected, weight, bias, dt_bias, ids, linear, source if linear is not None else None)
         ctx.limits = limits
-        return projected[..., :4096], xbc, delta
+        return projected[..., :4096], *xbc.split((4096, 1024, 1024), dim=-1), delta
 
     @staticmethod
     @once_differentiable
-    def backward(ctx, dgate, dxbc, ddelta):
+    def backward(ctx, dgate, dx, dk, dq, ddelta):
         if ctx.cuda_module is not None:
-            return projection_grad(ctx.cuda_module, *ctx.saved_tensors, dxbc, dgate, ddelta, ctx.limits)
+            return projection_grad(ctx.cuda_module, *ctx.saved_tensors, dx, dk, dq, dgate, ddelta, ctx.limits)
         from causal_conv1d.cpp_functions import (  # noqa: PLC0415
             causal_conv1d_bwd_function,
         )
 
         p, w, b, dt_bias, ids, linear, source = ctx.saved_tensors
+        dxbc = torch.cat((dx, dk, dq), dim=-1)
         dp = torch.empty_like(p)
         dp[..., :4096].copy_(dgate)
         # Write the channel-last adjoint directly into the projection gradient.
@@ -309,12 +312,10 @@ def _mamba(x, win, wc, bc, bias, log_a, d, norm, wout, *tail):
         and win.is_contiguous()
         and x.is_contiguous()
     ):
-        gate, conv, dt = ProjectionConv.apply(x, wc.squeeze(1), bc, bias, ids, limits, win)
-        v, k, q = conv.split((4096, 1024, 1024), dim=-1)
+        gate, v, k, q, dt = ProjectionConv.apply(x, wc.squeeze(1), bc, bias, ids, limits, win)
     else:
         p = torch.nn.functional.linear(x, win)
-        gate, conv, dt = ProjectionConv.apply(p, wc.squeeze(1), bc, bias, ids, limits)
-        v, k, q = conv.split((4096, 1024, 1024), dim=-1)
+        gate, v, k, q, dt = ProjectionConv.apply(p, wc.squeeze(1), bc, bias, ids, limits)
     with torch.autocast("cuda", enabled=False):
         # Keep the boundary state in the graph pool. It belongs to this layer until backward.
         y = GroupedSSD.apply(
@@ -374,11 +375,8 @@ def mixer_forward(mixer, hidden, ids, slot):
         ids,
         mixer.time_step_limit,
     )
-    if packed:
-        gate, x, b, c, delta = PackedConv.apply(*operands)
-    else:
-        gate, xbc, delta = ProjectionConv.apply(*operands)
-        x, b, c = xbc.split([4096, 1024, 1024], -1)
+    op = PackedConv if packed else ProjectionConv
+    gate, x, b, c, delta = op.apply(*operands)
     with torch.autocast(hidden.device.type, enabled=False):
         y = tiled_chunk_scan(
             x.view(batch, length, 64, 64),

@@ -10,7 +10,8 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from halo.kernels.cuda_nvrtc import admission, moe, runtime
+from halo.kernels.cuda_nvrtc import admission, mamba, moe, runtime
+from halo.kernels.nemotron_mamba import ProjectionConv
 
 _SOURCE = r"""
 #include "moe.cu"
@@ -33,9 +34,14 @@ extern "C" void causal(const BF* x, const BF* w, const BF* b, const int* ids, co
             y[r*channels+c]=pack(silu(a));
         }
         for(int j=0;j<length;j+=chunk)
-            channel_grad(x+c,w+c*4,b[c],ids,dy+c,dx+c,sums+(j/chunk)*5*channels+c,
+            channel_grad(x+c,w+c*4,b[c],ids,dy+c,channels,dx+c,sums+(j/chunk)*5*channels+c,
                          length,j,j+chunk<length?j+chunk:length);
     }
+}
+extern "C" void deinterleave(const BF* input, BF* x, BF* key, BF* query, int rows) {
+    for(int r=0; r<rows; r++)
+        for(int c=0; c<channels; c++)
+            *scan_channel(x,key,query,r,c)=input[r*channels+c];
 }
 extern "C" void rms(const float* x,const BF* z,const float* w,const BF* dy,BF* y,float* dx,BF* dz,float* dw) {
     float v[512], sum=0, dot=0;
@@ -170,6 +176,42 @@ def test_convolution_boundaries_and_gradient(host):
     torch.testing.assert_close(partial.sum(0)[:, :width], torch.cat((dw.T, db[None])), atol=5e-6, rtol=3e-6)
 
 
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_scan_planes(host, monkeypatch, dtype):
+    generator = torch.Generator().manual_seed(472)
+    projection = torch.randn(2, 17, 10304, generator=generator, dtype=torch.bfloat16, requires_grad=True)
+    weight, bias = (projection.new_empty(shape, requires_grad=True) for shape in ((6144, 4), (6144,)))
+    dt = torch.zeros(64, dtype=dtype, requires_grad=True)
+    values = torch.randn(2, 17, 6144, generator=generator, dtype=torch.bfloat16)
+    partials = torch.randn(4, 30784, generator=generator)
+
+    class Scan:
+        def launch(self, name, blocks, threads, args):
+            if name == "conv":
+                assert (blocks, threads) == (34 * 25, 256)
+                x, key, query, delta = args[5:9]
+                host("deinterleave", values, x, key, query, 34)
+                delta.zero_()
+            else:
+                assert (name, blocks, threads) == ("conv_grad", 4 * 49, 128)
+                dx, dk, dq, dg, ds, dp, sums = args[5:12]
+                assert all(t.is_contiguous() for t in (dx, dk, dq))
+                dp.copy_(torch.cat((dg, dx, dk, dq, ds), dim=-1))
+                sums.copy_(partials)
+
+    monkeypatch.setattr(mamba, "warmed", lambda *_: Scan())
+    params = (projection, weight, bias, dt)
+    outputs = ProjectionConv.apply(*params, None, (0.0, 10.0))
+    for plane, expected in zip(outputs[1:4], values.split((4096, 1024, 1024), -1), strict=True):
+        assert plane.is_contiguous() and torch.equal(plane, expected)
+    grads = [torch.randn(*t.shape, generator=generator, dtype=t.dtype) for t in outputs]
+    dp, dw, db, ddt = torch.autograd.grad(outputs, params, grads)
+    assert torch.equal(dp, torch.cat(grads, dim=-1).bfloat16())
+    w, b, t = partials.sum(0).split((24576, 6144, 64))
+    assert torch.equal(dw, w.view(4, -1).T.bfloat16()) and torch.equal(db, b.bfloat16())
+    assert torch.equal(ddt, t.bfloat16().to(dtype))
+
+
 def test_gated_rms(host):
     torch.manual_seed(37)
     x, w = (torch.randn(512, requires_grad=True) for _ in range(2))
@@ -247,7 +289,7 @@ class _HostModule:
                 offsets[1:].copy_(ends)
             else:
                 offsets[:-1].copy_(ends)
-                offsets[-1] = ends[-1]
+                offsets[-1] = ends[-1] == live
                 inverse.copy_(inverse.sort(1).values)
                 tokens.copy_(ordered // k)
                 groups.copy_(flat[ordered])
