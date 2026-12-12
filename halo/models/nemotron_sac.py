@@ -201,18 +201,20 @@ class AttentionTimer(TorchDispatchMode):
         return func(*args, **kwargs)
 
 
-def operator_checkpoint(original, layer, kind, selected, shape, graph=None):
+def fits_activation_budget(hidden, shape):
+    """Packing may change the layout. Every partial scan chunk still needs a full boundary state."""
+    if not isinstance(hidden, torch.Tensor) or hidden.ndim != 3:
+        return False
+    batch, length = hidden.shape[:2]
+    return 0 < batch * length <= math.prod(shape) and batch * math.ceil(length / CHUNK) <= shape[0] * math.ceil(
+        shape[1] / CHUNK
+    )
+
+
+def operator_checkpoint(original, layer, kind, selected, batch, graph=None):
     @wraps(original)
     def wrapped(function, *args, **kwargs):
-        hidden = args[0] if args else kwargs.get("hidden_states")
-        if not isinstance(hidden, torch.Tensor) or hidden.ndim != 3:
-            return original(function, *args, **kwargs)
-        # Packing can change the layout. Partial scan chunks still need a full boundary state.
-        batch, length = hidden.shape[:2]
-        if (batch, length) != shape and (
-            not 0 < batch * length <= math.prod(shape)
-            or batch * math.ceil(length / CHUNK) > shape[0] * math.ceil(shape[1] / CHUNK)
-        ):
+        if not batch.allows(layer, args[0] if args else kwargs.get("hidden_states")):
             return original(function, *args, **kwargs)
         layer._nemotron_sac_calls = getattr(layer, "_nemotron_sac_calls", 0) + 1
         if selected == 4:

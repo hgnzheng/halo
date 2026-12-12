@@ -9,6 +9,7 @@ from torch.nn import functional as F
 
 from halo.callbacks import nemotron_checkpointing
 from halo.callbacks.nemotron_checkpointing import (
+    ActivationBatch,
     NemotronCheckpointing,
     activation_budget,
     admit_fp8,
@@ -141,6 +142,8 @@ def test_retained_expert_admission(monkeypatch, shape):
         try:
             assert scan_shape(shape)
             policy.original[layer] = lambda fn, x: fn(x)
+            start = SimpleNamespace(elapsed_time=lambda end: 1)
+            policy.samples[0] = (0, start, None, {})
             policy.steps = 2
             policy.on_step_end(None, None, None)
             assert policy.latency is enabled
@@ -150,6 +153,61 @@ def test_retained_expert_admission(monkeypatch, shape):
         finally:
             policy.on_train_end(None, None, None)
         assert layer.mixer._latency_tokens == 0
+
+
+@pytest.mark.parametrize("complete", [False, True])
+def test_long_sequence_state_budget(monkeypatch, complete):
+    shape = (1, 32768)
+    policy = NemotronCheckpointing(shape)
+    caps = SimpleNamespace(portable=True, hopper=False, native_ep=True)
+    monkeypatch.setattr(nemotron_checkpointing, "device_caps", lambda: caps)
+    monkeypatch.setattr(
+        nemotron_checkpointing, "memory_snapshot", lambda: nemotron_checkpointing.Memory(80 * GIB, 80 * GIB)
+    )
+    monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda: 70 * GIB)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    policy.on_train_begin(None, None, None)
+    assert policy.profile and not small_shape(shape)
+    layer = torch.nn.Module()
+    layer.block_type = "mamba"
+    layer.config = SimpleNamespace(hidden_size=2688)
+    layer.mixer = SimpleNamespace(
+        in_proj=SimpleNamespace(out_features=10304),
+        out_proj=SimpleNamespace(in_features=4096),
+        num_heads=64,
+        head_dim=64,
+        ssm_state_size=128,
+    )
+    policy.original[layer] = lambda fn, x: fn(x)
+    if complete:
+        event = SimpleNamespace(elapsed_time=lambda end: end)
+        policy.samples[0] = (2 * GIB, event, 1, {"state": [(event, 0.25)]})
+    policy.steps = 2
+    policy.on_step_end(None, None, None)
+    assert policy.modes == ((3,) if complete else (0,))
+    assert not policy.graphs
+    monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda: 72 * GIB)
+    policy.steps = 3
+    policy.on_step_end(None, None, None)
+    assert policy.modes == (0,) and policy.budget == 0
+    policy.on_train_end(None, None, None)
+
+
+def test_one_batch_veto_controls_every_block(monkeypatch):
+    first, second = object(), object()
+    batch = ActivationBatch(first, (2, 128))
+    calls = []
+
+    def minimum(values):
+        calls.append(values)
+        return [0] if len(calls) == 1 else values
+
+    monkeypatch.setattr(nemotron_checkpointing, "rank_min", minimum)
+    for shape, expected in (((2, 128), False), ((1, 256), True), ((3, 80), False), ((2, 129), False)):
+        hidden = torch.zeros(*shape, 1)
+        assert batch.allows(first, hidden) is expected
+        assert batch.allows(second, hidden) is expected
+    assert calls == [[1], [1], [0], [0]]
 
 
 def test_scan_admission_uses_training_shape():
@@ -198,7 +256,9 @@ def test_attention_stages_live_weights_and_releases_results():
     graph = SimpleNamespace(run=run, pending=None)
     for index, proj in enumerate(projections):
         install_projection(proj, projections, index)
-    checkpoint = operator_checkpoint(lambda *_: pytest.fail("unexpected replay"), layer, "attention", 4, (1, 3), graph)
+    checkpoint = operator_checkpoint(
+        lambda *_: pytest.fail("unexpected replay"), layer, "attention", 4, ActivationBatch(layer, (1, 3)), graph
+    )
     x = torch.randn(1, 3, 5, requires_grad=True)
     for _ in range(2):
         with torch.no_grad():

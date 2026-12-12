@@ -31,6 +31,7 @@ from halo.models.gradient_checkpointing_plan import plan_layers
 from halo.models.mem_budget_planner import choose_modes, hybrid_modes
 from halo.models.nemotron_sac import (
     AttentionTimer,
+    fits_activation_budget,
     install_attention,
     install_norm,
     install_projection,
@@ -188,6 +189,20 @@ class NemotronKernelWarmup(TrainerCallback):
                 warm_state_pass(device)
 
 
+class ActivationBatch:
+    """Agree once per decoder forward. Every block sees the same row layout."""
+
+    def __init__(self, first, shape):
+        self.first = first
+        self.shape = shape
+        self.admitted = False
+
+    def allows(self, layer, hidden):
+        if layer is self.first:
+            self.admitted = bool(rank_min([int(fits_activation_budget(hidden, self.shape))])[0])
+        return self.admitted
+
+
 class NemotronCheckpointing(TrainerCallback):
     def __init__(self, shape):
         self.shape = shape
@@ -224,12 +239,9 @@ class NemotronCheckpointing(TrainerCallback):
         aligned = (
             len(self.shape) == 2 and all(type(n) is int and n > 0 for n in self.shape) and self.shape[1] % CHUNK == 0
         )
-        # The scan has its own kernel bounds. A larger device can still retain complete blocks.
-        profile = (
-            aligned
-            and caps.portable
-            and graph_charge("mamba", math.prod(self.shape)) <= memory_snapshot().ceiling // 32
-        )
+        # Only graph capture needs a private pool. Eager caches use the
+        # measured post-optimizer allowance, even for long sequences.
+        profile = aligned and caps.portable
         self.hopper, self.native, self.profile = rank_min([int(caps.hopper), int(caps.native_ep), int(profile)])
         if (packed or gated) and torch.cuda.is_available() and self.hopper:
             warm_mamba(torch.device("cuda"), packed=packed, gated=gated)
@@ -237,7 +249,7 @@ class NemotronCheckpointing(TrainerCallback):
     def on_step_begin(self, args, state, control, model=None, **kwargs):
         if not self.hybrid and not self.profile:
             return
-        if self.shape_token is None:
+        if self.shape_token is None and self.steps < 2:
             self.shape_token = training_shape.set(self.shape)
         for graph in self.graphs.values():
             graph.ready = True
@@ -246,7 +258,15 @@ class NemotronCheckpointing(TrainerCallback):
             return
         layers = plan_layers(model)
         kinds = [KINDS.get(getattr(layer, "block_type", None)) for layer in layers]
-        checkpointed = bool(layers) and all(kinds) and all(layer.gradient_checkpointing for layer in layers)
+        checkpointed = (
+            bool(layers)
+            and all(kinds)
+            and all(
+                layer.gradient_checkpointing
+                and getattr(getattr(layer, "_gradient_checkpointing_func", None), "_ep_scoped", False)
+                for layer in layers
+            )
+        )
         if not rank_min([int(checkpointed)])[0]:
             logger.warning("Nemotron SAC could not instrument decoder blocks: %s", Counter(kinds))
             return
@@ -259,7 +279,6 @@ class NemotronCheckpointing(TrainerCallback):
                 and cfg.n_routed_experts == 128
                 and cfg.num_experts_per_tok == 6
                 and all(isinstance(n, int) and n > 0 for n in self.shape)
-                and all(getattr(layer._gradient_checkpointing_func, "_ep_scoped", False) for layer in layers)
                 and device_caps().portable
             )
             if not rank_min([int(eligible)])[0]:
@@ -304,6 +323,11 @@ class NemotronCheckpointing(TrainerCallback):
                 scope = active_recompute_scope()
                 if scope is None or not scope.is_recompute:
                     return function(*inputs, **options)
+                hidden = inputs[0] if inputs else options.get("hidden_states")
+                if not fits_activation_budget(hidden, self.shape) or math.prod(hidden.shape[:2]) != math.prod(
+                    self.shape
+                ):
+                    return function(*inputs, **options)
                 start = torch.cuda.Event(enable_timing=True)
                 end = torch.cuda.Event(enable_timing=True)
                 before = torch.cuda.memory_allocated()
@@ -341,7 +365,7 @@ class NemotronCheckpointing(TrainerCallback):
             peak_reserved=torch.cuda.max_memory_reserved() if self.hybrid else 0,
         )
         if self.steps == 2:
-            if self.hybrid and len(self.samples) != len(self.original):
+            if len(self.samples) != len(self.original):
                 headroom = 0
             self.budget, ceiling = rank_min([headroom, memory.ceiling])
             if self.hopper and self.native and not self.hybrid and env_flag("HALO_NEMOTRON_LOW_LATENCY"):
@@ -376,11 +400,12 @@ class NemotronCheckpointing(TrainerCallback):
                 us, projection, norm, state, up, down, attention = times[i * len(names) : (i + 1) * len(names)]
                 kind = KINDS[layer.block_type]
                 choices = prices(layer, kind, self.shape, sizes[i])
-                if kind == "mamba" and not self.hopper:
-                    # State reuse belongs to the Hopper scan. The framework path can retain the whole block.
+                if kind == "mamba" and not state:
+                    # Only the tiled scan reports this event. Require it on every rank.
                     choices.pop(3, None)
+                # A stored boundary state avoids a second scan in backward too.
                 savings = {
-                    "mamba": (0, projection, projection + norm, projection + norm + state, us),
+                    "mamba": (0, projection, projection + norm, projection + norm + 2 * state, us + state),
                     "attention": (0, projection, attention, 0, us),
                     "expert": (0, 1, 1 + up, 1 + up + down, us + 1),
                 }[kind]
@@ -400,8 +425,8 @@ class NemotronCheckpointing(TrainerCallback):
                 headroom = rank_min([headroom])[0]
             if headroom > 0 or not self.budget:
                 return
-            # A peer reached the safety reserve. Drop all optional caches under the hybrid policy.
-            self.budget = 0 if self.hybrid else self.budget // 2
+            # A peer reached the safety reserve. Drop all optional caches on every rank.
+            self.budget = 0
         # Set aside graph memory before filling the budget with partial checkpoint caches.
         blocks = (
             self.hopper
@@ -414,8 +439,6 @@ class NemotronCheckpointing(TrainerCallback):
         if self.hybrid:
             kinds = [KINDS[layer.block_type] for layer in self.original]
             self.modes = hybrid_modes(self.shape, kinds, self.options, self.budget)
-            if not agree_across_ranks(self.modes):
-                raise RuntimeError("Nemotron memory planner selected different checkpoint modes across ranks")
         else:
             self.modes = choose_modes(self.options, self.budget - reserve)
         self.graphs.clear()
@@ -424,12 +447,21 @@ class NemotronCheckpointing(TrainerCallback):
         if blocks:
             self.modes, indices = select_graphs(kinds, self.modes, self.options, self.budget, tokens)
             self.graphs = {i: BlockGraph(self.shape) for i in indices}
+        if not agree_across_ranks((self.modes, tuple(self.graphs))):
+            raise RuntimeError("Nemotron checkpoint or graph plans differ across ranks")
         logger.info("Nemotron training graph plan %s", Counter(kinds[i] for i in self.graphs))
+        batch = ActivationBatch(next(iter(self.original)), self.shape)
+        if not self.budget and self.shape_token is not None:
+            training_shape.reset(self.shape_token)
+            self.shape_token = None
+            clear_graphs()
         for i, ((layer, original), selected) in enumerate(zip(self.original.items(), self.modes, strict=True)):
             if kinds[i] == "expert":
                 layer.mixer._latency_tokens = tokens if self.latency and selected == 4 else 0
-            layer._gradient_checkpointing_func = operator_checkpoint(
-                original, layer, KINDS[layer.block_type], selected, self.shape, self.graphs.get(i)
+            layer._gradient_checkpointing_func = (
+                operator_checkpoint(original, layer, kinds[i], selected, batch, self.graphs.get(i))
+                if self.budget
+                else original
             )
         logger.info("Nemotron SAC shape=%s budget=%d modes=%s", self.shape, self.budget, self.modes)
 
