@@ -264,7 +264,11 @@ def test_static_budget_preserves_reserve(batch, seq):
         assert plan.replay_ep == (minimum <= limit)
         if not plan.replay_ep:
             assert plan.retained == plan.expert_bytes == plan.head_bytes == 0
-            assert plan.projected_bytes == fixed + 30 * t * 2816 * 2
+            assert 0 < plan.uncached_layers <= 30
+            delta = t * (58368 - 2816 * 2)
+            assert plan.projected_bytes == minimum - plan.uncached_layers * delta
+            assert plan.projected_bytes + delta > limit
+            assert plan.projected_bytes <= limit or plan.uncached_layers == 30
             continue
         assert plan.projected_bytes <= limit
         assert 8 * t * 14080 <= plan.expert_bytes <= 16 * t * 14080

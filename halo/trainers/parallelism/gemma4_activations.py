@@ -8,6 +8,7 @@ from functools import partial
 
 import torch
 from torch.utils.checkpoint import checkpoint
+from transformers import TrainerCallback
 
 from halo.distributed.expert_parallel.deepep.capacity import capacity_scope, training_token_bound
 from halo.env import env_flag, env_str
@@ -15,7 +16,7 @@ from halo.kernels.gemma4_graph import GRAPH_BUDGET, DenseGraphPool
 from halo.kernels.lowp.gemma4_expert_fp8 import static_expert_bytes
 from halo.models.gradient_checkpointing import scoped_checkpoint_func
 from halo.models.introspection.module_tree import backbone_with_layers, decoder_layers
-from halo.runtime.consensus import rank_min
+from halo.runtime.consensus import agree_across_ranks, rank_min
 from halo.runtime.device_caps import memory_snapshot
 from halo.runtime.ranks import get_global_world_size, is_global_main_process
 
@@ -30,9 +31,15 @@ class ActivationPlan:
     retained: int
     projected_bytes: int
     expert_bytes: int
-    replay_ep: bool = True
+    uncached_layers: int = 0
     head_bytes: int = 0
     static_tokens: int = 0
+    replay_delta: int = 0
+
+    @property
+    def replay_ep(self):
+        """Whether all checkpointed layers reuse their original exchanges."""
+        return self.uncached_layers == 0
 
 
 def activation_plan(batch, length, available, *, fp8=False, static=False, graphs=True, cache_head=True):
@@ -73,10 +80,13 @@ def activation_plan(batch, length, available, *, fp8=False, static=False, graphs
         saved = tokens * (120 << 10) + expert
     minimum = fixed + _LAYERS * replay
     if minimum > limit:
-        # Keep only the BF16 checkpoint inputs. All ranks rebuild the exchange
-        # on backward. The allocator decides whether this smaller plan fits.
-        inputs = tokens * _WIDTH * 2 * _LAYERS
-        return ActivationPlan(0, fixed + inputs, 0, replay_ep=False)
+        # Cache the last exchanges first so backward releases their handles
+        # before the first uncached layer dispatches again.
+        layer_input = tokens * _WIDTH * 2
+        baseline = fixed + _LAYERS * layer_input
+        extra = replay - layer_input
+        cached = max(0, limit - baseline) // extra
+        return ActivationPlan(0, baseline + cached * extra, 0, uncached_layers=_LAYERS - cached, replay_delta=extra)
     keep = min(_LAYERS, (limit - minimum) // (saved - replay))
     projected = minimum + keep * (saved - replay)
     head_bytes = 0
@@ -106,15 +116,51 @@ def _set_during(stack, owner, name, value):
     stack.callback(_restore_attribute, owner, name, previous)
 
 
+class _PartialReplay(TrainerCallback):
+    """Admit optional replay buffers only after the first uncached optimizer step."""
+
+    def __init__(self, layers, plan, replay, rebuild):
+        self.layers = layers
+        self.plan = plan
+        self.replay = replay
+        self.rebuild = rebuild
+        self.cached = None
+
+    def on_step_end(self, args, state, control, **kwargs):
+        if self.cached == 0:
+            return
+        ceiling = memory_snapshot().ceiling
+        spare = ceiling - ceiling // 32 - torch.cuda.max_memory_allocated()
+        if self.cached is None:
+            local = min(len(self.layers) - self.plan.uncached_layers, max(0, spare) // self.plan.replay_delta)
+        else:
+            local = self.cached if spare >= 0 else 0
+        count = rank_min([local])[0]
+        if count != self.cached:
+            self.cached = count
+            for index, layer in enumerate(self.layers):
+                layer._gradient_checkpointing_func = self.rebuild if index < len(self.layers) - count else self.replay
+            logger.info("Gemma cached exchanges in %d/%d checkpointed layers", count, len(self.layers))
+
+
 @contextmanager
-def decoder_retention(layers, plan, limit):
+def decoder_retention(layers, plan, limit, *, trainer=None):
     """Checkpoint a prefix inside FSDP hooks. Backward frees the retained suffix before it replays the prefix."""
-    replay = scoped_checkpoint_func(partial(checkpoint, use_reentrant=True), replay_ep=plan.replay_ep)
+    inner = partial(checkpoint, use_reentrant=True)
+    replay = scoped_checkpoint_func(inner)
+    rebuild = scoped_checkpoint_func(inner, replay_ep=False)
     with ExitStack() as stack:
+        uncached = plan.uncached_layers
+        if trainer is not None and 0 < uncached < len(layers):
+            callback = _PartialReplay(layers, plan, replay, rebuild)
+            trainer.add_callback(callback)
+            stack.callback(trainer.remove_callback, callback)
+            uncached = len(layers)
         for index, layer in enumerate(layers):
             retain = index >= len(layers) - plan.retained
             if not retain:
-                _set_during(stack, layer, "_gradient_checkpointing_func", replay)
+                func = rebuild if index < uncached else replay
+                _set_during(stack, layer, "_gradient_checkpointing_func", func)
             _set_during(stack, layer, "gradient_checkpointing", not retain)
             _set_during(stack, layer.experts, "_gemma_activation_budget", (plan.expert_bytes, limit))
             _set_during(stack, layer.experts, "_gemma_static_tokens", plan.static_tokens)
@@ -123,7 +169,7 @@ def decoder_retention(layers, plan, limit):
 
 @contextmanager
 def gemma_activation_budget(trainer):
-    """COLLECTIVE at train entry only. Every rank uses the smallest available allocator budget."""
+    """COLLECTIVE at train entry and between steps under partial replay. Each rank uses the minimum budget."""
     model = trainer.model
     ep = getattr(trainer, "_ep_config", None)
     if not (
@@ -181,24 +227,26 @@ def gemma_activation_budget(trainer):
         graphs=env_flag("HALO_OPT_GEMMA4_GRAPH", True),
         cache_head=env_flag("HALO_OPT_GEMMA4_CACHE_HEAD", True) and env_flag("HALO_OPT_GEMMA4_TILED_CE", True),
     )
+    if not agree_across_ranks(plan):
+        raise RuntimeError("Gemma activation plans differ across ranks")
     if is_global_main_process():
         logger.info(
             "Gemma EP8 %dx%d retains %d/%d decoder layers, projected %.2f GiB, allocator limit %.2f GiB, "
-            "expert replay=%s, head cache=%.2f GiB",
+            "uncached exchanges in at least %d layers, head cache=%.2f GiB",
             length,
             batch,
             plan.retained,
             len(layers),
             plan.projected_bytes / _GIB,
             limit / _GIB,
-            plan.replay_ep,
+            plan.uncached_layers,
             plan.head_bytes / _GIB,
         )
     torch.cuda.memory.set_per_process_memory_fraction(min(fraction, limit / total), device)
     try:
         with ExitStack() as stack:
             _set_during(stack, capacity_scope, "fixed_tokens", bound)
-            stack.enter_context(decoder_retention(layers, plan, limit))
+            stack.enter_context(decoder_retention(layers, plan, limit, trainer=trainer))
             _set_during(stack, model, "_gemma_head_budget", (plan.head_bytes, limit))
             pool = getattr(getattr(layers[0], "mlp", None), "_halo_graph_pool", None)
             if pool is not None:

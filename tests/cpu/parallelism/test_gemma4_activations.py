@@ -120,6 +120,33 @@ def test_reentrant_replay_gradient_and_restore(retained):
         torch.testing.assert_close(p.grad, ref, atol=0, rtol=0)
 
 
+@pytest.mark.parametrize("gib,cached", [(52, 0), (80, 11), (96, 20), (141, 30), (180, 30), (288, 30)])
+def test_partial_exchange_replay(gib, cached):
+    limit = gib * GIB * 9 // 10
+    plan = sac.activation_plan(1, 32768, limit)
+    assert 30 - plan.uncached_layers == cached
+    if cached:
+        assert plan.projected_bytes <= limit - limit // 32
+
+
+def test_partial_replay_limits_after_optimizer_step(monkeypatch):
+    layers = torch.nn.Sequential(*[_Layer() for _ in range(30)])
+    plan = sac.activation_plan(1, 32768, 72 * GIB)
+    trainer = SimpleNamespace(add_callback=Mock(), remove_callback=Mock())
+    monkeypatch.setattr(sac, "memory_snapshot", lambda: SimpleNamespace(ceiling=72 * GIB))
+    with sac.decoder_retention(layers, plan, 72 * GIB, trainer=trainer):
+        callback = trainer.add_callback.call_args.args[0]
+        assert all(layer._gradient_checkpointing_func is callback.rebuild for layer in layers)
+        for peak, cached in ((60, 6), (55, 6), (70, 0), (50, 0)):
+            monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda peak=peak: peak * GIB)
+            callback.on_step_end(None, None, None)
+            assert callback.cached == cached
+            for i, layer in enumerate(layers):
+                assert layer._gradient_checkpointing_func is (callback.rebuild if i < 30 - cached else callback.replay)
+    trainer.remove_callback.assert_called_once_with(callback)
+    assert not any(hasattr(layer, "_gradient_checkpointing_func") for layer in layers)
+
+
 def test_uncached_exchange_rejects_non_reentrant_recompute():
     uncached = sac.scoped_checkpoint_func(sac.checkpoint, replay_ep=False)
     with pytest.raises(RuntimeError, match="reentrant checkpoint"):
@@ -197,6 +224,8 @@ def test_rank_minimum_and_prior_limit_restored_after_failure(length):
         _halo_gemma4_flce_patched=True, layers=layers, config=SimpleNamespace(get_text_config=lambda: cfg)
     )
     trainer = SimpleNamespace(
+        add_callback=Mock(),
+        remove_callback=Mock(),
         model=model,
         _ep_config=SimpleNamespace(
             ep_size=8, node_local=True, stage_world_size=8, expert_tp_size=1, use_grouped_gemm=True, fp32_experts=False
@@ -226,6 +255,9 @@ def test_rank_minimum_and_prior_limit_restored_after_failure(length):
         else:
             assert 0 < sum(layer.gradient_checkpointing for layer in layers) < 30
         raise RuntimeError("interrupted")
+    if length == 32768:
+        trainer.add_callback.assert_called_once()
+        trainer.remove_callback.assert_called_once_with(trainer.add_callback.call_args.args[0])
     assert not sac.capacity_scope.fixed_tokens
     assert pool.capture_ceiling is None and not hasattr(pool, "counts")
     assert not hasattr(model, "_gemma_counts")
