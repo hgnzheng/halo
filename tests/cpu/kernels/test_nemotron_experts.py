@@ -11,8 +11,8 @@ from triton.compiler import ASTSource
 from triton.runtime import interpreter
 
 from halo.kernels import ep8_fp8, moe_permute, moe_route_sort, nemotron_experts
-from tests.common.nemotron_triton import bf16_casts
 from tests.common.repo import probe_findings
+from tests.cpu.kernels.nemotron_triton import bf16_casts
 
 
 def _compile(kernel, args, warps=4):

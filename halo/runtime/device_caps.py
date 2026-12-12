@@ -29,12 +29,12 @@ class Memory:
 
     @property
     def reserve(self):
-        return (self.total + 9) // 10
+        return min(self.total // 20, 4 << 30)
 
     @property
     def ceiling(self):
-        # Whole allocator segments can be reused. Never count another process's allocations.
-        usable = min(self.total, self.free + self.reserved) - self.inactive - self.reserve
+        # Inactive splits can serve compatible allocations. Private pools exclude all reserved bytes in fresh.
+        usable = min(self.total, self.free + self.reserved) - self.reserve
         return max(0, min(int(self.total * self.fraction), usable))
 
     def remaining(self, baseline, pending=0):

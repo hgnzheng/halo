@@ -10,7 +10,7 @@ from triton.compiler import ASTSource
 from triton.runtime.interpreter import InterpretedFunction
 
 from halo.kernels import nemotron_activation as activation
-from tests.common.nemotron_triton import bf16_casts
+from tests.cpu.kernels.nemotron_triton import bf16_casts
 
 
 @pytest.mark.parametrize("swiglu", [False, True])

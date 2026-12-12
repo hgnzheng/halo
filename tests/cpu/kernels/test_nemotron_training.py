@@ -81,10 +81,11 @@ def test_large_shapes_keep_scoped_checkpointing(shape):
 def test_post_adam_limits(length):
     shape = (1, length)
     assert small_shape(shape) and admit_fp8(shape, 59 * GIB, 80 * GIB, 11 * GIB)
-    assert not admit_fp8(shape, 48 * GIB, 80 * GIB, 11 * GIB)
-    assert activation_budget(80 * GIB, 40 * GIB, 38 * GIB, 68 * GIB) == 2 * GIB
+    assert admit_fp8(shape, 48 * GIB, 80 * GIB, 11 * GIB)
+    assert not admit_fp8(shape, 48 * GIB - 1, 80 * GIB, 11 * GIB)
+    assert activation_budget(80 * GIB, 40 * GIB, 38 * GIB, 68 * GIB) == 6 * GIB
     assert activation_budget(80 * GIB, 4 * GIB, 20 * GIB, 20 * GIB, 3 * GIB) == 0
-    assert activation_budget(80 * GIB, 40 * GIB, 39 * GIB, 36 * GIB) == 35 * GIB
+    assert activation_budget(80 * GIB, 40 * GIB, 39 * GIB, 36 * GIB) == 39 * GIB
     graph = BlockGraph(shape)
     assert graph.run(torch.neg, (torch.zeros(1, length),)) is None
     assert graph.ready
@@ -94,14 +95,14 @@ def test_post_adam_limits(length):
 
 
 def test_post_adam_budget_tracks_physical_memory():
-    # Charge external allocations and inactive bytes in addition to the reserve.
+    # External allocations reduce the budget even when the allocator can reuse all cached blocks.
     for total in (60 * GIB, 80 * GIB, 160 * GIB):
-        reserve = total // 10
+        reserve = min(total // 20, 4 * GIB)
         base = total - reserve
         used = 32 * GIB
         assert activation_budget(total, total - used, used, used) == base - used
         free = total - used - total // 20
-        assert activation_budget(total, free, used, used, GIB) == base - used - total // 20 - GIB
+        assert activation_budget(total, free, used, used, GIB) == base - used - total // 20
 
 
 def test_graph_admission_follows_chunk_and_byte_limits():
@@ -132,7 +133,7 @@ def test_retained_expert_admission(monkeypatch, shape):
     for depth, peak, enabled in (
         (MIN_QUEUE_DEPTH, 36, True),
         (MIN_QUEUE_DEPTH - 1, 36, False),
-        (MIN_QUEUE_DEPTH, 60, False),
+        (MIN_QUEUE_DEPTH, 64, False),
     ):
         monkeypatch.setenv("NVSHMEM_QP_DEPTH", str(depth))
         monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda peak=peak: peak * GIB)
@@ -147,7 +148,7 @@ def test_retained_expert_admission(monkeypatch, shape):
             policy.steps = 2
             policy.on_step_end(None, None, None)
             assert policy.latency is enabled
-            assert policy.budget == (71 - peak) * GIB - (TRANSPORT_BYTES if enabled else 0)
+            assert policy.budget == (75 - peak) * GIB - (TRANSPORT_BYTES if enabled else 0)
             assert policy.graphs[0].shape == shape
             assert layer.mixer._latency_tokens == (math.prod(shape) if enabled else 0)
         finally:
@@ -164,7 +165,7 @@ def test_long_sequence_state_budget(monkeypatch, complete):
     monkeypatch.setattr(
         nemotron_checkpointing, "memory_snapshot", lambda: nemotron_checkpointing.Memory(80 * GIB, 80 * GIB)
     )
-    monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda: 70 * GIB)
+    monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda: 74 * GIB)
     monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
     policy.on_train_begin(None, None, None)
     assert policy.profile and not small_shape(shape)
@@ -186,7 +187,7 @@ def test_long_sequence_state_budget(monkeypatch, complete):
     policy.on_step_end(None, None, None)
     assert policy.modes == ((3,) if complete else (0,))
     assert not policy.graphs
-    monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda: 72 * GIB)
+    monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda: 76 * GIB)
     policy.steps = 3
     policy.on_step_end(None, None, None)
     assert policy.modes == (0,) and policy.budget == 0

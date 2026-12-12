@@ -34,16 +34,23 @@ def profile(sm, sms, gib, peer, **kwargs):
 
 def test_live_constraints():
     assert Memory(1000, 950, fraction=0.63).ceiling == 630
-    assert Memory(1000, 501, 99, 40).remaining(260, 70) == 130
-    assert Memory(1000, 90, 400).fresh == 0
-    assert Memory(1000, 0, 100, 1).ceiling == 0
+    for inactive in (0, 40, 99):
+        memory = Memory(1000, 501, 99, inactive)
+        assert memory.reserve == 50
+        assert memory.ceiling == 550
+        assert memory.remaining(260, 70) == 220
+        assert memory.fresh == 451
+    assert Memory(1000, 50, 400).fresh == 0
+    assert Memory(1000, 0, 49, 1).ceiling == 0
+    assert Memory(1000, 900, 200).ceiling == 950
+    assert Memory(1000, 700, 300, fraction=0.25).fresh == 0
 
 
 def _exchange(rank, uri):
     dist.init_process_group("gloo", rank=rank, world_size=2, init_method=uri)
     try:
         os.environ[KEY] = profile(*PROFILES[-1 if rank else 2])
-        assert rank_min([memory_snapshot().ceiling])[0] == 96 * GIB * 9 // 10
+        assert rank_min([memory_snapshot().ceiling])[0] == 92 * GIB
         cfg = SimpleNamespace(dispatch_ep_group=dist.group.WORLD, ep_size=2, spans_domains=False)
         dispatcher = DeepEPDispatcher(cfg, 4, 3)
         assert isinstance(dispatcher.backend, CollectiveEP)
@@ -85,7 +92,7 @@ def test_policy(monkeypatch, sm, sms, gib, peer):
     assert _supports_scan(None, "wave3")
     assert _supports_scan(None, "wave2") == caps.hopper
     assert caps.portable and caps.hopper == (sm == 90) and caps.native_ep == peer
-    assert memory.ceiling == memory.fresh == gib * GIB * 9 // 10
+    assert memory.ceiling == memory.fresh == (gib - 4) * GIB
     assert 0 < caps.legacy_sms(256) < caps.legacy_sms(128) <= sms
     assert caps.legacy_sms(256) % 2 == caps.legacy_sms(128) % 2 == 0
 
