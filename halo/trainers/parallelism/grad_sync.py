@@ -169,6 +169,21 @@ class GradientSyncMixin:
                 f"_run_deferred_grad_sweep ran twice at global_step={self.state.global_step}: the expert "
                 f"SUM/world_size leg is not idempotent — a second pass halves every expert gradient."
             )
+        if (routers := getattr(self, "_ep_router_bucket", None)) is not None:
+            group = ep_cfg.dp_scope_group
+            reduce_grads_bucketed(
+                [p.grad for p in agree_grad_presence(routers, group)],
+                op=dist.ReduceOp.SUM,
+                divisor=ep_cfg.stage_world_size,
+                group=group,
+                fp32=ep_cfg.fp32_grad_reduce,
+            )
+            ids = self._get_sharded_expert_param_ids()
+            grads = [p.grad for p in self._top_level_model().parameters() if id(p) in ids and p.grad is not None]
+            if grads:
+                # Single-group EP8 with no expert TP. Division by eight is an exact exponent shift.
+                torch._foreach_mul_(grads, 1.0 / ep_cfg.stage_world_size)
+            return
         expert_params, world_params, replica_params = self._classify_deferred_params(ep_cfg)
         replica_group = ep_cfg.expert_replica_group  # None ⇔ one EP group per rank block (R==1)
         # ETP partners slice one expert and share a batch, so the DP divisor drops the ETP factor.

@@ -189,6 +189,7 @@ def test_context_parallelism_resolves_fa4_over_the_same_capability_range(capabil
         ((10, 0), True, "flash_attention_4"),
         ((11, 0), True, "flash_attention_4"),
         ((10, 0), False, "flash_attention_2"),
+        ((12, 0), True, "flash_attention_2"),
         ((8, 0), True, "flash_attention_2"),
     ],
 )

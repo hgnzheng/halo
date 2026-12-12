@@ -3,6 +3,8 @@
 import os
 from datetime import timedelta
 
+import torch
+
 from halo.checkpoint.writing import (
     resolve_checkpoint_write_threads,
     resolve_checkpoint_writers_per_node,
@@ -17,11 +19,20 @@ from halo.distributed.expert_parallel.deepep.settings import (
     EP_CAPACITY_DEDUP,
 )
 from halo.distributed.grad_reduce import GRAD_BUCKET_MB
-from halo.env import fs_probe_timeout, nccl_timeout, store_timeout, weight_sync_gather_ahead
+from halo.env import (
+    cuda_nvrtc_enabled,
+    env_flag,
+    fs_probe_timeout,
+    nccl_timeout,
+    store_timeout,
+    weight_sync_gather_ahead,
+)
+from halo.kernels.fused_glu import fused_glu_enabled
 from halo.model_loading.dtype import resolved_float32_matmul_precision
 from halo.models.attention.sdpa_flex_sliding import flex_sliding_enabled
 from halo.models.attention.selection import FLASH_ATTENTION_DETERMINISTIC_ENV, flash_attention_deterministic
 from halo.runtime.consensus import reject_divergent_settings
+from halo.runtime.device_caps import BF16_TARGETS, capability
 from halo.runtime.ranks import has_process_group
 from halo.weight_sync.parity_probe import resolve_parity_probe_mode
 
@@ -33,7 +44,17 @@ def rank_uniform_settings() -> dict[str, object]:
     """Settings every rank of a collective path must agree on, as resolved values, so a launcher exporting a default on
     the head node only still passes. ``EP_DISABLE_GIN`` is DeepEP's raw string; unset or blank, the elastic backend
     derives it from topology identically on every rank of a group."""
+    fp8 = env_flag("HALO_GPT_OSS_FP8")
     return {
+        "HALO_CUDA_NVRTC": cuda_nvrtc_enabled(),
+        "HALO_GPT_OSS_FP8": fp8,
+        "HALO_OPT_GPTOSS_FP8_MOE": env_flag("HALO_OPT_GPTOSS_FP8_MOE", fp8),
+        "HALO_OPT_GPTOSS_FP8_DISPATCH": env_flag("HALO_OPT_GPTOSS_FP8_DISPATCH", fp8),
+        "HALO_GPT_OSS_QUACK": env_flag("HALO_GPT_OSS_QUACK", True),
+        "HALO_GPT_OSS_TRITON_CE": env_flag("HALO_GPT_OSS_TRITON_CE", True),
+        "HALO_GPT_OSS_TRITON_ATTENTION": env_flag("HALO_GPT_OSS_TRITON_ATTENTION", True),
+        "HALO_FUSED_GLU": fused_glu_enabled(),
+        "GPT-OSS BF16 device eligible": torch.cuda.is_available() and capability() in BF16_TARGETS,
         "HALO_EP_CAPACITY_DEDUP": EP_CAPACITY_DEDUP,
         "HALO_DEEPEP_GPU_TIMEOUT_SECONDS": DEEPEP_GPU_TIMEOUT_S,
         "HALO_DEEPEP_NUM_SMS": DEEPEP_NUM_SMS,

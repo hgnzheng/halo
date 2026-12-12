@@ -93,6 +93,36 @@ def test_a_nonfinite_step_leaves_weights_and_moments_untouched(bad, optimizer_cl
     assert me._nonfinite_streak == 0
 
 
+@pytest.mark.parametrize("optimizer_cls", [AdamWBF16, torch.optim.AdamW])
+def test_per_step_logging_masks_initial_update_before_reading_the_norm(monkeypatch, optimizer_cls):
+    def build(params, lr):
+        return optimizer_cls(params, lr=lr, **({"fused": True} if optimizer_cls is torch.optim.AdamW else {}))
+
+    me = guarded(optimizer_cls=build)
+    me.state.logging_steps = 1
+    me.args = SimpleNamespace(logging_strategy="steps")
+    original = _weights(me)
+    for param in me.model.parameters():
+        param.grad = torch.ones_like(param)
+    norm = torch.tensor(float("inf"))
+    with monkeypatch.context() as m:
+        m.setattr(me, "_copy_norm_to_host", lambda *_: pytest.fail("early host transfer"))
+        m.setattr(torch.Tensor, "item", lambda *_: pytest.fail("early scalar read"))
+        m.setattr(torch.Tensor, "__float__", lambda *_: pytest.fail("early float conversion"))
+        assert me._get_grad_norm(me.model, grad_norm=norm) is norm
+        me.optimizer.step()
+    assert me._verdict_norm is norm and me._unread_verdict is not None
+    assert _same(original, _weights(me))
+    assert math.isinf(me._settle_device_verdict())
+    assert not me.optimizer.state and not hasattr(me.optimizer, "found_inf")
+    me.state.global_step += 1
+    me._get_grad_norm(me.model, grad_norm=torch.tensor(1.0))
+    me.optimizer.step()
+    assert me._settle_device_verdict() == 1.0
+    assert not _same(original, _weights(me))
+    assert all(int(state["step"]) == 1 for state in me.optimizer.state.values())
+
+
 def test_the_device_verdict_is_read_a_step_late_without_a_host_read_before_the_step():
     """The next step's norm settles it, rolling back the step counts; that step's own verdict stays unread."""
     me = guarded(optimizer_cls=AdamWBF16)

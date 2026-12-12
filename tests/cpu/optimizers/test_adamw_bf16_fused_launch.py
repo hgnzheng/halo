@@ -74,7 +74,7 @@ from tests.common.adamw_bf16_reference import first_step_eager_mismatches
 print({_FIRST_STEP_MARKER!r} + "|".join(first_step_eager_mismatches()))
 """
 _TARGETS = tuple(GPUTarget("cuda", arch, 32) for arch in (90, 100, 103))
-# Hopper, the two Blackwell capabilities the multi-tensor launch is gated to, and two Blackwell ones outside it.
+# The three multi-tensor capabilities and two single-tensor capabilities.
 _CAPABILITIES = ((9, 0), (10, 0), (10, 3), (11, 0), (12, 0))
 _LAYOUT_DEF = re.compile(r"^(#\w+) = (#ttg\.\w+<.*>)$", re.M)
 _TENSOR_OP = re.compile(r"^\s*(?:(%[\w.]+) = )?(\w+\.\w+)\b(.*)$")
@@ -342,9 +342,9 @@ def test_fused_update_carries_its_param_step_scalars_and_seed():
 
 
 @pytest.mark.parametrize("major_minor", _CAPABILITIES, ids=lambda c: f"sm{c[0]}{c[1]}")
-def test_only_sm100_and_sm103_launch_many_tensors_at_once(capability, major_minor):
+def test_hopper_and_blackwell_launch_many_tensors_at_once(capability, major_minor):
     capability(major_minor)
-    expected = _MAX_TENSORS_PER_LAUNCH if major_minor in {(10, 0), (10, 3)} else 1
+    expected = _MAX_TENSORS_PER_LAUNCH if major_minor in {(9, 0), (10, 0), (10, 3)} else 1
     assert _tensors_per_launch(torch.device("cuda", 0)) == expected
 
 
@@ -352,7 +352,7 @@ def test_only_sm100_and_sm103_launch_many_tensors_at_once(capability, major_mino
     ("parameter", "major_minor", "named_step"),
     [
         (_CudaParameter, (10, 3), f"(SR, fused Triton step, up to {_MAX_TENSORS_PER_LAUNCH} per launch)"),
-        (_CudaParameter, (9, 0), "(SR, fused Triton step, up to 1 per launch)"),
+        (_CudaParameter, (9, 0), f"(SR, fused Triton step, up to {_MAX_TENSORS_PER_LAUNCH} per launch)"),
         (nn.Parameter, (10, 3), "(SR, eager step)"),
     ],
     ids=["sm103", "sm90", "off_cuda"],
@@ -371,7 +371,7 @@ def test_the_build_line_names_the_step_the_bf16_params_take(capability, caplog, 
     assert named_step in line, line
 
 
-@pytest.mark.parametrize("major_minor", [(10, 0), (9, 0)], ids=["sm100", "sm90"])
+@pytest.mark.parametrize("major_minor", [(10, 0), (9, 0), (12, 0)], ids=["sm100", "sm90", "sm120"])
 def test_step_launches_full_chunks_from_each_steps_tensors(monkeypatch, capability, major_minor):
     """Grads reallocated between steps (an FSDP2 reshard) are addressed where they now live."""
     capability(major_minor)
@@ -407,13 +407,13 @@ def test_step_launches_full_chunks_from_each_steps_tensors(monkeypatch, capabili
 
         aligned = [id(p) for p, n in zip(params, sizes, strict=True) if n == 32]
         odd = [id(p) for p, n in zip(params, sizes, strict=True) if n == 33]
-        if major_minor == (10, 0):
+        if major_minor in {(9, 0), (10, 0)}:
             cap = _MAX_TENSORS_PER_LAUNCH
             expected = [aligned[:cap], aligned[cap : 2 * cap], odd]
         else:
             expected = [[id(p)] for p, n in zip(params, sizes, strict=True) if n]
         assert [[id(update.param) for update in updates] for updates, _, _, _ in launches] == expected, step
-        width = _MAX_TENSORS_PER_LAUNCH if major_minor == (10, 0) else 1
+        width = _MAX_TENSORS_PER_LAUNCH if major_minor in {(9, 0), (10, 0)} else 1
         assert {table_size for *_, table_size in launches} == {width}, "every launch searches the device's full table"
         assert all(
             launched is None if scale is None else torch.equal(launched, scale) for _, _, launched, _ in launches
@@ -581,6 +581,29 @@ def test_fused_first_step_lands_where_float64_adamw_does_interpreted():
 def test_fused_first_step_matches_the_eager_step_interpreted():
     """At beta2 0.99999, against the eager step, which takes 1 - beta from the float64 betas."""
     assert probe_findings(_FUSED_VS_EAGER_PROBE, _FIRST_STEP_MARKER) == []
+
+
+@pytest.mark.parametrize("width", [1, 2, 127, 256])
+def test_combined_table_upload(monkeypatch, width):
+    updates = [_update(torch.randn(32).bfloat16(), 1000 + idx) for idx in range(width)]
+    reference, scalars, count = _launch_tables(updates)
+    transfers = []
+
+    def pin(tensor):
+        transfers.append(tensor.numel())
+        return tensor
+
+    def check(_updates, index, hparams, programs, *_):
+        assert programs == count
+        assert index.data_ptr() % 16 == hparams.data_ptr() % 16 == 0
+        assert torch.equal(index, reference)
+        assert torch.equal(hparams.view(torch.int32), scalars.view(torch.int32))
+
+    monkeypatch.setattr(torch.Tensor, "pin_memory", pin)
+    monkeypatch.setattr(adamw_bf16, "_tensors_per_launch", lambda device: 256)
+    monkeypatch.setattr(adamw_bf16, "_launch_fused", check)
+    adamw_bf16._fused_adam_bf16_step(updates, None, None)
+    assert len(transfers) == 1
 
 
 if __name__ == "__main__":

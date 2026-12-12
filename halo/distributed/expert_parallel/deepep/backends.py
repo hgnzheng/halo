@@ -32,6 +32,7 @@ from halo.distributed.expert_parallel.deepep.settings import (
     DEEPEP_NUM_SMS,
     EP_CAPACITY_DEDUP,
 )
+from halo.kernels.lowp.routed_fp8 import Received, pack_rows, unpack_rows
 from halo.log import warn_once
 from halo.runtime.consensus import rank_consensus
 from halo.runtime.ranks import get_local_world_size, has_process_group, is_global_main_process
@@ -309,6 +310,11 @@ class _ElasticBackend(DeepEPBackend):
     def _resolve_capacity(self, num_tokens: int, num_topk: int) -> int:
         """The arena capacity this forward needs: the first MoE layer all-reduces it, the rest reuse it."""
         d = self._d
+        # The training scope agreed a common upper bound before the first dispatch.
+        if capacity_scope.fixed_tokens:
+            if num_tokens > capacity_scope.fixed_tokens:
+                raise RuntimeError("Expert dispatch exceeds the agreed SFT token bound")
+            return capacity_scope.fixed_tokens
         gid = id(d.dispatch_group)
         cached = capacity_scope.lookup(gid, num_topk) if EP_CAPACITY_DEDUP else None
         if cached is not None:
@@ -378,6 +384,17 @@ class _ElasticBackend(DeepEPBackend):
             self._pad(grad_recv_x), handle=handle, topk_weights=grad_recv_topk_weights, num_qps=DEEPEP_NUM_QPS
         )
         return self._slice(grad_x), grad_w
+
+    def dispatch_backward_async(self, grad_recv_x, grad_recv_topk_weights, handle):
+        # The default producer dependency waits for the current stream. The returned event orders the consumer.
+        dx, dr, done = self.buffer.combine(
+            self._pad(grad_recv_x),
+            handle=handle,
+            topk_weights=grad_recv_topk_weights,
+            num_qps=DEEPEP_NUM_QPS,
+            async_with_compute_stream=True,
+        )
+        return self._slice(dx), dr, done
 
     def combine_forward(self, x, topk_weights, handle):
         combined_x, _, _ = self.buffer.combine(
@@ -458,6 +475,8 @@ class _LegacyBackend(DeepEPBackend):
                     f"(DeepEP V1 splits SMs into send/recv channel pairs)."
                 )
             buffer_cls.set_num_sms(DEEPEP_NUM_SMS)
+        elif hasattr(d, "legacy_sms"):
+            buffer_cls.set_num_sms(d.legacy_sms)
         for cfg in (buffer_cls.get_dispatch_config(d.ep_size), buffer_cls.get_combine_config(d.ep_size)):
             num_nvl_bytes = max(num_nvl_bytes, cfg.get_nvl_buffer_size_hint(hidden_bytes, d.ep_size))
         # The byte size is the whole shape: it already folds in hidden, ep_size and the SM pin.
@@ -469,12 +488,19 @@ class _LegacyBackend(DeepEPBackend):
                 f"(token-count-independent buffer)"
             )
 
+    fp8_dispatch = False
+
     def dispatch_forward(self, x, topk_idx, topk_weights):
         n_per_rank, n_per_rdma, n_per_expert, is_in_rank, _ = self.buffer.get_dispatch_layout(
             topk_idx, self._d.num_experts
         )
+        options = {}
+        if self.fp8_dispatch:
+            options["expert_alignment"] = 128
+            x = pack_rows(x)
         recv_x, recv_topk_idx, recv_topk_weights, recv_counts, handle, _ = self.buffer.dispatch(
-            x,
+            x=x,
+            **options,
             topk_idx=topk_idx,
             topk_weights=topk_weights,
             num_tokens_per_rank=n_per_rank,
@@ -482,11 +508,24 @@ class _LegacyBackend(DeepEPBackend):
             is_token_in_rank=is_in_rank,
             num_tokens_per_expert=n_per_expert,
         )
-        return recv_x, recv_topk_idx, recv_topk_weights, handle, tuple(recv_counts)
+        counts = tuple(recv_counts)
+        if self.fp8_dispatch:
+            counts = Received(counts, *recv_x)
+            recv_x = unpack_rows(recv_x, self._d.hidden_dim)
+        return recv_x, recv_topk_idx, recv_topk_weights, handle, counts
 
     def dispatch_backward(self, grad_recv_x, grad_recv_topk_weights, handle):
         grad_x, grad_w, _ = self.buffer.combine(grad_recv_x, handle=handle, topk_weights=grad_recv_topk_weights)
         return grad_x, grad_w
+
+    def dispatch_backward_async(self, grad_recv_x, grad_recv_topk_weights, handle):
+        return self.buffer.combine(
+            grad_recv_x,
+            handle=handle,
+            topk_weights=grad_recv_topk_weights,
+            previous_event=self.buffer.capture(),
+            async_finish=True,
+        )
 
     def combine_forward(self, x, topk_weights, handle):
         combined_x, _, _ = self.buffer.combine(x, handle=handle, topk_weights=topk_weights)

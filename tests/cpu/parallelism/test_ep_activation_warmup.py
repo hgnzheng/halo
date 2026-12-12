@@ -557,13 +557,27 @@ def _gpt_oss_stub(*, grouped_mm: bool, expert_tp_size: int) -> gpt_oss_layer.EPG
     ),
 )
 def test_gptoss_warms_the_activation_its_compute_path_calls(grouped_mm, expert_tp_size, contiguous_halves):
-    """GptOss's paths reach the same kernel with different operands, a strided view on the loop path and
-    de-interleaved halves elsewhere."""
+    """The loop warms the intact interleaved pair. Grouped and sharded projections pass contiguous halves."""
     called = []
+    projection = torch.randn(4, 2 * INTER)
+
+    class RecordingGLU(fused_glu.GluCombine):
+        def interleaved(self, gate_up):
+            assert gate_up is projection
+            called.append("interleaved")
+            return super().interleaved(gate_up)
+
+        def __call__(self, gate, up):
+            called.append((gate.is_contiguous(), up.is_contiguous()))
+            return super().__call__(gate, up)
+
     layer = _gpt_oss_stub(grouped_mm=grouped_mm, expert_tp_size=expert_tp_size)
-    layer._gptoss_glu = lambda gate, up: called.append(gate.is_contiguous()) or gate
-    layer._warm_expert_activation(torch.randn(4, 2 * INTER))
-    assert called == [contiguous_halves]
+    layer._gptoss_glu = RecordingGLU.gptoss(1.702, 7.0)
+    result = layer._warm_expert_activation(projection)
+    # On CPU the interleaved entry point falls back to two stride-two views.
+    assert called == ([(True, True)] if contiguous_halves else ["interleaved", (False, False)])
+    gate, up = projection.chunk(2, -1) if contiguous_halves else (projection[:, ::2], projection[:, 1::2])
+    torch.testing.assert_close(result, fused_glu.gptoss_glu_eager(gate, up, 1.702, 7.0), rtol=0, atol=0)
 
 
 if __name__ == "__main__":

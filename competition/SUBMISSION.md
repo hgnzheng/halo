@@ -15,7 +15,20 @@ update this file in the same commit as the manifest, and state no number here th
 
 ## What changed and why
 
-<!-- Three to six sentences: what you changed, where in Halo, and why it is better. -->
+On eight Hopper expert ranks, the output layer projects only supervised tokens. It computes
+cross-entropy, accuracy and entropy in tiles and reuses the BF16 scores for gradients.
+The decoder budgets saved activations for the rank with the least memory. Short sequences can
+reuse FlashAttention graphs. The decoder combines residual addition with normalization and
+rotates queries and keys together. Experts add biases inside the clamped SwiGLU kernel.
+The backward pass can compute expert weight gradients while DeepEP returns input gradients.
+
+GPU qualification is pending. BF16 is the default. `HALO_OPT_GPTOSS_FP8_MOE=1` selects DeepGEMM
+FP8 products in the expert forward pass. `HALO_OPT_GPTOSS_FP8_DISPATCH=1` selects scaled FP8
+rows in the initial DeepEP dispatch. The switches are independent and may change training numerics.
+
+For eligible packed text, Halo checks the tokenizer fingerprint, library versions and token IDs
+on a probe batch before using gigatoken. If these checks fail, it encodes the entire split with
+Hugging Face. The packer preserves document lengths and the order of equal-length documents.
 
 ## Result
 
@@ -32,7 +45,7 @@ count, model, sequence length, batch size, seed, repeats. Then one line per meas
 
 ## What it builds on
 
-<!-- Anyone else's published work you reused, with links, or "nothing". The same entries as builds_on. -->
+The native batch encoder comes from [gigatoken](https://pypi.org/project/gigatoken/) (MIT).
 
 ## Limits
 

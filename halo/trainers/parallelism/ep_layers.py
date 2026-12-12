@@ -118,6 +118,23 @@ class EPLayersMixin:
                     f"ep_group_size={config.ep_group_size}): cross-replica DP average deferred to a "
                     "post-backward sweep (EP-group FSDP + DeepEP combine only during backward)."
                 )
+        if (
+            getattr(self.model, "_halo_chunked_gpt", False)
+            and self._ep_config.uses_backward_grad_hooks
+            and self._ep_config.runs_post_backward_sweep
+            and not self._ep_config.sweep_reduces_across_replicas
+        ):
+            # The trainer owns all remaining accumulation and reduction steps.
+            # Remove only the EP router hooks, leaving FSDP's hooks untouched.
+            params = {}
+            for layer in ep_layers:
+                for hook in layer._grad_sync_hooks:
+                    hook.remove()
+                layer._grad_sync_hooks.clear()
+                for _, param in layer._dp_averaged_named_params():
+                    if param.requires_grad:
+                        params[id(param)] = param
+            self._ep_router_bucket = list(params.values())
         if not self.args.gradient_checkpointing:
             return
         reject_ep_gradient_checkpointing(ep_layers)

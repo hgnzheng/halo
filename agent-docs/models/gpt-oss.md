@@ -13,9 +13,25 @@ Every axis runs on both sizes ([Compatibility matrix](README.md#compatibility-ma
 - Compute: **Grouped GEMM** (default on SM90+) reads de-interleaved `gate_proj_gmm` / `up_proj_gmm` stored as separate contiguous tensors at init, avoiding NaN gradients on the stride-2 slice; under ETP it reads the sharded pair ETP stores as `gate_proj` / `up_proj`. The **loop fallback** iterates per expert with `index_add_`.
 - Activation: clamped SwiGLU, `(clamp(up) + 1) * clamp(gate) * sigmoid(alpha * clamp(gate))`. Every path (grouped GEMM, ETP and the per-expert loop) runs the same fused Triton kernel forward and backward with fp32 accumulation: `GluCombine.gptoss` in `halo/kernels/fused_glu.py`, latched once per layer and logged as `glu_combine=gptoss`.
 
-    A fixed kernel runs in place of `torch.compile`, which would recompile on the per-step routed-token count and whose float arguments go stale once shapes are dynamic. The loop path splits the halves out of its interleaved projection output first.
+    A fixed kernel runs in place of `torch.compile`, which would recompile on the per-step routed-token count and whose float arguments go stale once shapes are dynamic. For BF16, the loop reads adjacent gate and up values and returns one interleaved gradient. Grouped EP8 reads both expert biases in the activation kernel and rounds each sum to BF16 before the FP32 activation.
 
     All three paths read `alpha`/`limit` off `GptOssExperts` and reproduce its one fixed formula, so none needs the activation probe that arms the plain-SwiGLU kernel ([GLM-4](glm4.md#fused-swiglu)). GptOss owns these compute paths and never reaches the base `_glu_combine` seam.
+
+## Hopper EP8 training kernels
+
+Full BF16 SFT with a bias-free output head and `HALO_GPT_OSS_QUACK` enabled supports two independent options.
+Both default on. Set either switch to zero to disable that optimization.
+
+- `HALO_GPT_OSS_TRITON_CE=1` projects up to 2,048 completion tokens at a time. Each vocabulary tile contributes
+  to the loss, accuracy and entropy. The kernel writes logit gradients into the BF16 logit buffer.
+  Short batches of up to 2,048 tokens use chunks of 512. The trainer retains the original batch denominator.
+  With the switch off, a matrix product feeds the chunked loss and metrics instead.
+  Inference and calls that require logits keep the original forward.
+- `HALO_GPT_OSS_TRITON_ATTENTION=1` rotates projected queries and keys together. A separate launch adds
+  the attention output to the residual and normalizes the sum for the experts. These operations surround
+  attention, so the decoder cannot execute them in one launch. The rotary tables come from the model.
+  The training path expects 64 query heads and 8 key heads of width 64. Packed FlashAttention keeps
+  its own rotary kernel and graph replay with either switch setting.
 
 ## Packing needs a flash backend
 
@@ -66,6 +82,22 @@ GptOss attention adds a per-head learnable scalar to the attention logits before
 - **Sink-free trainer, live engine.** `reject_unsyncable_model` refuses on-policy RL when the FA2 reset removed the sinks Parameter (`reset_sinks: true` + FA2): the sync sends the trainer's named parameters, so the engine would keep serving the pretrained sinks against a sink-free trainer, off-policy for the whole run with no error at sync time.
 - **Hopper FA2** runs the image's build, whose split-K kernels are stubbed and never picked by a forward Halo runs ([Docker → Building](../infrastructure/docker.md#building)).
 - **Variable-length RL** (async GRPO) runs FA4 through a per-row dense forward ([Flash Attention](../optimization/flash-attention.md#model-specific-handling)).
+
+### Hopper training on eight expert ranks
+
+Full supervised training can project just the shifted labels that contribute to the loss.
+The chunked projection reuses its BF16 logits for gradients, with FP32 reductions for loss and entropy.
+The decoder retains a suffix of layers sized for the rank with the least available memory.
+Earlier layers replay local computation using their saved DeepEP exchanges.
+An explicit checkpoint interval, offload policy or automatic checkpoint plan takes precedence.
+
+On unpadded single rows through 4,096 tokens, the FlashAttention 2 path can reuse separate CUDA
+graphs for sliding and full attention after sink reset. Routing stays outside capture. The backward
+pass launches the return of input gradients before the grouped weight gradients.
+
+The default expert projections and dispatch use BF16. Set `HALO_OPT_GPTOSS_FP8_MOE=1` for
+DeepGEMM FP8 expert forward products or `HALO_OPT_GPTOSS_FP8_DISPATCH=1` for scaled FP8
+dispatch through DeepEP. Each switch affects rounding. Apply the same settings on every rank.
 
 ## Configs
 

@@ -12,6 +12,7 @@ import torch
 from transformers import AutoConfig, AutoModelForCausalLM, PreTrainedModel
 from transformers.models.gpt_oss.modeling_gpt_oss import GptOssPreTrainedModel
 
+from halo.kernels.sink_gate import SinkGate
 from halo.models.attention.fa4_entry_points import install_fa4_entry_point_wrapper
 from halo.models.introspection.config_access import text_config
 from halo.models.introspection.model_classes import mapped_model_class
@@ -177,6 +178,15 @@ def _sink_trains(sink) -> bool:
 
 
 def _rescale(out, lse, sink, head_dim: int):
+    if (
+        out.is_cuda
+        and out.is_contiguous()
+        and out.numel()
+        and out.size(-1) in (64, 128)
+        and lse.dtype == torch.float32
+        and out.shape[:-1] == lse.movedim(head_dim, -1).shape
+    ):
+        return SinkGate.apply(out, lse, sink, head_dim)
     # The fp32 gate multiplies the bf16 ``out`` under promotion, so autograd saves the kernel's own
     # output plus a [heads, tokens] gate rather than an fp32 copy. The lse returned is the sinked one.
     sink = sink.float().reshape([-1 if d == head_dim else 1 for d in range(lse.dim())])

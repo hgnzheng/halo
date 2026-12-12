@@ -218,9 +218,9 @@ Liger's: SwiGLU (`GluCombine.silu()`) or tanh-GeGLU (`GluCombine.gelu_tanh()`), 
 `act_fn` and falling back to the family's eager combine when neither kernel computes it. It runs on the
 grouped-GEMM, per-expert-loop and ETP paths alike.
 
-One row-strided kernel pair (`halo/kernels/fused_glu.py`) serves every combine, each a `GluCombine`
-(`silu`, `gelu_tanh`, `clamped_silu`, `silu_then_clamp`, `gptoss`): the activation, the clamp placement and
-GptOss's `up + 1` are `tl.constexpr`, `alpha` and the bound runtime arguments. On a layer storing one fused
+The row-strided kernels in `halo/kernels/fused_glu.py` serve all variants except the specialized GPT-OSS
+BF16 layouts. Each `GluCombine` fixes the activation, the clamp placement and whether to add one to the up
+projection at compile time. The kernels receive `alpha` and the bound at runtime. On a layer storing one fused
 `[gate | up]` projection, a latched `GluCombine` runs its packed form (`GluCombine.packed`), which reads
 both halves in place and writes one `[..., 2M]` gradient.
 
@@ -409,7 +409,7 @@ family the on-policy RL trainers score against a vLLM copy running the eager nor
 
 The EP MoE layer's own clamped SwiGLU is independent of Liger. The per-expert loop,
 [grouped GEMM](grouped-gemm.md) and ETP all run the same fused Triton kernel `GluCombine.gptoss`
-(`halo/kernels/fused_glu.py`), the loop path splitting the halves out of one interleaved `gate_up` projection.
+(`halo/kernels/fused_glu.py`), with a direct interleaved BF16 path for the loop and a split path for grouped projections.
 
 ## Benchmarks
 

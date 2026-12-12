@@ -19,8 +19,12 @@ from halo.distributed.expert_parallel.deepep.backends import (
     free_all_ep_buffers,
 )
 from halo.distributed.expert_parallel.deepep.capacity import capacity_scope
+from halo.distributed.expert_parallel.deepep.collective_ep import CollectiveEP
+from halo.kernels.lowp.routed_fp8 import Received, unpack_rows
 from halo.models.gradient_checkpointing import active_recompute_scope, in_backward_pass
 from halo.runtime.collectives import barrier
+from halo.runtime.consensus import rank_max
+from halo.runtime.device_caps import device_caps
 from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
@@ -72,7 +76,8 @@ class DeepEPDispatchFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x: torch.Tensor, topk_idx: torch.Tensor, topk_weights: torch.Tensor, dispatcher):
         x = x.contiguous()
-        topk_idx = topk_idx.contiguous().to(deep_ep().topk_idx_t)
+        index_type = torch.long if isinstance(dispatcher.backend, CollectiveEP) else deep_ep().topk_idx_t
+        topk_idx = topk_idx.contiguous().to(index_type)
         # DeepEP asserts contiguous float32 top-k weights.
         topk_weights = topk_weights.to(dtype=torch.float32).contiguous()
         recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts = dispatcher.backend.dispatch_forward(
@@ -168,6 +173,14 @@ class DeepEPDispatcher:
             if is_global_main_process():
                 logger.info(f"DeepEPDispatcher (noop): all experts local, ep_size={self.ep_size}")
             return
+        caps = device_caps()
+        if caps.portable and not self.spans_domains:
+            native = caps.native_ep and deep_ep_available()
+            veto, neg_sms = rank_max([int(not native), -caps.legacy_sms(num_experts)], self.dispatch_group)
+            self.legacy_sms = -neg_sms
+            if veto:
+                self.backend = CollectiveEP(self)
+                return
         if not deep_ep_available():
             raise ImportError(
                 "DeepEP is required for Expert Parallelism but is not installed. "
@@ -192,12 +205,16 @@ class DeepEPDispatcher:
             )
         slot = scope.slot(owner, "dispatch") if scope is not None else None
         if scope is not None and scope.is_recompute:
+            recv_x = slot["recv_x"]
+            if recv_x is None:
+                wire = slot["recv_counts"]
+                recv_x = unpack_rows((wire.data, wire.scales), self.hidden_dim)
             replayed = ReplayDispatchFunction.apply(
                 x,
                 topk_idx,
                 topk_weights,
                 self,
-                slot["recv_x"],
+                recv_x,
                 slot["recv_topk_idx"],
                 slot["recv_topk_weights"],
                 slot["handle"],
@@ -211,7 +228,9 @@ class DeepEPDispatcher:
             # Detached aliases, not clones: DeepEP's copy epilogue lands every result in an allocator-owned
             # tensor (never a view of the shared arena) and nothing downstream writes into them in place.
             slot.update(
-                recv_x=recv_x.detach(),
+                # FP8 already keeps the exact bytes and scales. Decode again on replay to
+                # avoid retaining a second BF16 copy of every received token for every layer.
+                recv_x=None if isinstance(recv_counts, Received) else recv_x.detach(),
                 recv_topk_idx=recv_topk_idx.detach() if recv_topk_idx is not None else None,
                 recv_topk_weights=recv_topk_weights.detach() if recv_topk_weights is not None else None,
                 handle=handle,

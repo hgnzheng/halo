@@ -56,7 +56,16 @@ def _histogram_kernel(
 
 @triton.jit(do_not_specialize=["n_blocks", "n_valid"])
 def _scan_kernel(
-    hist_ptr, offs_ptr, shift_ptr, ok_ptr, n_blocks, n_local, n_valid, E_PAD: tl.constexpr, CHUNK: tl.constexpr
+    hist_ptr,
+    offs_ptr,
+    shift_ptr,
+    ok_ptr,
+    n_blocks,
+    n_local,
+    n_valid,
+    E_PAD: tl.constexpr,
+    CHUNK: tl.constexpr,
+    ALIGN: tl.constexpr = 1,
 ):
     # offs[e] = the end of expert e's group, its slots and every lower expert's summed over the blocks.
     # shift[b, e] = where block b's first expert-e slot lands, minus that slot's position in the block's sorted order.
@@ -67,6 +76,7 @@ def _scan_kernel(
         b = b0 + tl.arange(0, CHUNK)
         h = tl.load(hist_ptr + b[:, None] * E_PAD + e[None, :], mask=(b < n_blocks)[:, None], other=0)
         totals += tl.sum(h, axis=0)
+    totals = ((totals + ALIGN - 1) // ALIGN) * ALIGN
     end = tl.cumsum(totals, axis=0)
     tl.store(offs_ptr + e, end, mask=e < n_local)
     running = end - totals
@@ -125,51 +135,81 @@ def _place_kernel(
     tl.store(inv_map_ptr + tl.reshape(slot, ROWS, K_PAD), row_dest, mask=tl.reshape(exists, ROWS, K_PAD))
 
 
+def route_slots(experts, weights, num_local_experts, counts, *, alignment=1):
+    """Group local assignments and retain the destination of each original router slot for backward."""
+    n_rows, top_k = experts.shape
+    device = experts.device
+    k_pad = triton.next_power_of_2(top_k)
+    rows = _BLOCK_SLOTS // k_pad
+    e_pad = triton.next_power_of_2(num_local_experts)
+    n_blocks = triton.cdiv(n_rows, rows)
+    n_valid = n_rows * top_k if counts is None else sum(counts)
+    experts, weights = experts.contiguous(), weights.contiguous()
+    hist = torch.empty((n_blocks, e_pad), dtype=torch.int32, device=device)
+    shift = torch.empty_like(hist)
+    offs = torch.empty(num_local_experts, dtype=torch.int32, device=device)
+    ok = torch.empty(1, dtype=torch.int32, device=device)
+    dest = torch.empty(n_rows * top_k, dtype=torch.int32, device=device)
+    sorted_token_idx = torch.empty(n_valid, dtype=torch.long, device=device)
+    sorted_weights = torch.empty(n_valid, dtype=weights.dtype, device=device)
+    sorted_expert_ids = torch.empty(n_valid, dtype=experts.dtype, device=device)
+    if alignment > 1:
+        # The inverse map never visits a padding slot. Give the dense backward
+        # a safe gather index and a zero coefficient for those rows.
+        sorted_token_idx.zero_()
+        sorted_weights.zero_()
+    inv_map = torch.empty((n_rows, top_k), dtype=torch.long, device=device)
+    block = {"TOP_K": top_k, "K_PAD": k_pad, "ROWS": rows, "E_PAD": e_pad}
+    _histogram_kernel[(n_blocks,)](experts, hist, n_rows, num_local_experts, **block)
+    _scan_kernel[(1,)](
+        hist,
+        offs,
+        shift,
+        ok,
+        n_blocks,
+        num_local_experts,
+        n_valid,
+        E_PAD=e_pad,
+        CHUNK=max(1, _SCAN_TILE // e_pad),
+        ALIGN=alignment,
+    )
+    # Before the placement, as a wrong total would write past the outputs the counts sized or leave them short.
+    torch._assert_async(ok, NONLOCAL_EXPERT_ID_MESSAGE if counts is None else RECEIVE_COUNTS_DISAGREE)
+    _place_kernel[(n_blocks,)](
+        experts,
+        weights,
+        shift,
+        dest,
+        sorted_token_idx,
+        sorted_weights,
+        sorted_expert_ids,
+        inv_map,
+        n_rows,
+        num_local_experts,
+        n_valid,
+        LANE_BITS=_LANE_BITS,
+        **block,
+    )
+    if alignment > 1:
+        # Populate the expert for padding too. DeepGEMM reads one ID per block.
+        sorted_expert_ids = torch.bucketize(torch.arange(n_valid, device=device, dtype=torch.int32), offs, right=True)
+    return sorted_token_idx, sorted_weights, sorted_expert_ids, offs, inv_map, dest
+
+
 class _CountingSort(torch.autograd.Function):
     """Only the gate weights carry a gradient, each slot's read back at its sorted position."""
 
     @staticmethod
     def forward(
-        ctx, weights: torch.Tensor, experts: torch.Tensor, num_local_experts: int, counts: tuple[int, ...] | None
+        ctx,
+        weights: torch.Tensor,
+        experts: torch.Tensor,
+        num_local_experts: int,
+        counts: tuple[int, ...] | None,
+        alignment: int = 1,
     ):
-        n_rows, top_k = experts.shape
-        device = experts.device
-        k_pad = triton.next_power_of_2(top_k)
-        rows = _BLOCK_SLOTS // k_pad
-        e_pad = triton.next_power_of_2(num_local_experts)
-        n_blocks = triton.cdiv(n_rows, rows)
-        n_valid = n_rows * top_k if counts is None else sum(counts)
-        experts, weights = experts.contiguous(), weights.contiguous()
-        hist = torch.empty((n_blocks, e_pad), dtype=torch.int32, device=device)
-        shift = torch.empty_like(hist)
-        offs = torch.empty(num_local_experts, dtype=torch.int32, device=device)
-        ok = torch.empty(1, dtype=torch.int32, device=device)
-        dest = torch.empty(n_rows * top_k, dtype=torch.int32, device=device)
-        sorted_token_idx = torch.empty(n_valid, dtype=torch.long, device=device)
-        sorted_weights = torch.empty(n_valid, dtype=weights.dtype, device=device)
-        sorted_expert_ids = torch.empty(n_valid, dtype=experts.dtype, device=device)
-        inv_map = torch.empty((n_rows, top_k), dtype=torch.long, device=device)
-        block = {"TOP_K": top_k, "K_PAD": k_pad, "ROWS": rows, "E_PAD": e_pad}
-        _histogram_kernel[(n_blocks,)](experts, hist, n_rows, num_local_experts, **block)
-        _scan_kernel[(1,)](
-            hist, offs, shift, ok, n_blocks, num_local_experts, n_valid, E_PAD=e_pad, CHUNK=max(1, _SCAN_TILE // e_pad)
-        )
-        # Before the placement, as a wrong total would write past the outputs the counts sized or leave them short.
-        torch._assert_async(ok, NONLOCAL_EXPERT_ID_MESSAGE if counts is None else RECEIVE_COUNTS_DISAGREE)
-        _place_kernel[(n_blocks,)](
-            experts,
-            weights,
-            shift,
-            dest,
-            sorted_token_idx,
-            sorted_weights,
-            sorted_expert_ids,
-            inv_map,
-            n_rows,
-            num_local_experts,
-            n_valid,
-            LANE_BITS=_LANE_BITS,
-            **block,
+        sorted_token_idx, sorted_weights, sorted_expert_ids, offs, inv_map, dest = route_slots(
+            experts, weights, num_local_experts, counts, alignment=alignment
         )
         ctx.save_for_backward(dest)
         ctx.weights_shape = weights.shape
@@ -181,12 +221,12 @@ class _CountingSort(torch.autograd.Function):
     @staticmethod
     def backward(ctx, _token_grad, sorted_weights_grad, _expert_grad, _offs_grad, _inv_map_grad):
         if sorted_weights_grad is None:
-            return None, None, None, None
+            return (None,) * len(ctx.needs_input_grad)
         (dest,) = ctx.saved_tensors
         # The zero padded on at n_valid is every non-local slot's gradient. gather, as index_select takes a separate
         # kernel for an index of up to 16 rows: one kernel at every receive size, loaded by the warm-up.
         grad = F.pad(sorted_weights_grad, (0, 1)).gather(0, dest)
-        return grad.view(ctx.weights_shape), None, None, None
+        return (grad.view(ctx.weights_shape),) + (None,) * (len(ctx.needs_input_grad) - 1)
 
 
 # Eager under torch.compile, as its kernels are already fused and, traced, the host counts would become graph inputs
@@ -196,6 +236,11 @@ def _counting_sort(
     experts: torch.Tensor, weights: torch.Tensor, num_local_experts: int, counts: tuple[int, ...] | None
 ):
     return _CountingSort.apply(weights, experts, num_local_experts, counts)
+
+
+def sort_aligned_routes(experts, weights, counts):
+    """Host counts are rounded per expert by DeepEP, before summing."""
+    return _CountingSort.apply(weights, experts, len(counts), counts, 128)
 
 
 def _argsort_routing(

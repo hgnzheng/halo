@@ -133,6 +133,12 @@ def _finish_flat_chunk(pending: _PendingChunk, *, divisor: float | None) -> None
     _scale_and_write_back(pending.buf, pending.flat, divisor)
     if not pending.scatter:
         return
+    if pending.flat.is_cuda:
+        views = pending.flat.split([grad.numel() for grad in pending.bucket])
+        torch._foreach_copy_(
+            pending.bucket, [view.view_as(grad) for view, grad in zip(views, pending.bucket, strict=True)]
+        )
+        return
     offset = 0
     for g in pending.bucket:
         n = g.numel()

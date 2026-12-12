@@ -2,16 +2,26 @@
 
 from __future__ import annotations
 
+import logging
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from halo.distributed.expert_parallel.deepep.backends import build_ep_backend
+from halo.distributed.expert_parallel.deepep.collective_ep import CollectiveEP
+from halo.distributed.expert_parallel.families.gpt_oss_experts import GptOssExperts, warm_gpt_oss_experts
 from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase
-from halo.kernels.fused_glu import GluCombine, fused_glu_enabled
+from halo.env import env_flag
+from halo.kernels.cuda_nvrtc.startup import warm_experts
+from halo.kernels.fused_glu import ExpertBiasedGLU, GluCombine, fused_glu_enabled
 from halo.kernels.moe_permute import MoEExpertBiasGather
 from halo.models.moe.balancing import BALANCING_BIASES_ATTR
 from halo.models.moe.expert_layout import split_interleaved_gate_up
 from halo.models.moe.family_specs import GPT_OSS
+from halo.runtime.device_caps import BF16_TARGETS, capability
+
+logger = logging.getLogger(__name__)
 
 
 class EPGptOssMoELayer(EPMoELayerBase):
@@ -26,6 +36,75 @@ class EPGptOssMoELayer(EPMoELayerBase):
         """GptOss latches its own interleaved clamped-SwiGLU combine instead of an activation. ``alpha`` and ``limit``
         are attributes, since a substituted default corrupts every expert's clamp."""
         self._gptoss_glu = GluCombine.gptoss(experts.alpha, experts.limit)
+
+        legacy_fp8 = env_flag("HALO_GPT_OSS_FP8")
+        self._fp8_moe = env_flag("HALO_OPT_GPTOSS_FP8_MOE", legacy_fp8)
+        self._fp8_dispatch = env_flag("HALO_OPT_GPTOSS_FP8_DISPATCH", legacy_fp8)
+        self._overlap_experts = (
+            self.ep_size == 8
+            and self.expert_tp_size == 1
+            and self._use_grouped_mm
+            and not self.fp32_experts
+            and self.num_experts == 32
+            and self.top_k == 4
+            and self.hidden_dim == 2880
+            and not self.dispatcher.spans_domains
+            and fused_glu_enabled()
+            and torch.cuda.is_available()
+            and capability() in BF16_TARGETS
+        )
+        if (self._fp8_moe or self._fp8_dispatch) and (
+            not self._overlap_experts or capability() != (9, 0) or isinstance(self.dispatcher.backend, CollectiveEP)
+        ):
+            raise ValueError("GPT-OSS FP8 requires single-node Hopper EP8 grouped BF16 experts")
+        if self._fp8_dispatch:
+            self.dispatcher.backend = build_ep_backend(self.dispatcher, "legacy")
+            self.dispatcher.backend.fp8_dispatch = True
+
+    def _warm_expert_gemm(self, device, dtype, hidden):
+        if dtype == torch.bfloat16:
+            warm_experts(device)
+        super()._warm_expert_gemm(device, dtype, hidden)
+        if not self._overlap_experts:
+            return
+        banks = ("gate_proj_gmm", "up_proj_gmm", "down_proj")
+        params = [getattr(self, name + suffix, None) for name in banks for suffix in ("", "_bias")]
+        if (
+            dtype != torch.bfloat16
+            or self._expert_lora_attrs
+            or self._lowp is not None
+            or any(t is None or t.dtype != dtype or not t.is_contiguous() for t in params)
+        ):
+            if self._fp8_moe or self._fp8_dispatch:
+                raise ValueError("GPT-OSS FP8 requires unadapted contiguous BF16 expert banks and biases")
+            self._overlap_experts = False
+            return
+        warm_gpt_oss_experts(self, device, hidden)
+        if self._fp8_moe or self._fp8_dispatch:
+            logger.warning("GPT-OSS FP8 moe=%s dispatch=%s", self._fp8_moe, self._fp8_dispatch)
+
+    def _dispatch_compute_combine(self, flat, experts, weights, input_dtype):
+        if self._overlap_experts:
+            self._warm_expert_kernels(flat.device, input_dtype, flat.shape[-1], experts.shape[1])
+        if not self._overlap_experts:
+            return super()._dispatch_compute_combine(flat, experts, weights, input_dtype)
+        if input_dtype != torch.bfloat16:
+            raise ValueError("GPT-OSS expert input dtype changed after BF16 warmup")
+        self._record_expert_load(experts)
+        if self._capture_routing:
+            self._captured_routing_chunks.append(experts.detach().to(torch.int16))
+        return GptOssExperts.apply(
+            self._rank_uniform_dispatch_input(flat, weights),
+            experts,
+            weights,
+            self.gate_proj_gmm,
+            self.up_proj_gmm,
+            self.down_proj,
+            self.gate_proj_gmm_bias,
+            self.up_proj_gmm_bias,
+            self.down_proj_bias,
+            self,
+        )
 
     def _adopt_expert_params(self, experts: nn.Module, weights_already_sharded: bool = False):
         """``gate_up_proj`` is interleaved ``[g0,u0,g1,u1,...]``. Grouped GEMM and ETP store it de-interleaved, because
@@ -125,7 +204,7 @@ class EPGptOssMoELayer(EPMoELayerBase):
                 self._proj_with_bias(idx, x, "gate_proj"), self._proj_with_bias(idx, x, "up_proj")
             )
         else:
-            gated = self._gptoss_glu(*split_interleaved_gate_up(self._proj_with_bias(idx, x, "gate_up_proj")))
+            gated = self._gptoss_glu.interleaved(self._proj_with_bias(idx, x, "gate_up_proj"))
         return self._proj_with_bias(idx, gated, "down_proj")
 
     def _proj_with_bias(self, idx: int, x: torch.Tensor, weight_attr: str) -> torch.Tensor:
@@ -145,9 +224,27 @@ class EPGptOssMoELayer(EPMoELayerBase):
     ) -> torch.Tensor:
         """Three grouped GEMM calls (gate, up, down) with de-interleaved weights, each plus its expert bias."""
         gate_attr, up_attr = self._deinterleaved_gate_up_attrs()
-        gate = self._grouped_proj_with_bias(sorted_tokens, gate_attr, offs, output_dtype, sorted_expert_ids)
-        up = self._grouped_proj_with_bias(sorted_tokens, up_attr, offs, output_dtype, sorted_expert_ids)
-        gated = self._gptoss_glu(gate, up)
+        gate = self._expert_proj(sorted_tokens, gate_attr, offs, output_dtype)
+        up = self._expert_proj(sorted_tokens, up_attr, offs, output_dtype)
+        gate_bias = getattr(self, f"{gate_attr}_bias", None)
+        up_bias = getattr(self, f"{up_attr}_bias", None)
+        if (
+            self.ep_size == 8
+            and gate.is_cuda
+            and gate.numel()
+            and fused_glu_enabled()
+            and gate_bias is not None
+            and up_bias is not None
+            and gate.dtype == up.dtype == gate_bias.dtype == up_bias.dtype == torch.bfloat16
+            and all(t.is_contiguous() for t in (gate, up, gate_bias, up_bias, sorted_expert_ids))
+        ):
+            gated = ExpertBiasedGLU.apply(gate, up, gate_bias, up_bias, sorted_expert_ids, self._gptoss_glu)
+        else:
+            if gate_bias is not None:
+                gate = gate + MoEExpertBiasGather.apply(gate_bias, sorted_expert_ids)
+            if up_bias is not None:
+                up = up + MoEExpertBiasGather.apply(up_bias, sorted_expert_ids)
+            gated = self._gptoss_glu(gate, up)
         return self._grouped_proj_with_bias(gated.to(output_dtype), "down_proj", offs, output_dtype, sorted_expert_ids)
 
     def _grouped_proj_with_bias(
@@ -163,6 +260,5 @@ class EPGptOssMoELayer(EPMoELayerBase):
         store them contiguous, the per-expert loop splits one interleaved output."""
         if self._use_grouped_mm or self.expert_tp_size > 1:
             gate, up = (half.contiguous() for half in gate_up.chunk(2, dim=-1))
-        else:
-            gate, up = split_interleaved_gate_up(gate_up)
-        return self._gptoss_glu(gate, up)
+            return self._gptoss_glu(gate, up)
+        return self._gptoss_glu.interleaved(gate_up)

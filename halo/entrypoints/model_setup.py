@@ -452,6 +452,7 @@ def load_policy_model(
     args,
     *,
     vlm_run: bool,
+    pretokenized_text: bool = False,
     attn_default: str | None = None,
     init_from_scratch: bool = False,
     mtp_head: MtpHeadRequest | None = None,
@@ -469,6 +470,22 @@ def load_policy_model(
     ):
         if init_from_scratch:
             raise ValueError("init_from_scratch is not supported for VLM models.")
+        # Text rows already contain token IDs. Without an export or resume we can use the
+        # tokenizer the weight loader already validates and skip the media processors.
+        if (
+            pretokenized_text
+            and not vlm_run
+            and not context.resume_checkpoint
+            and not model_config.trust_remote_code
+            and training_config.save_strategy == "no"
+            and not training_config.push_to_hub
+            and training_config.eval_strategy == "no"
+            and not training_config.eval_on_start
+        ):
+            model, tokenizer = load_model_and_tokenizer(
+                context, training_config, model_config, args, attn_default=attn_default, mtp_head=mtp_head
+            )
+            return PolicyLoad(model, tokenizer, tokenizer, is_vlm=True)
         model, processing_class, tokenizer = _load_vlm_model_and_processor(
             context, training_config, model_config, args, vlm_run=vlm_run, attn_default=attn_default, mtp_head=mtp_head
         )
