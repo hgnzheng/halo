@@ -242,13 +242,13 @@ class TokenMetricsMixin:
         prev = getattr(self, "_local_unmasked_token_accum", None)
         self._local_unmasked_token_accum = local if prev is None else prev + local
 
-    def _drain_token_counts(self):
+    def _drain_token_counts(self, totals=None):
         """COLLECTIVE. One all-reduce read back once, and all three reset. The loss-token total stays unset until some
         rank contributes, so sequence-level trainers log nothing."""
-        accum = getattr(self, "_local_unmasked_token_accum", None)
-        input_tokens, output_tokens, flos = world_sums(
-            [self._unsummed_input_tokens, 0 if accum is None else accum, self.current_flos]
-        )
+        if totals is None:
+            accum = getattr(self, "_local_unmasked_token_accum", None)
+            totals = world_sums([self._unsummed_input_tokens, 0 if accum is None else accum, self.current_flos])
+        input_tokens, output_tokens, flos = totals
         self.state.num_input_tokens_seen += int(input_tokens)
         self.state.total_flos += flos
         self._unsummed_input_tokens = 0

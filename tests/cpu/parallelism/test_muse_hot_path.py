@@ -162,5 +162,33 @@ def test_sealed_pair_uses_only_the_captured_layout(monkeypatch):
     assert seen == [((3, 1, 3, 1), None, (0, 1), (0, 1), {"recompute": True, "layers": 2})]
 
 
+def test_softcap_exchanges_both_layouts_and_keeps_ignored_rows_zero(monkeypatch):
+    calls = []
+
+    def launch(name, grid, raw, grad, out, width, rows, peers, scale, cap):
+        assert name == "softcap" and grid == (2, rows, peers)
+        assert raw.shape == (peers, rows, width * 8)
+        t = (raw.transpose(0, 1).reshape(rows, -1) * scale / cap).tanh()
+        calls.append(grad is not None)
+        if grad is None:
+            out.copy_(t * cap)
+        else:
+            g = torch.ops.aten.tanh_backward(grad * cap, t) / cap * scale
+            out.copy_(g.view(rows, peers, -1).transpose(0, 1))
+
+    raw = torch.randn(2, 3, 2056, dtype=torch.bfloat16, generator=torch.Generator().manual_seed(42))
+    labels = torch.tensor([1, -100, 4084])
+    args = raw, labels, 0.19611613513818404, 20.0, _entropy
+    expected = scores.score_rows(*args)
+    monkeypatch.setattr(scores, "module", lambda *args: SimpleNamespace(launch=launch))
+    actual = scores.score_rows(*args)
+    for left, right in zip(actual, expected, strict=True):
+        torch.testing.assert_close(left, right, rtol=0, atol=0)
+    assert (actual[-1][:, 1] == 0).all()
+    assert scores.softcap(raw[:, :, :-1].contiguous(), 1.0, 20.0) is None
+    assert scores.softcap(raw.transpose(0, 1), 1.0, 20.0) is None
+    assert calls == [False, True]
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

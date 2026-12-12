@@ -434,9 +434,10 @@ def test_install_policy(monkeypatch, length, batch, fp8, lowp):
     monkeypatch.setenv("HALO_OPT_META_FP8", str(int(fp8)))
     warmed = []
     monkeypatch.delenv("HALO_CUDA_NVRTC", raising=False)
-    monkeypatch.setattr(sft, "warm_training", lambda unit, check, vote: warmed.append((unit, check)))
+    monkeypatch.setattr(sft, "warm_training", lambda unit, check, vote, **extra: warmed.append((unit, check, set(extra))))
     assert sft.install(model, args, pc)
-    assert warmed == ([] if lowp else [("fused_rmsnorm_swiglu", sft.check_activation)])
+    extra = set() if length * batch > 4096 else {"softcap"}
+    assert warmed == ([] if lowp else [("fused_rmsnorm_swiglu", sft.check_activation, extra)])
     assert model._muse_graph_length == (0 if lowp else length) and model._muse_fp8 == lowp
     assert model._muse_prefetch_two == (length * batch <= 4096)
     assert mlp._paired_columns and mlp._fp8_columns == mlp._fp8_down == lowp

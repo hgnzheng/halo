@@ -102,6 +102,10 @@ def _column(values: Sequence[Count], device: torch.device) -> torch.Tensor:
 def _compensated_sum(rows: torch.Tensor) -> torch.Tensor:
     """Each column summed with Neumaier's compensation, bit for bit what Python's float ``sum`` returns: its
     compensation is added only when nonzero and finite."""
+    # A one-step log has no roundoff to compensate. Add Python sum's
+    # initial zero to preserve the sign convention for negative zero.
+    if rows.size(0) == 1:
+        return rows[0] + 0.0
     total, compensation = torch.zeros_like(rows[0]), torch.zeros_like(rows[0])
     for row in rows:
         stepped = total + row

@@ -66,9 +66,8 @@ _MULTI_TENSOR_LAUNCH_CAPABILITIES = frozenset({(10, 0), (10, 3)})
 # costs about what a lone launch's program does; more would leave a launch of small tensors too few programs to fill
 # the GPU.
 _BLOCKS_PER_PROGRAM = 16
-# 64K registers over 2,048 threads, a lone tensor's launch's count. Uncapped, the per-tensor scalars a program holds
-# across its blocks take 48, and an SM fits 5 programs instead of 8.
-_ADAM_MAX_REGISTERS = 32
+# At 32 registers the table lookup spills. Masked tail blocks need more than 40.
+_ADAM_MAX_REGISTERS = 64
 # Triton's launcher specializes an integer argument as divisible when it is a multiple of this, and a pointer
 # argument when its address is.
 _DIVISIBILITY = tl.constexpr(16)

@@ -6,6 +6,7 @@ import torch
 
 from halo.env import env_flag
 from halo.hardware import DeviceCapabilities
+from halo.kernels.cuda_nvrtc.runtime import aligned, module
 
 
 @lru_cache(maxsize=8)
@@ -35,27 +36,66 @@ def _loss_and_grad(logits, labels, valid):
     return losses, scores.masked_fill_(~valid[:, None], 0).to(logits.dtype)
 
 
-def score_rows(raw, labels, scale, cap, entropy_fn):
-    # The exchange returns [peer, token, vocabulary]. Place each peer's
-    # columns in the same row during scaling, without a separate transpose copy.
+def softcap(raw, scale, cap, grad=None):
+    """Convert exchanged BF16 scores to token order, or their gradients back to peer order."""
+    lib = module("softcap", raw)
+    if lib is None or raw.ndim != 3 or raw.dtype != torch.bfloat16 or raw.is_neg() or not aligned(raw):
+        return None
+    peers, rows, width = raw.shape
+    if not (
+        0 < peers < 65536 and 0 < rows < 65536 and 0 < raw.numel() < 8 * 2**31
+        and width % 8 == 0 and type(scale) is float and type(cap) is float and cap > 0
+    ):
+        return None
+    if grad is not None and (grad.shape != (rows, peers * width) or grad.dtype != raw.dtype or not aligned(raw, grad)):
+        raise ValueError("Expected an aligned BF16 gradient with the same layout as the softcapped logits")
+    out = raw.new_empty(rows, peers * width) if grad is None else torch.empty_like(raw)
+    grid = ((width + 2047) // 2048, rows, peers)
+    lib.launch("softcap", grid, raw, grad, out, width // 8, rows, peers, scale, cap)
+    return out
+
+
+def check_softcap(device, scale, cap):
+    """Test every finite BF16 input at the configured scale, including the reverse layout."""
+    bits = torch.arange(65536, device=device, dtype=torch.int32).short()
+    raw = bits.view(torch.bfloat16).view(2, 32, -1)
+    raw.masked_fill_(~raw.isfinite(), 0)
+    x = raw.transpose(0, 1).reshape(32, -1)
+    t = (x * scale / cap).tanh()
+    grad = ((bits.int() % 509 - 254).float() / 257).bfloat16().view_as(x)
+    ref = torch.ops.aten.tanh_backward(grad * cap, t).div_(cap).mul_(scale)
+    actual = softcap(raw, scale, cap, grad)
+    return bool((softcap(raw, scale, cap) == t * cap).all() & (actual == ref.view(32, 2, -1).transpose(0, 1)).all())
+
+
+def _scaled_tanh(raw, scale, cap):
     if raw.ndim == 3:
         peers, rows, width = raw.shape
         scaled = raw.new_empty(rows, peers, width)
         torch.mul(raw.transpose(0, 1), scale, out=scaled)
-        t = scaled.view(rows, -1).div_(cap).tanh_()
-    else:
-        t = ((raw * scale) / cap).tanh()
-    logits = t * cap
+        return scaled.view(rows, -1).div_(cap).tanh_()
+    return ((raw * scale) / cap).tanh()
+
+
+def score_rows(raw, labels, scale, cap, entropy_fn):
+    # The exchange returns [peer, token, vocabulary]. Place each peer's
+    # columns in the same row during scaling, without a separate transpose copy.
+    t = None
+    if (logits := softcap(raw, scale, cap)) is None:
+        t = _scaled_tanh(raw, scale, cap)
+        logits = t * cap
     valid = labels.ne(-100)
     losses, grad = _loss_and_grad(logits, labels, valid)
     correct = ((logits.argmax(-1) == labels) & valid).sum()
     entropy = (entropy_fn(logits) * valid).float().sum()
+    if t is None:
+        return losses.sum(), correct, entropy, softcap(raw, scale, cap, grad)
     # Both inputs are private to this tile. Reuse the CE derivative for
     # the softcap adjoint before the peer-major write.
     torch.ops.aten.tanh_backward.grad_input(grad.mul_(cap), t, grad_input=grad)
     grad.div_(cap)
     if raw.ndim == 3:
-        # Restore the peer-major send layout on the last BF16 multiplication.
+        peers, rows, width = raw.shape
         grad = torch.mul(grad.view(rows, peers, width).transpose(0, 1), scale, out=torch.empty_like(raw))
     else:
         grad.mul_(scale)

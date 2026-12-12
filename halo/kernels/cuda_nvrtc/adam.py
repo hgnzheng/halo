@@ -184,20 +184,21 @@ def _verified(library, check):
     return False
 
 
-def warm_training(unit, check, rank_min):
+def warm_training(unit, check, rank_min, **extra_checks):
     """COLLECTIVE. Admit each module only if it passes on every rank before graph capture."""
+    checks = {unit: check, _UNIT: _check_adam, **extra_checks}
     libraries = {}
     activate({})
     try:
-        loaded = warm(torch.device("cuda"), unit, _UNIT, prepare={_UNIT: descriptor_writer})
+        loaded = warm(torch.device("cuda"), *checks, prepare={_UNIT: descriptor_writer})
         activate(loaded)
-        for name, probe in ((unit, check), (_UNIT, _check_adam)):
+        for name, probe in checks.items():
             if name in loaded and _verified(loaded[name], probe):
                 libraries[name] = loaded[name]
     finally:
         activate({})
-    votes = rank_min([int(name in libraries) for name in (unit, _UNIT)])
-    for name, enabled in zip((unit, _UNIT), votes, strict=True):
+    votes = rank_min([int(name in libraries) for name in checks])
+    for name, enabled in zip(checks, votes, strict=True):
         if not enabled:
             libraries.pop(name, None)
             logger.warning("Using the original kernels for %s on every rank", name)

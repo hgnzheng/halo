@@ -163,3 +163,19 @@ extern "C" __global__ void rotate_qk(const bf* q, const bf* k, const bf* c, cons
 #endif
     (query ? oq : ok)[(row*gridDim.x + t)*128 + i] = out;
 }
+
+// The gate may be the last column group of a packed QKV projection.
+extern "C" __global__ void attention_gate(const float4* x, const float4* gate, float4* y, float4* sigmoid,
+                                          int width, int stride, int n) {
+    int i = blockIdx.x*256 + threadIdx.x;
+    if (i >= n) return;
+    int row = i / width;
+    Vec v = {x[i]}, g = {gate[i + row*(stride-width)]}, p, s;
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        s.lane[j] = rn(1.f / (1.f + expf(-fp(g.lane[j]))));
+        p.lane[j] = rn(fp(v.lane[j]) * fp(s.lane[j]));
+    }
+    sigmoid[i] = s.raw;
+    y[i] = p.raw;
+}

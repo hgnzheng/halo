@@ -208,10 +208,10 @@ def test_a_plain_step_reads_its_metrics_back_only_for_the_efficiency_callback(ru
         assert _metric_reads(reads) == expected, f"rank {rank}: {reads}"
 
 
-def test_a_logged_step_reads_the_world_metrics_and_the_token_counts_once_each(runs):
-    """The loss metrics' flush and the token counters' sum, beside a measured step's own."""
+def test_a_logged_step_reads_world_metrics_and_token_counts_together(runs):
+    """One read for the joint flush in addition to the efficiency callback."""
     efficiency, results = runs
-    logged = {("tolist", "halo/trainers/metrics/world_metrics.py"): 2}
+    logged = {("tolist", "halo/trainers/metrics/world_metrics.py"): 1}
     expected = Counter(logged) + Counter(_MEASURED_STEP_READS) if efficiency else logged
     for rank, result in enumerate(results):
         reads = result["reads"][LOGGED_STEP]

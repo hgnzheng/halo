@@ -17,6 +17,7 @@ from halo.distributed.tensor_parallel.muse_glimmer.decoder import install_decode
 from halo.distributed.tensor_parallel.muse_glimmer.loss import head_loss, target_rows
 from halo.distributed.tensor_parallel.muse_glimmer.pointwise import Rotary, mlp_forward
 from halo.distributed.tensor_parallel.muse_glimmer.projections import fp8_shape
+from halo.distributed.tensor_parallel.muse_glimmer.scores import check_softcap
 from halo.distributed.tensor_parallel.muse_glimmer.sequence_parallel import supports_replay_workload
 from halo.distributed.tensor_parallel.muse_glimmer.vocabulary import streaming_head
 from halo.env import env_flag
@@ -179,7 +180,13 @@ def install(model, args, pc):
     )
     activate({})
     if use_cuda:
-        warm_training("fused_rmsnorm_swiglu", check_activation, rank_min)
+        cfg = model.config.text_config
+
+        def verify_scores(device):
+            return check_softcap(device, cfg.output_multiplier, cfg.final_logit_softcapping)
+
+        checks = {} if model._muse_stream else {"softcap": verify_scores}
+        warm_training("fused_rmsnorm_swiglu", check_activation, rank_min, **checks)
     return enabled
 
 

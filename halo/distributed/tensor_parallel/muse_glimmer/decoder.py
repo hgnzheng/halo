@@ -14,7 +14,7 @@ from halo.distributed.tensor_parallel.muse_glimmer.projections import AttentionC
 from halo.distributed.tensor_parallel.muse_glimmer.replay import DecoderReplay
 from halo.distributed.tensor_parallel.muse_glimmer.row_parallel import RowLinear
 from halo.distributed.tensor_parallel.muse_glimmer.sequence_parallel import checkpoint_decoder
-from halo.kernels.cuda_nvrtc.activation import residual_norm
+from halo.kernels.cuda_nvrtc.activation import attention_gate, residual_norm
 from halo.models.attention.layout import TP_OUTPUT_SHARD_SIZE_ATTR
 from halo.models.gradient_checkpointing import in_backward_pass
 
@@ -83,7 +83,7 @@ def _attention(layer, group, rmsnorm, mask, kwargs, x, weights, rotary):
             q, k = muse.apply_rotary_pos_emb(q, k, *rotary)
     attention = muse.ALL_ATTENTION_FUNCTIONS.get_interface(a.config._attn_implementation, muse.eager_attention_forward)
     y, _ = attention(a, q, k, v, mask, dropout=0.0, scaling=a.scaling, sliding_window=a.sliding_window, **kwargs)
-    y = y.reshape_as(gate) * gate.sigmoid()
+    y = attention_gate(y.reshape_as(gate), gate)
     y = RowLinear.apply(y, out, group) if y.is_cuda else SumAcrossGroup.apply(F.linear(y, out), group)
     return residual_norm(y, x, n2, layer.post_attention_layernorm.eps, rmsnorm)
 

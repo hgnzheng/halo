@@ -268,5 +268,25 @@ def test_accumulator_resets_after_a_drain():
     assert ranks[0]._total_train_tokens == first
 
 
+@pytest.mark.parametrize("empty", [True, False])
+def test_sft_counts_share_the_loss_reduction(empty, monkeypatch):
+    rank = _rank(cp=False, replication=2)
+    rank.state = types.SimpleNamespace(num_input_tokens_seen=7, total_flos=0)
+    rank._unsummed_input_tokens = 12
+    rank._local_unmasked_token_accum = torch.tensor(10)
+    rank.current_flos = 123.0
+    if not empty:
+        rank._loss_metrics["train"].sum("attended_tokens", 18)
+    monkeypatch.setattr("halo.trainers.metrics.token_metrics.world_sums", lambda _: pytest.fail("second reduction"))
+    totals = rank._drain_loss_metrics(include_counts=True)
+    rank._drain_token_counts(totals)
+    assert rank.state.num_input_tokens_seen == 19
+    assert rank.state.total_flos == 123
+    assert rank._cumulative_unmasked_output_tokens == 5
+    assert rank._unsummed_input_tokens == rank.current_flos == 0
+    assert rank._local_unmasked_token_accum is None
+    assert dict(rank._metrics["train"]) == ({} if empty else {"num_attended_tokens_seen": [9]})
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

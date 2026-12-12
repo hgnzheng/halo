@@ -134,6 +134,44 @@ def rotate_qk(q, k, c, s, scale, back):
     return oq, ok
 
 
+class _AttentionGate(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, gate, lib):
+        y, sigmoid = torch.empty_like(x), torch.empty_like(x)
+        n = x.numel() // 8
+        lib.launch("attention_gate", (n + 255) // 256, x, gate, y, sigmoid, x.size(-1) // 8, gate.stride(-2) // 8, n)
+        ctx.save_for_backward(x, sigmoid)
+        return y
+
+    @staticmethod
+    def backward(ctx, grad):
+        x, sigmoid = ctx.saved_tensors
+        return grad * sigmoid, torch.ops.aten.sigmoid_backward(grad * x, sigmoid), None
+
+
+def attention_gate(x, gate):
+    lib = module(_UNIT, x)
+    if (
+        lib is not None
+        and x.dtype == gate.dtype == torch.bfloat16
+        and x.shape == gate.shape
+        and x.ndim == 3
+        and x.device == gate.device
+        and not (x.is_neg() or gate.is_neg())
+        and aligned(x)
+        and gate.stride(-1) == 1
+        and gate.stride(-2) % 8 == 0
+        and x.size(-1) % 8 == 0
+        and gate.data_ptr() % 16 == 0
+        and gate.stride(-2) >= x.size(-1)
+        and (len(gate) == 1 or gate.stride(0) == gate.size(1) * gate.stride(1))
+        and 0 < gate.stride(1) * gate.size(1) * len(gate) < 8 * 2**31
+        and x.size(-1) > 0
+    ):
+        return _AttentionGate.apply(x, gate, lib)
+    return x * gate.sigmoid()
+
+
 def check_activation(device):
     """Compare the BF16 forward and adjoint paths using deterministic scratch tensors."""
 
@@ -164,6 +202,9 @@ def check_activation(device):
     checks.extend(
         [(swiglu(g, u) == expected).all(), (product == expected).all(), (dg == ref_g).all(), (du == ref_u).all()]
     )
+    gate = sample(2, 7, 48)[:, :, 16:].requires_grad_()
+    value = sample(*gate.shape).requires_grad_()
+    compare(attention_gate(value, gate), value * gate.sigmoid(), (value, gate), sample(*value.shape))
     # Unequal head counts, shared positions and distinct sine halves
     # exercise the transpose and the adjoint's swapped table access.
     q = sample(2, 3, 2, 128).transpose(1, 2)

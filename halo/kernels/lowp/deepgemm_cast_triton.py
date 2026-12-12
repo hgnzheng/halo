@@ -12,10 +12,10 @@ from halo.kernels.lowp.fake_quant_triton import e2m1_round, mul_rn
 from halo.kernels.lowp.quantization import E2M1_MAX, E4M3_MAX, FORMAT_BLOCK_SIZE
 
 TILE = 128  # DeepGEMM's fp8 scale granularity along either axis
-# Tuned on DeepSeek-V3's EP4 operands on B300 (SM103): 16 rows on one warp (1x128), 64 columns on four (128x1).
+# Each warp processes 16 rows (1x128). Eight warps share a tile of 64 columns (128x1).
 _ROWS_PER_PROGRAM, _ROWS_WARPS = 16, 1
-_COLS_PER_PROGRAM, _COLS_WARPS = 64, 4
-_BLOCK_WARPS = 4
+_COLS_PER_PROGRAM, _COLS_WARPS = 64, 8
+_BLOCK_WARPS = 16  # Keep the 128 x 128 maximum and cast in registers.
 _FP4_BK, _FP4_BN, _FP4_WARPS = 32, 32, 1  # one 32-wide group of 32 rows per warp
 # The reference casts scale a group by max(amax, 1e-4): right for activations and weights, but a gradient group whose
 # largest element is under 1e-7 would then land in e4m3's subnormals, and under 5e-10 round to zero. A mean-reduced
