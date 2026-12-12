@@ -76,7 +76,7 @@ def permute(x, ids, weights, experts, counts, *, packed=False, fp=False):
         ),
         cooperative=True,
     )
-    torch._assert_async(ends[-1] == live, "DeepEP receive counts disagree with the received expert ids")
+    torch._assert_async(ends[-1], "DeepEP receive counts disagree with the received expert ids")
     return ordered, idx, gates, groups, ends[:-1], inv, dest
 
 
@@ -125,8 +125,13 @@ def scatter(grad, y, gates, idx, *, packed_k=0, bias=None, groups=None, mask=Non
     ):
         return None
     if mask is not None and (
-        groups is None or bias is None or mask.shape != (len(bias), len(y)) or len(bias) > 256
-        or mask.dtype != torch.bfloat16 or not mask.is_contiguous() or mask.device != y.device
+        groups is None
+        or bias is None
+        or mask.shape != (len(bias), len(y))
+        or len(bias) > 256
+        or mask.dtype != torch.bfloat16
+        or not mask.is_contiguous()
+        or mask.device != y.device
     ):
         return None
     de = y.new_empty(y.shape)

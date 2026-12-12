@@ -23,6 +23,11 @@ NONLOCAL_EXPERT_ID_MESSAGE = (
 )
 
 
+def _scan_chunk(e_pad: int) -> int:
+    # A tall column scan spills registers on Blackwell even when the tile has few experts.
+    return min(256, max(1, _SCAN_TILE // e_pad))
+
+
 @triton.jit
 def _block_slots(experts_ptr, n_rows, n_local, TOP_K: tl.constexpr, K_PAD: tl.constexpr, ROWS: tl.constexpr):
     # This program's ROWS rows as ROWS * K_PAD lanes in slot order; lanes past TOP_K or the last row hold no slot.
@@ -170,7 +175,7 @@ def route_slots(experts, weights, num_local_experts, counts, *, alignment=1):
         num_local_experts,
         n_valid,
         E_PAD=e_pad,
-        CHUNK=max(1, _SCAN_TILE // e_pad),
+        CHUNK=_scan_chunk(e_pad),
         ALIGN=alignment,
     )
     # Before the placement, as a wrong total would write past the outputs the counts sized or leave them short.

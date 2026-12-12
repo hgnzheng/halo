@@ -114,3 +114,7 @@ def test_segmented_from_transport_counts():
     for a, b in ((x, w), (x.T, grad)):
         ref = segmented_product(a, b, torch.tensor([2, 2, 7]))
         torch.testing.assert_close(segmented_product(a, b, None, counts=(2, 0, 5)), ref)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

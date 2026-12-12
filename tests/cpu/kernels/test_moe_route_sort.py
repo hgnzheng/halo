@@ -100,6 +100,13 @@ def test_mis_sized_counts_raise():
         sort_routing_by_expert(torch.zeros(2, 2, dtype=torch.long), torch.rand(2, 2), 4, (3, 1))
 
 
+def test_scan_limits_both_column_length_and_total_elements():
+    for experts in (1, 2, 4, 8, 16, 32, 64, 128, 256):
+        rows = moe_route_sort._scan_chunk(experts)
+        assert 0 < rows <= 256 and rows & (rows - 1) == 0
+        assert rows * experts <= moe_route_sort._SCAN_TILE
+
+
 @pytest.mark.parametrize("target", _TARGETS, ids=lambda target: f"sm_{target.arch}")
 @pytest.mark.parametrize(("top_k", "local_experts"), _SHAPES)
 def test_the_kernels_compile_for_every_target(target, top_k, local_experts):
@@ -107,7 +114,7 @@ def test_the_kernels_compile_for_every_target(target, top_k, local_experts):
     block = {"TOP_K": top_k, "K_PAD": k_pad, "ROWS": moe_route_sort._BLOCK_SLOTS // k_pad, "E_PAD": e_pad}
     kernels = (
         (moe_route_sort._histogram_kernel, block),
-        (moe_route_sort._scan_kernel, {"E_PAD": e_pad, "CHUNK": max(1, moe_route_sort._SCAN_TILE // e_pad)}),
+        (moe_route_sort._scan_kernel, {"E_PAD": e_pad, "CHUNK": moe_route_sort._scan_chunk(e_pad)}),
         (moe_route_sort._place_kernel, {**block, "LANE_BITS": moe_route_sort._LANE_BITS}),
     )
     pointer_types = {"experts_ptr": "*i64", "weights_ptr": "*fp32", "sorted_token_ptr": "*i64"}

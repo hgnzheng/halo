@@ -58,6 +58,25 @@ float __shfl_xor_sync(unsigned, float x, int delta) {
     __syncthreads();
     return other;
 }
+int __shfl_up_sync(unsigned, int x, int delta) {
+    static int tmp[256];
+    int t=threadIdx.x;
+    tmp[t]=x;
+    __syncthreads();
+    int other=(t%32>=delta) ? tmp[t-delta] : x;
+    __syncthreads();
+    return other;
+}
+int __reduce_add_sync(unsigned, int x) {
+    static int tmp[256];
+    int t=threadIdx.x;
+    tmp[t]=x;
+    __syncthreads();
+    int sum=0;
+    for(int j=0;j<32;++j) sum+=tmp[(t&~31)+j];
+    __syncthreads();
+    return sum;
+}
 #include "experts.cu"
 extern "C" void run(void (*invoke)(void**), void** args, int blocks) {
     pthread_barrier_init(&barrier,nullptr,256);
@@ -166,6 +185,21 @@ def test_numerical_startup_check_and_fallback(monkeypatch, host):
     assert runtime.warmed("experts", x) is host
     assert runtime.warmed("adamw", x) is None
     assert runtime._candidate.get() is None
+
+
+def test_route_prefix_across_warps(monkeypatch, host):
+    monkeypatch.setattr(experts, "warmed", lambda *_: host)
+    ids = torch.arange(512).reshape(64, 8).remainder(256)
+    ids[0, 0], ids[-1, -2] = -1, 31
+    counts = torch.bincount(ids[ids >= 0], minlength=256)
+    x = torch.arange(256).reshape(64, 4).bfloat16()
+    weights = torch.ones_like(ids, dtype=torch.float32)
+    plan = experts.permute(x, ids, weights, 256, counts.tolist(), packed=True)
+    assert torch.equal(plan[4], counts.cumsum(0))
+    assert torch.equal(plan[1], ids.flatten().argsort(stable=True)[1:])
+    counts[0] += 1
+    with pytest.raises(RuntimeError, match="receive counts disagree"):
+        experts.permute(x, ids, weights, 256, counts.tolist(), packed=True)
 
 
 @pytest.mark.parametrize("packed,fp", [(True, False), (False, True), (False, False)])
@@ -297,3 +331,7 @@ def test_unsupported_views_keep_native_path(monkeypatch):
     x = torch.ones(3, 16, dtype=torch.bfloat16)
     assert not experts.glu(x[:, 1:9], x[:, 8:], x[:, :8])
     assert experts.combine(x.T, torch.zeros(3, 1, dtype=torch.long)) is None
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
