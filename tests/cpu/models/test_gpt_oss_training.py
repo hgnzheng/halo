@@ -84,10 +84,10 @@ def test_retention_order_and_pressure(monkeypatch):
     monkeypatch.setattr(memory, "plan_layers", lambda model: layers)
     monkeypatch.setattr(memory, "memory_snapshot", lambda: Memory(80 << 30, 80 << 30))
     monkeypatch.setattr(torch.cuda, "memory_allocated", lambda: 20 << 30)
-    monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda: 72 << 30)
+    monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda: 76 << 30)
     callback = memory.GptOssMemory(16384)
     callback.on_train_begin(None, None, None, model)
-    assert callback.retained == 13
+    assert callback.retained == 15
     assert all(not layer.gradient_checkpointing for layer in layers[1::2])
     callback.steps = 2
     callback.on_step_end(None, None, None, model)
