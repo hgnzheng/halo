@@ -43,7 +43,7 @@ def choose_block_cache(opts, weights, free, tokens):
     # Replacing both BF16 banks with two FP8 orientations is approximately memory neutral.
     # Leave room for the largest conversion, head workspace, and the eager checkpoint peak.
     extra = 2 * cache_size(weights) - sum(w.nbytes for w in weights)
-    reserve = (6 << 30) + max(0, tokens) * (2 << 20)
+    reserve = 3 * max(w.nbytes for w in weights) + max(0, tokens) * (2 << 20)
     if opts.w13_grouped == "auto" and free < extra + reserve:
         logger.info("Mini using budgeted native transposes with %d bytes free before conversion", free)
         return False

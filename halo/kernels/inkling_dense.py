@@ -125,7 +125,7 @@ class PackedQKV(torch.autograd.Function):
 
 
 @torch.no_grad()
-def prepare_qkv(layers):
+def prepare_qkv(layers, budget=None):
     count = 0
     for layer in layers:
         if getattr(layer, "attention_type", None) != "sliding_attention":
@@ -144,6 +144,12 @@ def prepare_qkv(layers):
         previous = getattr(attn, "_inkling_qkv", None)
         key = signature(weights)
         if previous is None or previous[0] != key or previous[1] != modules:
+            if budget is not None:
+                need = sum(w.nbytes for w in weights)
+                if need > budget:
+                    attn._inkling_qkv = None
+                    continue
+                budget -= need
             attn._inkling_qkv = key, modules, torch.cat(weights), tuple(w.size(0) for w in weights)
         count += 1
     return count

@@ -76,7 +76,6 @@ def test_only_native_cache_competes_with_tapes(native):
         256 * MIB,
         32 * MIB,
         16 * MIB,
-        high_capacity=False,
         hybrid=True,
         cache_enabled=native,
         recurrent_bytes=96 * MIB,

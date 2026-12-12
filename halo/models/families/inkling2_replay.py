@@ -9,16 +9,22 @@ from functools import wraps
 
 import torch
 
+from halo.hardware import physical_budget
 from halo.kernels import inkling_mini
 from halo.kernels.inkling_dense import prepare_projections, prepare_qkv
 from halo.kernels.inkling_loop_lora import loop_candidates
 from halo.kernels.inkling_memory import checkpoint_message_outputs
 from halo.kernels.inkling_projection_cache import ProjectionCacheError
-from halo.kernels.inkling_retention import capture_plans, head_reserve, tape_budget
+from halo.kernels.inkling_retention import (
+    capture_plans,
+    head_reserve,
+    is_capture_unavailable,
+    tape_budget,
+    uses_chunked_loss,
+)
 from halo.kernels.inkling_triton_kernels_v5 import (
     FullLoopGraph,
     ReplayParityError,
-    _capture_unavailable,
     _FusionScope,
     capture_with_backoff,
 )
@@ -134,6 +140,7 @@ def install_full_loop(backbone):
     static_pos = static_mask = layout_key = None
     warmups = training_calls = last_replay_call = 0
     warmup_peak = 0
+    warmup_layout = None
 
     def observe_warmup_gradient(grad):
         # The trainer resets its allocator peak at each step begin. Read it as
@@ -187,7 +194,7 @@ def install_full_loop(backbone):
     @wraps(forward)
     def wrapped(*args, **kwargs):
         nonlocal graph, static_pos, static_mask, layout_key, warmups
-        nonlocal training_calls, last_replay_call, disabled
+        nonlocal training_calls, last_replay_call, disabled, warmup_peak, warmup_layout
         training_calls += int(backbone.training and torch.is_grad_enabled())
         x = kwargs.get("inputs_embeds")
         pos, mask = kwargs.get("position_ids"), kwargs.get("attention_mask")
@@ -241,9 +248,10 @@ def install_full_loop(backbone):
             hidden = compact_forward(x, positions, build_masks(x, positions, mask))
             return output_type(last_hidden_state=hidden)
 
-        def bypass():
+        def bypass(reason):
             nonlocal disabled
             graph.bypasses += 1
+            logger.info("Mini loop replay bypass (%s), captured shape=%s", reason, layout_key[0])
             if opts.allocator_limit and not graph.pending:
                 # A second eager forward cannot reuse the captured private pool.
                 disabled = True
@@ -251,13 +259,8 @@ def install_full_loop(backbone):
                 torch.cuda.empty_cache()
             return eager()
 
-        if not eligible or warmups < 2 or disabled:
-            if graph is not None:
-                return bypass()
-            if eligible and opts.w8_gc and x.requires_grad:
-                x.register_hook(observe_warmup_gradient)
-            warmups += int(bool(eligible))
-            return eager()
+        if not eligible or disabled:
+            return bypass("ineligible call") if graph is not None else eager()
         # Position/mask values determine the sparse FlexAttention block lists and
         # convolution document boundaries. Never replay stale descriptors on a new layout.
         input_layout = (
@@ -268,34 +271,54 @@ def install_full_loop(backbone):
             torch.is_autocast_enabled("cuda"),
             torch.get_autocast_dtype("cuda"),
             pos is None,
+            uses_chunked_loss(),
         )
+        if graph is None:
+            if input_layout != warmup_layout:
+                warmup_layout, warmups, warmup_peak = input_layout, 0, 0
+            if warmups < 2:
+                if opts.w8_gc and x.requires_grad:
+                    x.register_hook(observe_warmup_gradient)
+                warmups += 1
+                return eager()
         if graph is not None:
             guard_start = time.perf_counter()
             if graph.pending or input_layout != layout_key or torch.cuda.current_stream(x.device) != graph.stream:
-                return bypass()
+                return bypass("shape, stream or pending backward")
             mask_ok = _layout_matches(mask, static_mask, pos, static_pos, defer=True)
             start = time.perf_counter()
             valid = graph.bindings.matches()
             graph.last_bindings_ms = (time.perf_counter() - start) * 1000
             if not valid or not mask_ok:
-                return bypass()
+                return bypass("bindings" if not valid else "document layout")
             graph.last_guard_ms = (time.perf_counter() - guard_start) * 1000
         else:
             tokens = x.shape[0] * x.shape[1]
-            head_bytes = head_reserve(tokens, config.unpadded_vocab_size, opts.w8_chunked_head, opts.static_head)
-            budget = tape_budget(x.device, warmup_peak, head_bytes)
+            head_bytes = head_reserve(tokens, config.unpadded_vocab_size, uses_chunked_loss(), opts.static_head)
+            params = [p for p in backbone.parameters() if p.requires_grad]
+            copies = 2 * (x.nbytes + sum(p.nbytes for p in params))
+            budget = max(0, tape_budget(x.device, warmup_peak, head_bytes) - copies)
+            logger.info(
+                "Mini batch=%d length=%d warmup_peak=%d head_reserve=%d chunked=%s tape_budget=%d",
+                *x.shape[:2],
+                warmup_peak,
+                head_bytes,
+                uses_chunked_loss(),
+                budget,
+            )
             # The graph pool and packed projections are optional. Preserve
             # checkpointed training at shapes already near the allocator cap.
             if not budget:
                 logger.warning("Mini has no graph headroom at %d tokens. Keeping eager checkpoints", tokens)
                 disabled = True
                 return eager()
+            before = torch.cuda.memory_allocated(x.device)
             if opts.dense_fp8:
                 # Also validate after any load or parameter swap between installation and capture.
                 prepare_projections(backbone.layers)
-            elif opts.fuse_lora and opts.w7_lora_split and budget >= 1 << 30:
+            elif opts.fuse_lora and opts.w7_lora_split:
                 try:
-                    logger.info("Mini packed BF16 QKV on %d physical layers", prepare_qkv(backbone.layers))
+                    logger.info("Mini packed BF16 QKV on %d physical layers", prepare_qkv(backbone.layers, budget))
                 except torch.OutOfMemoryError:
                     for layer in backbone.layers:
                         layer.self_attn._inkling_qkv = None
@@ -336,8 +359,9 @@ def install_full_loop(backbone):
                     return_dict=True,
                 ).last_hidden_state
 
-            params = [p for p in backbone.parameters() if p.requires_grad]
-            budget = min(budget, tape_budget(x.device, warmup_peak, head_bytes))
+            # Packs and static mask tensors persist alongside the entire measured peak.
+            growth = max(0, torch.cuda.memory_allocated(x.device) - before)
+            budget = max(0, min(budget - growth, tape_budget(x.device, warmup_peak + growth, head_bytes) - copies))
             retain = visit_budget(opts.w8_gc, tokens, budget, opts.w9_policy)
             dense = not opts.fp8_moe and supports_bf16_regions(backbone.layers)
             adaptive = (
@@ -373,12 +397,15 @@ def install_full_loop(backbone):
                 torch.cuda.empty_cache()
                 free, total = torch.cuda.mem_get_info(x.device)
                 limit = int(total * torch.cuda.get_per_process_memory_fraction(x.device))
-                available = min(free, limit - torch.cuda.memory_reserved(x.device))
-                if available < head_bytes + (1 << 30):
+                available = min(physical_budget(free, total), limit - torch.cuda.memory_reserved(x.device))
+                # Replay clones the output and copies gradients out of the private pool.
+                if available < head_bytes + x.nbytes + sum(buf.nbytes for buf in candidate.packed):
                     raise torch.OutOfMemoryError("insufficient headroom for the vocabulary projection")
                 return candidate
 
-            if adaptive and opts.measured_tapes and opts.w8_gc:
+            if not budget:
+                logger.warning("Mini static allocations exhausted the graph budget. Keeping eager checkpoints")
+            elif adaptive and opts.measured_tapes and opts.w8_gc:
                 allowed = visit_plan(backbone.layers, opts.w8_gc)
                 mlp = backbone.layers[0].mlp
                 pair = getattr(mlp, "_halo_fp8_experts", None)
@@ -401,16 +428,20 @@ def install_full_loop(backbone):
                         budget,
                         gate_bytes,
                         down_bytes,
-                        high_capacity=budget >= 48 << 30,
                         hybrid=opts.hybrid_tapes,
                         cache_enabled=not dense and opts.budget_dx and getattr(pair.gate, "scratch", None) is not None,
                         recurrent_bytes=0 if dense else 12 * (gate.nbytes + down.nbytes),
                     )
                     logger.info(
-                        "Mini tokens=%d tape budget=%d estimated full bytes=%d",
+                        "Mini tokens=%d capture budget=%d estimated full bytes=%d full-attention visit ms=%.3f",
                         tokens,
                         budget,
                         sum(costs[v]["full"].live for v in allowed),
+                        sum(
+                            costs[v]["full"].ms
+                            for v, layer in enumerate(_VISITS)
+                            if getattr(backbone.layers[layer], "attention_type", None) == "full_attention"
+                        ),
                     )
                     selected_plan = next(plans)
                     if (
@@ -418,7 +449,7 @@ def install_full_loop(backbone):
                         and opts.loop_gradients
                         and not opts.w6_close
                         and fusion_scope is not None
-                        and len(allowed) == 48
+                        and len(selected_plan[0]) == len(_VISITS)
                         and all(mode == "full" for mode in selected_plan[0].values())
                     ):
                         spare = budget - sum(costs[v]["full"].live for v in allowed)
@@ -441,7 +472,7 @@ def install_full_loop(backbone):
                     except (torch.OutOfMemoryError, ProjectionCacheError, ReplayParityError) as exc:
                         logger.warning("Inkling capture rejected plan=%s: %s", selected_plan, exc)
                     except RuntimeError as exc:
-                        if not _capture_unavailable(exc):
+                        if not is_capture_unavailable(exc):
                             raise
                         logger.warning("Inkling Wave 13 stream capture unavailable: %s", exc)
                         break
@@ -480,7 +511,7 @@ def install_full_loop(backbone):
                 for layer in backbone.layers:
                     if hasattr(layer.self_attn, "_inkling_qkv"):
                         layer.self_attn._inkling_qkv = None
-                static_mask = static_pos = None
+                static_mask = static_pos = masks = None
                 gc.collect()
                 torch.cuda.empty_cache()
                 disabled = True
@@ -530,7 +561,7 @@ def install_full_loop(backbone):
             graph.static_tensors = (static_pos, masks, static_mask)
             layout_key = input_layout
         if opts.allocator_limit and any(p.grad is not None for p in graph.params):
-            return bypass()
+            return bypass("existing gradients")
         before = graph.replays
         hidden = graph(x)
         if graph.replays > before:

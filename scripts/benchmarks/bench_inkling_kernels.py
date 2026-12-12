@@ -1,5 +1,5 @@
-"""Single-H100 smoke test. Run in the patched Halo environment:
-python scripts/benchmarks/bench_inkling_kernels_h100.py --iterations 5
+"""Check the Mini operators on a single BF16 device.
+python scripts/benchmarks/bench_inkling_kernels.py --iterations 5
 
 Use --halo-root to select a patched Halo checkout. By default, the benchmark
 compares operators and checkpointed small loops without loading weights.
@@ -21,6 +21,7 @@ import triton
 from torch.profiler import ProfilerActivity, profile
 from torch.utils.checkpoint import checkpoint
 
+from halo.hardware import DeviceCapabilities
 from halo.models.families.inkling2_messages import message_stack, with_message_cache
 from halo.optimizers import adamw_bf16 as adam
 from halo.optimizers.adamw_bf16 import multi_tensor_adamw
@@ -312,7 +313,7 @@ def main():
     global BITWISE, PROFILE_LAUNCHES
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--iterations", type=int, default=5)
-    parser.add_argument("--tokens", type=int, default=128, help="microbenchmark rows; use 1024 for the archived shape")
+    parser.add_argument("--tokens", type=int, default=128, help="positive row count for the microbenchmark")
     parser.add_argument("--halo-root", type=Path, help="repository with parity-clean Wave 5 applied")
     parser.add_argument("--bitwise", action="store_true", help="require every operator and gradient bit to match")
     parser.add_argument(
@@ -324,9 +325,9 @@ def main():
     if args.iterations < 1 or args.tokens < 1:
         parser.error("tokens and iterations must be positive")
     if os.getenv("CUDA_VISIBLE_DEVICES") == "" or not torch.cuda.is_available():
-        parser.exit(2, "The benchmark needs one visible H100.\n")
-    if torch.cuda.device_count() != 1 or "H100" not in torch.cuda.get_device_name(0):
-        parser.error("select exactly one H100 with CUDA_VISIBLE_DEVICES")
+        parser.exit(2, "The benchmark needs one visible CUDA device.\n")
+    if torch.cuda.device_count() != 1 or not DeviceCapabilities.probe().supports_portable_bf16:
+        parser.error("select one BF16-capable device with CUDA_VISIBLE_DEVICES")
     if args.halo_root:
         sys.path.insert(0, str(args.halo_root.resolve()))
     elif Path(__file__).parent.name == "benchmarks":

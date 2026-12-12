@@ -20,20 +20,23 @@ def fp8_active(mode, tokens):
 
 
 class MiniKernelOptions:
-    def __init__(self, hopper_sft=False):
+    def __init__(self, hopper_sft=False, *, portable_sft=False):
+        portable_sft = portable_sft or hopper_sft
         requested = env_flag("HALO_OPT_INKLING_WAVE5", True)
-        self.wave6 = hopper_sft and env_flag("HALO_OPT_INKLING_WAVE6", True)
+        self.wave6 = portable_sft and env_flag("HALO_OPT_INKLING_WAVE6", True)
         triton_attn = hopper_sft and env_flag("HALO_OPT_INKLING_TRITON_ATTN", True)
-        self.packed_gemm = env_str("HALO_OPT_INKLING_PACKED_GEMM", "stock") if hopper_sft else "stock"
+        self.packed_gemm = env_str("HALO_OPT_INKLING_PACKED_GEMM", "stock") if portable_sft else "stock"
         self.allocator_limit = None
-        precision = (env_str("HALO_INKLING_FP8") or "").strip() if hopper_sft else ""
+        precision = (env_str("HALO_INKLING_FP8") or "").strip() if portable_sft else ""
         if precision not in ("", "0", "1"):
             raise ValueError("HALO_INKLING_FP8 must be 0 (BF16) or 1 (FP8 frozen experts)")
+        if not hopper_sft and (precision == "1" or self.packed_gemm != "stock"):
+            raise ValueError("Mini FP8 and the optional packed kernels require Hopper. Use BF16 and stock packing.")
         self.fp8_moe_mode = "full" if precision == "1" else "off"
         self.fp8_projections = "both"
         self.fp8_moe = self.fp8_moe_mode != "off"
-        self.wave5 = hopper_sft and (requested or self.wave6 or triton_attn)
-        self.loop_graph = hopper_sft and env_flag("HALO_OPT_INKLING_LOOP_GRAPH", True)
+        self.wave5 = portable_sft and (requested or self.wave6 or triton_attn)
+        self.loop_graph = portable_sft and env_flag("HALO_OPT_INKLING_LOOP_GRAPH", True)
 
         self.w8_gc = int(env_str("HALO_OPT_INKLING_W8_ADAPTIVE_GC", str(DEFAULT_W8_GC))) if self.loop_graph else 0
         self.measured_tapes = self.loop_graph and env_flag("HALO_OPT_INKLING_W13_MEASURED_TAPES", True)
@@ -42,15 +45,15 @@ class MiniKernelOptions:
         self.budget_dx = False  # One FP8 bank, two reusable transpose workspaces.
         self.direct_dx = self.loop_graph and env_flag("HALO_OPT_INKLING_DIRECT_DX", False)
         self.dense_fp8 = False  # Attention and message projections stay in their original precision.
-        self.quack_norm = self.loop_graph and env_flag("HALO_OPT_INKLING_QUACK_NORM", False)
+        self.quack_norm = hopper_sft and self.loop_graph and env_flag("HALO_OPT_INKLING_QUACK_NORM", False)
         self.static_head = self.loop_graph and env_flag("HALO_OPT_INKLING_STATIC_HEAD", False)
-        self.quack_head = self.loop_graph and env_flag("HALO_OPT_INKLING_QUACK_HEAD", False)
+        self.quack_head = hopper_sft and self.loop_graph and env_flag("HALO_OPT_INKLING_QUACK_HEAD", False)
         self.w9_policy = env_str("HALO_OPT_INKLING_W9_POLICY", DEFAULT_W9_POLICY) if self.loop_graph else "visits"
         if self.w9_policy not in {"visits", "gate", "experts", "mixed"}:
             raise ValueError("W9 checkpoint policy must be visits, gate, experts or mixed")
         if not 0 <= self.w8_gc <= 48:
             raise ValueError("HALO_OPT_INKLING_W8_ADAPTIVE_GC must be a retained-visit cap in [0, 48]")
-        self.w8_chunked_head = hopper_sft and env_flag("HALO_OPT_INKLING_W8_CHUNKED_LM_HEAD", self.fp8_moe)
+        self.w8_chunked_head = portable_sft and env_flag("HALO_OPT_INKLING_W8_CHUNKED_LM_HEAD", True)
 
         def feature(name):
             return self.loop_graph and self.wave6 and env_flag(f"HALO_OPT_INKLING_W6_{name}", True)
@@ -59,7 +62,6 @@ class MiniKernelOptions:
         self.w6_close = (
             self.loop_graph
             and (self.wave6 or self.w6_attention)
-            and self.fp8_moe
             and env_flag("HALO_OPT_INKLING_W6_ALLCLOSE", True)
         )
         self.w6_block = feature("BLOCK")
@@ -87,7 +89,7 @@ class MiniKernelOptions:
             self.w8_chunked_head and self.loop_graph and env_flag("HALO_OPT_INKLING_W13_HEAD_GRAPH", True)
         )
         self.w7_batch2 = self.loop_graph and self.wave6 and env_flag("HALO_OPT_INKLING_W7_BATCH2", True)
-        self.wave5_adam = hopper_sft and env_flag("HALO_OPT_INKLING_WAVE5_ADAM", self.wave5)
+        self.wave5_adam = portable_sft and env_flag("HALO_OPT_INKLING_WAVE5_ADAM", self.wave5)
         self.fuse_lora = self.loop_graph and env_flag("HALO_OPT_INKLING_FUSE_LORA", True)
         self.loop_gradients = (
             self.fuse_lora and self.w7_lora_split and env_flag("HALO_OPT_INKLING_LOOP_GRADIENTS", True)
@@ -109,7 +111,7 @@ class MiniKernelOptions:
         self.liger_flce = env_flag("HALO_OPT_INKLING_LIGER_FLCE", False)
         self.batch_flex = env_flag("HALO_OPT_INKLING_BATCH_FLEX", self.w6_close)
         self.sm90_tile = env_str("HALO_OPT_INKLING_SM90_TILE", "128x64" if self.w6_close else "stock")
-        self.swiglu = env_flag("HALO_OPT_INKLING_SWIGLU", hopper_sft)
+        self.swiglu = env_flag("HALO_OPT_INKLING_SWIGLU", portable_sft)
         self.batch_adam = env_flag("HALO_OPT_INKLING_BATCH_ADAM", self.wave5_adam)
         self.w13_pre_route_quant = hopper_sft and env_flag("HALO_OPT_INKLING_W13_PRE_ROUTE_QUANT", True)
         self.w13_row_ids = hopper_sft and env_flag("HALO_OPT_INKLING_W13_ROUTED_ROW_IDS", True)

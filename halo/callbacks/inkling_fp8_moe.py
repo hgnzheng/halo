@@ -46,8 +46,10 @@ def fp8_training(trainer):
                 before = torch.cuda.memory_allocated(device)
                 original_bytes = sum(p.nbytes for layer in layers for _, p in layer.expert_named_params())
                 tokens = (getattr(args, "max_length", None) or 0) * args.per_device_train_batch_size
-                free, _ = torch.cuda.mem_get_info(device)
-                available = capture_capacity(free, torch.cuda.memory_reserved(device), opts.allocator_limit) - before
+                free, total = torch.cuda.mem_get_info(device)
+                available = (
+                    capture_capacity(free, torch.cuda.memory_reserved(device), opts.allocator_limit, total) - before
+                )
                 block_dx = inkling_grouped_dx.choose_block_cache(
                     opts, [p for layer in layers for _, p in layer.expert_named_params()], available, tokens
                 )

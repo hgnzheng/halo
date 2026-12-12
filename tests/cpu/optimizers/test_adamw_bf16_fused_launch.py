@@ -15,6 +15,7 @@ from triton.backends.compiler import BaseBackend, GPUTarget
 from triton.compiler import ASTSource
 from triton.runtime.jit import create_function_from_signature, native_specialize_impl
 
+from halo.kernels import inkling_mini
 from halo.optimizers import adamw_bf16
 from halo.optimizers.adamw_bf16 import (
     _ADAM_MAX_REGISTERS,
@@ -340,6 +341,13 @@ def test_fused_update_carries_its_param_step_scalars_and_seed():
             assert update.seed == sr_seed_pair(_SR_KEY, step, sr_param_index(name))[0], name
             checked += 1
     assert checked == 4
+
+
+@pytest.mark.parametrize("major_minor", [(9, 0), (10, 0), (10, 3), (12, 0)])
+def test_mini_batch_adam_uses_portable_launch(monkeypatch, capability, major_minor):
+    capability(major_minor)
+    monkeypatch.setattr(inkling_mini.options, "batch_adam", True)
+    assert _tensors_per_launch(torch.device("cuda", 0)) == _MAX_TENSORS_PER_LAUNCH
 
 
 @pytest.mark.parametrize("major_minor", _CAPABILITIES, ids=lambda c: f"sm{c[0]}{c[1]}")

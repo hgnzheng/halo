@@ -8,6 +8,7 @@ from halo.kernels import inkling_dense as dense
 from halo.kernels import inkling_head_tiles as head
 from halo.kernels import inkling_retention as retention
 from halo.kernels.inkling_chunked_head import fixed_tiles
+from halo.kernels.inkling_triton_kernels_v5 import capture_with_backoff
 from halo.models.families.inkling2_replay import _layout_matches
 
 
@@ -66,7 +67,6 @@ def test_single_probe_and_memory_limits(seq, batch):
         budget,
         sample["gate"].live,
         sample["down"].live,
-        high_capacity=True,
         hybrid=True,
         cache_enabled=False,
     ):
@@ -101,6 +101,23 @@ def test_static_tiles_match_softcapped_head_and_gradient(monkeypatch, empty, ext
     torch.testing.assert_close(values, ref, equal_nan=True)
     torch.testing.assert_close(dx, grad)
     assert not dx[y == -100].count_nonzero()
+
+
+def test_capture_failure_has_bounded_retries(monkeypatch):
+    attempts = []
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+
+    def build(retain, selective, cache):
+        attempts.append((retain, selective, cache))
+        if retain:
+            raise torch.OutOfMemoryError("synthetic private pool pressure")
+        return "recompute"
+
+    assert capture_with_backoff(48, build, allow_selective=True) == "recompute"
+    assert attempts == [(48, 0, False), (48, 48, False), (24, 0, False), (0, 0, False)]
+    attempts.clear()
+    assert capture_with_backoff(0, build, allow_selective=True) == "recompute"
+    assert attempts == [(0, 0, False)]
 
 
 def test_replay_guard_preserves_document_boundaries():

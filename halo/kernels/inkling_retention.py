@@ -6,9 +6,25 @@ from dataclasses import dataclass
 
 import torch
 
-# These frames live only inside the graph admission pass's checkpoint recomputation.
-_active_visit = ContextVar("inkling_measured_visit", default=None)
+from halo.hardware import DeviceCapabilities, physical_budget
+
 MIB = 1 << 20
+_active_visit = ContextVar("inkling_measured_visit", default=None)
+_chunked = ContextVar("inkling_chunked_loss", default=False)
+
+
+@contextmanager
+def chunked_loss(enabled):
+    """Advertise the actual loss path to the decoder after checking the frozen head and labels."""
+    token = _chunked.set(enabled)
+    try:
+        yield
+    finally:
+        _chunked.reset(token)
+
+
+def uses_chunked_loss():
+    return _chunked.get()
 
 
 @dataclass(frozen=True)
@@ -151,11 +167,9 @@ def choose_tapes(rows, eligible, budget, gate_bytes, down_bytes, hybrid=True):
     return dict(zip(sorted(eligible), path, strict=True)), used * quantum
 
 
-def capture_plans(
-    rows, allowed, budget, gate_bytes, down_bytes, *, high_capacity, hybrid, cache_enabled=True, recurrent_bytes=0
-):
+def capture_plans(rows, allowed, budget, gate_bytes, down_bytes, *, hybrid, cache_enabled=True, recurrent_bytes=0):
     """Reserve the loss working set upstream. Never speculate beyond the available bytes, even on a larger GPU."""
-    if not allowed:
+    if not allowed or budget <= 0:
         yield {}, 0
         return
     full = {v: "full" for v in allowed}
@@ -163,7 +177,7 @@ def capture_plans(
     tried = set()
 
     def variants(plan, spare):
-        key = tuple(sorted(plan.items()))
+        key = tuple(sorted((v, mode) for v, mode in plan.items() if mode != "checkpoint"))
         for cache in dict.fromkeys((spare if cache_enabled else 0, 0)):
             if (key, cache) not in tried:
                 tried.add((key, cache))
@@ -183,22 +197,39 @@ def capture_plans(
         limit = int(budget * fraction)
         plan, used = choose_tapes(rows, allowed, available(limit), gate_bytes, down_bytes, hybrid)
         yield from variants(plan, max(0, limit - used))
-    yield {}, 0
+    yield from variants({}, 0)
+
+
+def is_capture_unavailable(exc):
+    return any(
+        s in str(exc).lower()
+        for s in (
+            "operation not permitted when stream is capturing",
+            "capture is underway",
+            "operation failed due to a previous error during capture",
+        )
+    )
 
 
 def tape_budget(device, peak, head_bytes):
-    """Bound extra graph allocations by driver free space and the process allocator limit."""
-    free, total = torch.cuda.mem_get_info(device)
+    """Price graph tapes against the larger of the observed peak and live tensors plus the next head."""
+    caps = DeviceCapabilities.probe(device)
     reserved = torch.cuda.memory_reserved(device)
-    limit = int(total * torch.cuda.get_per_process_memory_fraction(device))
-    capacity = min(limit, free + reserved)
-    # The warmup peak already includes the output head. Keep its workspace
-    # even if the trainer reset the peak before the backward hook ran.
+    inactive = torch.cuda.memory_stats(device).get("inactive_split_bytes.all.current", 0)
+    limit = int(caps.total_bytes * torch.cuda.get_per_process_memory_fraction(device))
+    # A private CUDA graph pool cannot use idle fragments inside partially active segments.
+    physical = physical_budget(caps.free_bytes + reserved, caps.total_bytes)
+    capacity = min(limit, physical) - inactive
     baseline = max(peak, torch.cuda.max_memory_allocated(device), torch.cuda.memory_allocated(device) + head_bytes)
-    return max(0, capacity - baseline - (3 << 30)) * 9 // 10
+    return max(0, capacity - baseline)
+
+
+def head_tile_rows(tokens, static):
+    """Limit padding waste on short sequences while keeping the vocabulary workspace bounded."""
+    return min(tokens, 512 if static or tokens > 2048 else 256)
 
 
 def head_reserve(tokens, vocab, chunked, static):
     """Budget the projection, capped logits, and loss workspace outside the decoder graph."""
-    rows = min(tokens, 512 if static or tokens > 2048 else 256) if chunked else tokens
+    rows = head_tile_rows(tokens, static) if chunked else tokens
     return rows * vocab * 18

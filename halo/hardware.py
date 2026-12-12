@@ -1,6 +1,7 @@
 """Host and accelerator facts. Kernel predicates read compute capability; the FLOPS table is keyed by SKU name, because
 peaks differ within one architecture."""
 
+import json
 import logging
 import math
 import os
@@ -11,12 +12,80 @@ from dataclasses import dataclass
 
 import torch
 
+from halo.env import env_str
+
 logger = logging.getLogger(__name__)
 
 # v2's unified hierarchy at the root, v1's cpu controller under cpu/.
 _CGROUP_ROOT = "/sys/fs/cgroup"
 # One `<id>:<controllers>:<path>` line per hierarchy (v2's has no controllers).
 _PROC_SELF_CGROUP = "/proc/self/cgroup"
+
+
+@dataclass(frozen=True)
+class DeviceCapabilities:
+    """One device snapshot. Re-probe at each planning boundary to refresh physical memory."""
+
+    sm_major: int
+    sm_minor: int
+    sm_count: int
+    total_bytes: int
+    free_bytes: int
+    p2p_ok: bool = False
+
+    @classmethod
+    def probe(cls, device=None):
+        """Read the local device and its links to all visible peers, or a JSON test fixture."""
+        override = env_str("HALO_HARDWARE_CAPS_OVERRIDE")
+        if override:
+            try:
+                caps = cls(**json.loads(override))
+                numbers = caps.sm_major, caps.sm_minor, caps.sm_count, caps.total_bytes, caps.free_bytes
+                if (
+                    all(type(n) is int and n >= 0 for n in numbers)
+                    and caps.free_bytes <= caps.total_bytes
+                    and type(caps.p2p_ok) is bool
+                ):
+                    return caps
+            except (ValueError, TypeError) as error:
+                raise ValueError("Invalid HALO_HARDWARE_CAPS_OVERRIDE device fields") from error
+            raise ValueError("Invalid HALO_HARDWARE_CAPS_OVERRIDE device values")
+        if not torch.cuda.is_available():
+            return cls(0, 0, 0, 0, 0)
+        index = torch.device(device).index if device is not None else None
+        index = torch.cuda.current_device() if index is None else index
+        props = torch.cuda.get_device_properties(index)
+        free, total = torch.cuda.mem_get_info(index)
+        peers = [i for i in range(torch.cuda.device_count()) if i != index]
+        p2p = bool(peers) and all(torch.cuda.can_device_access_peer(index, i) for i in peers)
+        return cls(props.major, props.minor, props.multi_processor_count, total, free, p2p)
+
+    @property
+    def is_hopper(self):
+        return (self.sm_major, self.sm_minor) == (9, 0)
+
+    @property
+    def is_blackwell_dc(self):
+        return self.sm_major == 10 and self.sm_minor in (0, 3)
+
+    @property
+    def is_blackwell_ws(self):
+        return (self.sm_major, self.sm_minor) == (12, 0)
+
+    @property
+    def supports_sm90_wgmma(self):
+        return self.is_hopper
+
+    @property
+    def supports_portable_bf16(self):
+        return self.sm_major >= 8
+
+
+def physical_budget(free_bytes: int, total_bytes: int, reserve_frac: float = 0.10) -> int:
+    """Leave the specified share of total device memory free even on a busy device."""
+    if total_bytes < 0 or not 0 <= reserve_frac <= 1:
+        raise ValueError("Expected nonnegative total_bytes and reserve_frac in [0, 1]")
+    return max(0, min(free_bytes, total_bytes) - math.ceil(total_bytes * reserve_frac))
 
 
 def current_device() -> torch.device:

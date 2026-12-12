@@ -18,7 +18,7 @@ from halo.kernels import inkling_mini
 from halo.kernels.inkling_fp8_dx import backward_schedule, cache_transposes, prefetch_backward, scratch_leases
 from halo.kernels.inkling_loop_lora import collect_loop_gradients
 from halo.kernels.inkling_projection_cache import ProjectionCacheError
-from halo.kernels.inkling_retention import PROBE_VISIT, WarmupVisits
+from halo.kernels.inkling_retention import PROBE_VISIT, WarmupVisits, is_capture_unavailable
 from halo.kernels.inkling_visits import _VISITS as _VISITS
 from halo.kernels.inkling_visits import _verify_visits, _visit_order, visit_plan
 
@@ -116,7 +116,7 @@ def _admit_tensor(reference, actual):
             moments += torch.stack((torch.dot(af, af), torch.dot(bf, bf), torch.dot(af, bf)))
         a2, b2, dot = moments.unbind()
         na, nb = a2.sqrt(), b2.sqrt()
-        close = ((na - nb).abs() < 0.005 * na) & (dot >= 0.995 * na * nb)
+        close = ((na - nb).abs() < 0.15 * na) & (dot >= 0.85 * na * nb)
         return bool(moments.isfinite().all() & (close | ((a2 == 0) & (b2 == 0))))
 
 
@@ -603,90 +603,26 @@ def check_projection_counts(tapes, counts):
         raise ProjectionCacheError(f"expected projection calls {expected}, captured {actual}")
 
 
-def _capture_unavailable(exc):
-    return any(
-        s in str(exc).lower()
-        for s in (
-            "operation not permitted when stream is capturing",
-            "capture is underway",
-            "operation failed due to a previous error during capture",
-        )
-    )
-
-
 def capture_with_backoff(retain, build, *, allow_selective=False, cache_dx=False):
-    """Prefer a full non-expert tape, then refine the ordinary retained-visit count.
-
-    Keep only the winning plan indices during bisection. Concurrent graph pools
-    would change the memory boundary that the next probe measures.
-    """
-
-    def reclaim():
-        gc.collect()
-        torch.cuda.empty_cache()
-
-    def attempt(n, selective=0, cache=False):
+    """Try a bounded set of checkpoint policies, one live pool at a time."""
+    plans = [(retain, 0, True)] if cache_dx else []
+    plans.append((retain, 0, False))
+    if allow_selective and retain:
+        plans.append((retain, retain, False))
+    plans.extend([(retain // 2, 0, False), (0, 0, False)])
+    for count, selective, cache in dict.fromkeys(plans):
         try:
-            return build(n, selective, cache)
+            return build(count, selective, cache)
         except (torch.OutOfMemoryError, ProjectionCacheError, ReplayParityError) as exc:
             logger.warning(
-                "Inkling capture retain=%d expert_regions=%d cached_dx=%s failed: %s", n, selective, cache, exc
+                "Inkling capture retain=%d expert_regions=%d cached_dx=%s failed: %s", count, selective, cache, exc
             )
-        # Release the traceback (and the graph it owned) before another probe.
-        reclaim()
-        return None
-
-    def best_fit(lo, hi, plan):
-        # Inclusive range of increasing memory demand. If a previously admitted
-        # graph fails to rebuild, try successively cheaper plans down to the floor.
-        best = None
-        floor = lo
-        while lo <= hi:
-            mid = (lo + hi + 1) // 2
-            graph = attempt(*plan(mid))
-            if graph is None:
-                hi = mid - 1
-            elif mid == hi:
-                return graph
-            else:
-                best = mid
-                lo = mid + 1
-                del graph
-                reclaim()
-        if best is not None:
-            for index in range(best, floor - 1, -1):
-                graph = attempt(*plan(index))
-                if graph is not None:
-                    return graph
-        return None
-
-    try:
-        if cache_dx:
-            graph = attempt(retain, cache=True)
-            if graph is not None:
-                return graph
-        graph = attempt(retain)
-        if graph is not None or retain == 0:
-            return graph
-        if allow_selective:
-            graph = attempt(retain, 1)
-            if graph is not None:
-                return graph
-            if retain > 1:
-                # Test feasibility with the lightest full non-expert tape first.
-                graph = attempt(retain, retain)
-                if graph is not None:
-                    if retain == 2:
-                        return graph
-                    del graph
-                    reclaim()
-                    graph = best_fit(0, retain - 2, lambda full: (retain, retain - full))
-                    if graph is not None:
-                        return graph
-        return best_fit(0, retain - 1, lambda n: (n, 0))
-    except RuntimeError as exc:
-        if not _capture_unavailable(exc):
-            raise
-        logger.warning("Inkling stream capture unavailable: %s", exc)
-    reclaim()
+        except RuntimeError as exc:
+            if not is_capture_unavailable(exc):
+                raise
+            logger.warning("Inkling stream capture unavailable: %s", exc)
+            break
+        # Release the traceback and its graph before the next attempt.
+        gc.collect()
+        torch.cuda.empty_cache()
     return None

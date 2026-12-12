@@ -10,12 +10,13 @@ from halo.distributed.expert_parallel.config import EPBufferBackend
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.distributed.parallelism_rules import AXES, EPScope, PPSchedule, reject_cross_domain_determinism
 from halo.env import env_flag, env_str
-from halo.hardware import is_hopper_gpu
+from halo.hardware import DeviceCapabilities
 from halo.kernels import inkling_mini
 from halo.kernels.inkling_memory import limit_mini_allocations, prefer_packed_experts
 from halo.kernels.lowp.spec import LowpBackend, LowpBackwardPrecision, LowpPrecision, LowpSpec
 from halo.models.moe.expert_lora_spec import ExpertLoraSpec, expert_target_projections
 from halo.models.moe.family_specs import INKLING2_PRE_524_ATTENTION_NAMES, MUSE_SPARK_ATTENTION_TARGETS
+from halo.runtime.adaptive_plan import compute_rank_min_budget
 from halo.runtime.ranks import launcher_global_world_size
 
 
@@ -388,8 +389,15 @@ def configure_mini_training(
         and model_config.use_peft
         and dist_args.expert_parallel_size == 1
     )
-    hopper_sft = mini_lora and training_config.device.type == "cuda" and is_hopper_gpu()
-    inkling_mini.options = inkling_mini.MiniKernelOptions(hopper_sft)
+    caps = (
+        DeviceCapabilities.probe(training_config.device)
+        if mini_lora and training_config.device.type == "cuda"
+        else None
+    )
+    portable_sft = caps is not None and caps.supports_portable_bf16
+    inkling_mini.options = inkling_mini.MiniKernelOptions(
+        hopper_sft=portable_sft and caps.supports_sm90_wgmma, portable_sft=portable_sft
+    )
     opts = inkling_mini.options
     if opts.loop_graph or opts.wave5_adam or opts.packed_gemm == "sm90_v2" or opts.frozen_bwd:
         gc = training_config.gradient_checkpointing_kwargs or {}
@@ -412,15 +420,17 @@ def configure_mini_training(
         logging.getLogger(__name__).warning(
             "HALO_INKLING_FP8=1 uses FP8 frozen expert weights, activations and backward products. Unset it for BF16."
         )
-    if hopper_sft:
-        # The comparison run with BF16 computation must obey the same ceiling.
-        opts.allocator_limit = limit_mini_allocations(training_config.device)
+    if portable_sft:
+        available = compute_rank_min_budget(caps.free_bytes, caps.total_bytes)
+        opts.allocator_limit = limit_mini_allocations(training_config.device, caps.total_bytes, available)
     if mini_lora:
         logging.getLogger(__name__).info("Inkling Mini kernel options %s", vars(opts))
     tiled = opts.packed_gemm == "sm90_v2"
     if tiled and dist_args.frozen_quantized_experts is False:
         raise ValueError("sm90_v2 requires frozen_quantized_experts")
     if dist_args.frozen_quantized_experts is not None and not tiled:
+        if mini_lora:
+            logging.getLogger(__name__).info("Mini explicit packed experts=%s", dist_args.frozen_quantized_experts)
         return
     if not mini_lora:
         dist_args.frozen_quantized_experts = False
@@ -430,7 +440,16 @@ def configure_mini_training(
     tokens = (getattr(training_config, "max_length", None) or 0) * training_config.per_device_train_batch_size
     dist_args.frozen_quantized_experts = (
         (release or bool(getattr(checkpoint_config, "quantization_config", None)))
-        and (tiled or prefer_packed_experts(tokens, opts.allocator_limit, opts.w8_chunked_head, opts.static_head))
+        and (
+            tiled
+            or prefer_packed_experts(
+                tokens,
+                opts.allocator_limit,
+                opts.w8_chunked_head,
+                opts.static_head,
+                getattr(checkpoint_config, "text_config", None),
+            )
+        )
         and dist_args.use_grouped_gemm
         and not dist_args.fp32_experts
         and dist_args.ep_lazy_loading
@@ -439,6 +458,7 @@ def configure_mini_training(
         and dist_args.lowp_precision == "bf16"
         and not any(expert_target_projections(t) for t in targets)
     )
+    logging.getLogger(__name__).info("Mini automatic packed experts=%s", dist_args.frozen_quantized_experts)
     if tiled and not dist_args.frozen_quantized_experts:
         raise ValueError("sm90_v2 requires grouped BF16 EP1 Mini with frozen expert projections")
 

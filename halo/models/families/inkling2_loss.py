@@ -8,6 +8,7 @@ from torch.nn import functional as F
 
 from halo.kernels import inkling_mini
 from halo.kernels.inkling_chunked_head import FrozenHeadGraph, HeadTileReplay, LabelRows, chunked_head
+from halo.kernels.inkling_retention import chunked_loss, head_tile_rows
 
 
 def mini_loss(hidden, head, vocab, softcap, labels, shift_labels, num_items):
@@ -99,7 +100,8 @@ def with_mini_loss(upstream, output_type):
         rows = None
         if inkling_mini.options.w8_chunked_head and not inkling_mini.options.static_head:
             rows = LabelRows(targets)
-        outputs = self.model(**kwargs)
+        with chunked_loss(inkling_mini.options.w8_chunked_head):
+            outputs = self.model(**kwargs)
         hidden = outputs.last_hidden_state
         vocab = self.config.text_config.unpadded_vocab_size
         cap = self.logit_softcap.softcap
@@ -113,9 +115,7 @@ def with_mini_loss(upstream, output_type):
                 if replay is None:
                     replay = FrozenHeadGraph() if inkling_mini.options.static_head else HeadTileReplay()
                     self._halo_head_tiles = replay
-            # Smaller tiles bound the padding cost of short, sparsely labelled batches.
-            tile = 256 if isinstance(replay, HeadTileReplay) and targets.numel() <= 2048 else 512
-            chunk = min(targets.numel(), tile) if replay is not None else 128
+            chunk = head_tile_rows(targets.numel(), inkling_mini.options.static_head) if replay is not None else 128
             loss, accuracy, entropy = chunked_head(
                 hidden, head.weight, targets, vocab, cap, count, replay=replay, chunk=chunk, rows=rows
             )

@@ -1,5 +1,7 @@
 """Single-bank storage, checkpointed messages and shared Mini position data."""
 
+import json
+import math
 from contextlib import ExitStack
 from types import SimpleNamespace
 
@@ -11,12 +13,22 @@ from halo.configs import parallelism_arguments as parallel
 from halo.kernels import halo_fp8_frozen_moe as experts
 from halo.kernels import inkling_memory as memory
 from halo.kernels import inkling_mini
+from halo.kernels.inkling_retention import (
+    Cost,
+    capture_plans,
+    chunked_loss,
+    head_reserve,
+    tape_budget,
+    uses_chunked_loss,
+)
 from halo.models.attention.inkling2_relative_flex import _cached_prefill_bounds
 from halo.models.families.inkling2 import apply_inkling2_patches, crossing_taps
 from halo.models.families.inkling2_banks import cached_block_trunk
 from halo.models.families.inkling2_w7 import install_clip, position_scale
 from tests.common.inkling2 import excite_messages
 from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
+
+GIB = 1 << 30
 
 
 def test_control_and_precedence(monkeypatch):
@@ -43,10 +55,10 @@ def test_control_and_precedence(monkeypatch):
 
 
 def test_verified_packing_depends_on_available_bytes():
-    assert memory.prefer_packed_experts(32768, 112 * memory.GIB, False, False)
-    assert memory.prefer_packed_experts(5731, 65 * memory.GIB, False, False)
-    assert not memory.prefer_packed_experts(5731, 112 * memory.GIB, False, False)
-    assert not memory.prefer_packed_experts(5731, 65 * memory.GIB, True, False)
+    assert memory.prefer_packed_experts(32768, 112 * GIB, False, False)
+    assert memory.prefer_packed_experts(5731, 65 * GIB, False, False)
+    assert not memory.prefer_packed_experts(5731, 112 * GIB, False, False)
+    assert not memory.prefer_packed_experts(5731, 65 * GIB, True, False)
     assert not memory.prefer_packed_experts(1, None, False, False)
 
 
@@ -55,8 +67,9 @@ def test_comparison_uses_same_allocator_ceiling(monkeypatch, precision):
     monkeypatch.setenv("HALO_INKLING_FP8", precision)
     monkeypatch.setattr(inkling_mini, "options", None)
     monkeypatch.setattr(parallel, "launcher_global_world_size", lambda: 1)
-    monkeypatch.setattr(parallel, "is_hopper_gpu", lambda: True)
-    monkeypatch.setattr(parallel, "limit_mini_allocations", lambda device: 112 * memory.GIB)
+    caps = {"sm_major": 9, "sm_minor": 0, "sm_count": 132, "total_bytes": 140 * GIB, "free_bytes": 126 * GIB}
+    monkeypatch.setenv("HALO_HARDWARE_CAPS_OVERRIDE", json.dumps(caps))
+    monkeypatch.setattr(parallel, "limit_mini_allocations", lambda device, total, available: available)
     args = SimpleNamespace(expert_parallel_size=1, frozen_quantized_experts=False)
     config = SimpleNamespace(use_peft=True, lora_dropout=0)
     training = SimpleNamespace(
@@ -67,25 +80,116 @@ def test_comparison_uses_same_allocator_ceiling(monkeypatch, precision):
     trainer = SimpleNamespace(__name__="DistributedSFTTrainer")
     parallel.configure_mini_training(args, config, training, trainer, SimpleNamespace(model_type="inkling2_loop"))
     assert inkling_mini.options.fp8_moe == (precision == "1")
-    assert inkling_mini.options.allocator_limit == 112 * memory.GIB
+    assert inkling_mini.options.allocator_limit == 112 * GIB
     assert training.gradient_checkpointing and training.gradient_checkpointing_kwargs["use_reentrant"]
 
 
-@pytest.mark.parametrize("total,ceiling", [(80, 65), (94, 65), (140, 112), (141, 112)])
-def test_capture_obeys_process_limit(monkeypatch, total, ceiling):
-    gib = memory.GIB
+@pytest.mark.parametrize("major,minor,total", [(9, 0, 80), (9, 0, 141), (10, 0, 180), (10, 3, 288), (12, 0, 96)])
+@pytest.mark.parametrize("length", [768, 3072, 5120, 12288])
+def test_capture_obeys_process_limit(monkeypatch, major, minor, total, length):
+    free = (total - 5) * GIB
+    caps = {
+        "sm_major": major,
+        "sm_minor": minor,
+        "sm_count": 120,
+        "total_bytes": total * GIB,
+        "free_bytes": free,
+        "p2p_ok": major != 12,
+    }
+    monkeypatch.setenv("HALO_HARDWARE_CAPS_OVERRIDE", json.dumps(caps))
+    monkeypatch.setattr(inkling_mini, "options", None)
+    monkeypatch.setattr(parallel, "launcher_global_world_size", lambda: 1)
     cuda = torch.cuda
     calls = []
-    monkeypatch.setattr(cuda, "get_device_properties", lambda device: SimpleNamespace(total_memory=total * gib))
+    monkeypatch.setattr(cuda, "memory_reserved", lambda device: GIB)
     monkeypatch.setattr(cuda.memory, "get_per_process_memory_fraction", lambda device: 1.0)
     monkeypatch.setattr(cuda.memory, "set_per_process_memory_fraction", lambda f, device: calls.append((f, device)))
-    cap = memory.limit_mini_allocations("cuda:0")
-    assert calls == [(ceiling / total, "cuda:0")]
-    assert memory.capture_capacity(total * gib, 0, cap) == cap == ceiling * gib
-    assert memory.capture_capacity(3 * gib, 40 * gib, cap) == 43 * gib
+    training = SimpleNamespace(
+        device=torch.device("cuda:0"),
+        gradient_checkpointing=True,
+        gradient_checkpointing_kwargs={"use_reentrant": True},
+        max_length=length,
+        per_device_train_batch_size=1,
+    )
+    args = SimpleNamespace(
+        expert_parallel_size=1,
+        frozen_quantized_experts=None,
+        use_grouped_gemm=True,
+        fp32_experts=False,
+        ep_lazy_loading=True,
+        merge_expert_lora_on_save=False,
+        init_from_scratch=False,
+        lowp_precision="bf16",
+    )
+    config = SimpleNamespace(
+        use_peft=True,
+        lora_dropout=0,
+        lora_target_modules=["q_proj"],
+        model_name_or_path="thinkingmachines/Inkling-2-Mini",
+    )
+    trainer = SimpleNamespace(__name__="DistributedSFTTrainer")
+    parallel.configure_mini_training(args, config, training, trainer)
+    opts = inkling_mini.options
+    assert opts.loop_graph and opts.w8_chunked_head and opts.w13_head_graph
+    assert not opts.fp8_moe and opts.packed_gemm == "stock"
+    assert opts.w6_attention is (major == 9)
+    available = free - math.ceil(total * GIB / 10)
+    cap = opts.allocator_limit
+    assert cap == available + GIB
+    assert calls == [(cap / (total * GIB), training.device)]
+    assert memory.capture_capacity(total * GIB, 0, cap, total * GIB) == cap
+    assert memory.capture_capacity(3 * GIB, 40 * GIB, cap, total * GIB) == 43 * GIB - math.ceil(total * GIB / 10)
     monkeypatch.setattr(cuda.memory, "get_per_process_memory_fraction", lambda device: 0.4)
-    assert memory.limit_mini_allocations("cuda:0") == int(total * gib * 0.4)
+    assert memory.limit_mini_allocations("cuda:0", total * GIB, available) == int(total * GIB * 0.4)
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize("name,value", [("HALO_INKLING_FP8", "1"), ("HALO_OPT_INKLING_PACKED_GEMM", "sm90_v2")])
+def test_portable_mini_refuses_hopper_only_options(monkeypatch, name, value):
+    monkeypatch.setenv(name, value)
+    with pytest.raises(ValueError, match="require Hopper"):
+        inkling_mini.MiniKernelOptions(portable_sft=True)
+
+
+def test_chunked_loss_guard_and_opt_out(monkeypatch):
+    assert not uses_chunked_loss()
+    with chunked_loss(True):
+        assert uses_chunked_loss()
+        with chunked_loss(False):
+            assert not uses_chunked_loss()
+        assert uses_chunked_loss()
+    assert not uses_chunked_loss()
+    monkeypatch.setenv("HALO_OPT_INKLING_W8_CHUNKED_LM_HEAD", "0")
+    opts = inkling_mini.MiniKernelOptions(portable_sft=True)
+    assert not opts.w8_chunked_head and not opts.w13_head_graph
+
+
+@pytest.mark.parametrize("batch,length", [(2, 8192), (1, 16384)])
+def test_equal_token_retention_respects_per_shape_peak(monkeypatch, batch, length):
+    caps = {"sm_major": 9, "sm_minor": 0, "sm_count": 132, "total_bytes": 141 * GIB, "free_bytes": 77 * GIB}
+    monkeypatch.setenv("HALO_HARDWARE_CAPS_OVERRIDE", json.dumps(caps))
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda device: 60 * GIB)
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda device: 50 * GIB)
+    monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda device: 51 * GIB)
+    monkeypatch.setattr(torch.cuda, "memory_stats", lambda device: {})
+    monkeypatch.setattr(torch.cuda, "get_per_process_memory_fraction", lambda device: 1.0)
+    tokens = batch * length
+    tiled = head_reserve(tokens, 200058, True, False)
+    dense = head_reserve(tokens, 200058, False, False)
+    assert tiled == 512 * 200058 * 18 and dense == 32 * tiled
+    peak = 60 * GIB + tokens * length * 4
+    budget = tape_budget(None, peak, tiled)
+    assert budget == 137 * GIB - math.ceil(141 * GIB / 10) - peak
+    small = tape_budget(None, peak, dense)
+    assert budget > small > 0
+    sample = {"full": Cost(GIB, 4), "region": Cost(GIB // 2, 2), "gate": Cost(GIB // 4, 1), "down": Cost(GIB // 4, 1)}
+    costs = dict.fromkeys(range(48), sample)
+
+    def first_plan(limit):
+        return next(capture_plans(costs, costs, limit, GIB // 4, GIB // 4, hybrid=True, cache_enabled=False))[0]
+
+    assert first_plan(budget) == dict.fromkeys(range(48), "full")
+    assert set(first_plan(small).values()) != {"full"}
 
 
 @pytest.mark.parametrize("mode", ["full", "layers_mid", "adaptive"])
@@ -179,8 +283,8 @@ def test_message_storage_is_charged_by_bytes(tokens):
     assert not memory.checkpoint_message_outputs(x, config, size * 40)
     assert memory.checkpoint_message_outputs(x, config, size * 40 - 1)
     if tokens == 32768:
-        assert size == 13.5 * memory.GIB
-        assert memory.checkpoint_message_outputs(x, config, 112 * memory.GIB)
+        assert size == 13.5 * GIB
+        assert memory.checkpoint_message_outputs(x, config, 112 * GIB)
 
 
 def test_messages_inside_reentrant_checkpoint_match_outside():

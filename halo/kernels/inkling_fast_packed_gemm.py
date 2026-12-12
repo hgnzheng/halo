@@ -1,4 +1,4 @@
-"""Frozen Inkling-2-Mini projections for H100. Prepare each bank once at load time.
+"""Frozen Inkling-2-Mini projections for Hopper. Prepare each bank once at load time.
 
 Inputs to prepack are in the Wave-4 loader's [expert, output, stored input]
 order, after gate/up reordering. Pass its verified FP32 outer factor for NVFP4.
@@ -233,7 +233,7 @@ def project(x, bank, ends=None, *, dx=False, try_fp8=False, route=None):
     if x.ndim != 2 or x.shape[1] != reduction_width or x.dtype != torch.bfloat16:
         raise ValueError("expected a 2D BF16 activation with matching reduction width")
     if x.device.type != "cuda" or bank.codes.device != x.device:
-        raise ValueError("expected activations and packed bank on one H100")
+        raise ValueError("expected activations and packed bank on one Hopper GPU")
     if ends is None:
         if e != 1:
             raise ValueError("grouped banks require cumulative row counts")

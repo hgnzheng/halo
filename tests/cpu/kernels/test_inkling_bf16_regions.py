@@ -1,5 +1,7 @@
 """BF16 expert checkpoint policies on three visits to one Mini layer."""
 
+import json
+import math
 from collections import Counter
 from functools import partial
 from types import SimpleNamespace
@@ -37,7 +39,8 @@ def _layer():
     ("mode", "gate", "down", "external"),
     [("full", 3, 3, 3), ("selective", 6, 6, 3), ("hybrid", 3, 6, 3), ("gate", 3, 6, 6), ("experts", 3, 3, 6)],
 )
-def test_three_bf16_visits_keep_exact_gradients(monkeypatch, mode, gate, down, external):
+@pytest.mark.parametrize("skew", [False, True])
+def test_three_bf16_visits_keep_exact_gradients(monkeypatch, mode, gate, down, external, skew):
     torch.manual_seed(722)
     layer = _layer()
     mlp = layer.mlp
@@ -57,6 +60,9 @@ def test_three_bf16_visits_keep_exact_gradients(monkeypatch, mode, gate, down, e
     b = (torch.randn(16, h, dtype=x.dtype) * 0.03).requires_grad_()
     weights = torch.rand(3, len(x), 2, requires_grad=True)
     ids = torch.stack([(torch.arange(len(x))[:, None] + torch.arange(2) + i) % 5 for i in range(3)])
+    if skew:
+        # All tokens choose the same pair. The other experts receive zero rows.
+        ids[:] = torch.tensor([0, 1])
     dy = torch.randn_like(x)
 
     def body(tokens, experts, scores):
@@ -125,7 +131,8 @@ def test_default_exact_admission_and_opt_in(monkeypatch):
         monkeypatch.delenv("HALO_OPT_INKLING_" + option, raising=False)
     monkeypatch.delenv("HALO_INKLING_FP8", raising=False)
     strict = MiniKernelOptions(True)
-    assert not any((strict.fp8_moe, strict.dense_fp8, strict.w6_close, strict.w8_chunked_head, strict.batch_flex))
+    assert not any((strict.fp8_moe, strict.dense_fp8, strict.w6_close, strict.batch_flex))
+    assert strict.w8_chunked_head and strict.w13_head_graph
     assert strict.sm90_tile == "stock" and strict.w9_policy == "visits"
     monkeypatch.setenv("HALO_OPT_INKLING_FP8_MOE_MODE", "full")
     assert not MiniKernelOptions(True).fp8_moe
@@ -149,16 +156,19 @@ def test_fusion_fallback_retains_only_adapters():
 @pytest.mark.parametrize("free,total,fraction", [(75, 132, 1.0), (72, 132, 0.5), (10, 75, 1.0), (1, 75, 1.0)])
 def test_memory_limits_include_external_load_and_peak(monkeypatch, tokens, free, total, fraction):
     gib = 1 << 30
-    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (free * gib, total * gib))
+    caps = {"sm_major": 9, "sm_minor": 0, "sm_count": 132, "free_bytes": free * gib, "total_bytes": total * gib}
+    monkeypatch.setenv("HALO_HARDWARE_CAPS_OVERRIDE", json.dumps(caps))
+    inactive = 71 << 20
+    monkeypatch.setattr(torch.cuda, "memory_stats", lambda device: {"inactive_split_bytes.all.current": inactive})
     monkeypatch.setattr(torch.cuda, "memory_reserved", lambda device: 54 * gib)
     monkeypatch.setattr(torch.cuda, "memory_allocated", lambda device: 50 * gib)
     monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda device: 51 * gib)
     monkeypatch.setattr(torch.cuda, "get_per_process_memory_fraction", lambda device: fraction)
-    limit = min(int(total * gib * fraction), (free + 54) * gib)
+    limit = min(int(total * gib * fraction), (free + 54) * gib - math.ceil(total * gib / 10)) - inactive
     for tiled in (False, True):
         reserve = head_reserve(tokens, 200058, tiled, False)
         peak = 55 * gib
-        expected = max(0, limit - max(peak, 50 * gib + reserve) - 3 * gib) * 9 // 10
+        expected = max(0, limit - max(peak, 50 * gib + reserve))
         assert tape_budget(None, peak, reserve) == expected
 
 

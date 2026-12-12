@@ -1,4 +1,4 @@
-"""Time the two frozen Mini expert projections and their input gradients on one allocated H100 or H200."""
+"""Time the two frozen Mini expert projections and their input gradients on a Hopper GPU."""
 
 import argparse
 import json
@@ -12,6 +12,7 @@ import torch
 import torch.nn.functional as F
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from halo.hardware import DeviceCapabilities
 from halo.kernels import inkling_mini
 from halo.kernels.halo_fp8_frozen_moe import _input_grad, _project, pack_weight, quantize_gate_grad, quantize_rows
 from halo.kernels.inkling_fp8_dx import prefetch_backward, scratch_leases, transpose_into
@@ -113,9 +114,9 @@ def check_prefetch_replays():
     return {"distinct_layers": 3, "visits": list(visits), "projections": 2, "checked_replays": 3}
 
 
-def main(dest):
-    if torch.cuda.get_device_capability() != (9, 0):
-        raise RuntimeError("This microbenchmark requires an SM90 GPU (H100 or H200)")
+def main(dest, sizes):
+    if not DeviceCapabilities.probe().supports_sm90_wgmma:
+        raise RuntimeError("Frozen expert comparisons require Hopper")
     torch.manual_seed(123)
     report = {
         "seed": 123,
@@ -129,7 +130,7 @@ def main(dest):
         w = torch.randn(128, k, n, dtype=torch.bfloat16, device="cuda").mul_(k**-0.5)
         bank = pack_weight(w, shared=True)
         transpose = time_transpose(bank.weight_dx, bank.scratch)
-        for tokens in (1024, 2048, 4096, 6144):
+        for tokens in sizes:
             # Generate top-eight routes without replacement for every token.
             routes = torch.rand(tokens, 128, device="cuda").topk(8, dim=-1).indices
             ends = routes.flatten().bincount(minlength=128).cumsum(0, dtype=torch.int32)
@@ -164,10 +165,10 @@ def main(dest):
         del bank, w
 
 
-def route_cases(paths):
+def route_cases(paths, sizes):
     """Use actual unsorted top-eight IDs when supplied, so timing includes the observed imbalance."""
     if not paths:
-        for tokens in (1024, 2048, 4096, 6144):
+        for tokens in sizes:
             yield "random", torch.rand(tokens, 128, device="cuda").topk(8, dim=-1).indices
         return
     for path in paths:
@@ -186,7 +187,7 @@ def route_cases(paths):
 
 
 def backend_comparison(args):
-    if torch.cuda.get_device_capability() != (9, 0):
+    if not DeviceCapabilities.probe().supports_sm90_wgmma:
         raise RuntimeError("Frozen expert comparisons require SM90")
     torch.manual_seed(123)
     opts = inkling_mini.MiniKernelOptions(hopper_sft=True)
@@ -206,7 +207,7 @@ def backend_comparison(args):
         bank = pack_weight(w, shared=True)
         del w
         transpose_into(bank.weight_dx, bank.scratch.codes)
-        for source, routes in route_cases(args.routes):
+        for source, routes in route_cases(args.routes, args.tokens):
             rows = routes.numel()
             ids, order = routes.flatten().sort(stable=True)
             ends = ids.bincount(minlength=128).cumsum(0, dtype=torch.int32)
@@ -263,10 +264,13 @@ if __name__ == "__main__":
         type=Path,
         help="Top-eight expert ID tensor saved from a training visit. Repeat for additional visits.",
     )
+    parser.add_argument("--tokens", nargs="+", type=int, default=[1024], help="Row counts for random routes")
     args = parser.parse_args()
+    if any(size < 1 for size in args.tokens):
+        parser.error("--tokens requires positive row counts")
     if args.backend:
         backend_comparison(args)
     elif args.routes:
         parser.error("--routes requires --backend")
     else:
-        main(args.dest)
+        main(args.dest, args.tokens)

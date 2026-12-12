@@ -190,18 +190,26 @@ The two examples as shipped, with the row cap and with degenerate groups dropped
 
 CPU coverage: `tests/cpu/models/test_inkling2_frozen_experts.py`, `tests/cpu/kernels/test_frozen_bank.py`, `tests/cpu/models/test_inkling2_block_residual_patch.py`. GPU gates: `test_ep_family_vs_reference.py --family inkling2_text` (with and without `--expert-tp-size 2`), `test_lazy_load_inkling2_frozen.py`, `test_lora_merged_save_resume.py --family inkling2_text`, `test_lora_frozen_banks_resume.py`, `test_frozen_bank_fused_dequant.py`, `test_inkling2_relative_flex.py`, `test_inkling2_block_residual.py`.
 
-## Mini LoRA on one Hopper GPU
+## Mini LoRA on one Hopper or Blackwell GPU
 
-The default keeps BF16 expert arithmetic and the stock output head. Set
-`HALO_INKLING_FP8=1` before training to opt into FP8 for both frozen expert
-projections. An empty value or `0` selects BF16. Other values raise an error.
-Older expert precision and transpose-cache settings cannot enable FP8.
+Single-device supervised training keeps the experts in BF16 by default.
+When the trainer needs only the loss and the output weights are frozen,
+it projects labeled rows in tiles of at most 512 tokens. CUDA graphs can
+replay each tile with new labels. Set `HALO_OPT_INKLING_W8_CHUNKED_LM_HEAD=0`
+to disable tiling. On Hopper, `HALO_INKLING_FP8=1` selects FP8 for both
+frozen expert projections. Blackwell uses FlexAttention and rejects requests
+for the Hopper FP8 and specialized packed kernels.
+
+On CPU, the BF16 loss still processes one tile at a time. Both matrix
+products keep the original row count so the CPU library uses the same
+reduction order as the dense head. The backward pass reuses the full
+BF16 projection buffer for gradients.
 
 ### Memory and precision
 
-Before model placement, the trainer limits the PyTorch allocator to 112 GiB on
-H200 or 65 GiB on H100. It respects tighter limits. CUDA libraries can use
-additional device memory. The allocator may reject a request at either limit.
+Before model placement, the trainer sets aside 10% of total device memory.
+It limits new allocations to the remaining free bytes and respects any
+tighter PyTorch allocator limit. The limit also covers graph capture.
 
 In BF16 mode, automatic placement compares the estimated model, activation and
 loss storage with this limit. When dense weights would exceed the budget,
@@ -212,16 +220,19 @@ In FP8 mode, the trainer moves BF16 expert parameters to host memory after
 packing each projection. Forward and backward share one set of FP8 codes and
 FP32 scales. Two transpose buffers serve all 24 layers. The trainer restores
 the BF16 parameters on exit. FP8 changes both forward and backward arithmetic.
-The tiled output head is on by default in this mode. Compare loss and gradients
-with stock BF16 separately.
+Compare loss and gradients with stock BF16 separately.
 
 ### Checkpoints and adapter gradients
 
 Mini visits 24 physical layers 48 times in each forward pass. The planner
 measures each BF16 visit during warmup. For FP8 it estimates the other visits
 from a full-attention visit with messages. It budgets saved activations using
-the allocator limit, physical headroom, warmup peak and vocabulary workspace.
-A failed capture or replay check triggers a smaller plan or eager execution.
+the allocator limit, free memory, warmup peak and vocabulary workspace.
+A change in batch size, sequence length or loss path restarts warmup before
+capture. The planner excludes unusable allocator fragments and charges
+projection copies against the same budget. After capture it checks space
+for the next loss and gradient copies. A failed capture or replay check
+triggers a smaller plan or eager execution.
 
 If the two sets of message outputs would occupy more than 2.5% of the
 allocator limit, each checkpoint reconstructs four messages from the preceding

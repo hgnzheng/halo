@@ -4,35 +4,27 @@ import logging
 
 import torch
 
+from halo.hardware import physical_budget
 from halo.kernels.inkling_retention import head_reserve
 
-GIB = 1 << 30
-# Leave room for the CUDA context, libraries and allocations outside the caching allocator.
-EXTERNAL_RESERVE = 3 * GIB
+logger = logging.getLogger(__name__)
 
 
-def allocator_limit(total, fraction):
-    """Honor an existing tighter allocation ceiling, including a smaller device partition."""
-    target = (115 if total >= 100 * GIB else 68) * GIB
-    return min(int(fraction * total), min(total, target) - EXTERNAL_RESERVE)
-
-
-def limit_mini_allocations(device):
-    """Set the allocator ceiling before placement, including warmup and capture attempts."""
-    total = torch.cuda.get_device_properties(device).total_memory
+def limit_mini_allocations(device, total, available):
+    """Respect both the physical reserve and any tighter allocator limit before placement."""
     fraction = torch.cuda.memory.get_per_process_memory_fraction(device)
-    limit = allocator_limit(total, fraction)
-    if limit <= 0:
-        raise ValueError("Insufficient device capacity for Mini training")
+    limit = min(int(total * fraction), available + torch.cuda.memory_reserved(device))
+    if available <= 0 or limit <= 0:
+        raise ValueError("Insufficient free device memory for Mini training")
     if limit < int(total * fraction):
         torch.cuda.memory.set_per_process_memory_fraction(limit / total, device)
-    logging.getLogger(__name__).info("Mini CUDA allocator ceiling %d bytes on %s", limit, device)
+    logger.info("Mini CUDA allocator ceiling %d bytes on %s", limit, device)
     return limit
 
 
-def capture_capacity(free, reserved, limit):
+def capture_capacity(free, reserved, limit, total):
     """Only the smaller of physical and allocator headroom can fund a graph."""
-    physical = free + reserved
+    physical = physical_budget(free + reserved, total)
     return physical if limit is None else min(limit, physical)
 
 
@@ -50,12 +42,22 @@ def checkpoint_message_outputs(x, config, limit):
     return size > limit // 40
 
 
-def prefer_packed_experts(tokens, limit, chunked, static):
-    """Estimate dense Mini storage before loading. Packed weights must decode to the same BF16 bits."""
+def prefer_packed_experts(tokens, limit, chunked, static, config=None):
+    """Estimate dense Mini storage before loading. The defaults describe the released text decoder."""
     if limit is None or tokens <= 0:
         return False
-    # The released model occupies about 49.2 GiB. Reserve 50 GiB for its BF16
-    # parameters, plus checkpoint boundaries and one layer's routed workspace.
-    model_bytes = 50 * GIB
-    activation_bytes = tokens * (1 << 20)
-    return model_bytes + activation_bytes + head_reserve(tokens, 200058, chunked, static) > limit
+    width = getattr(config, "hidden_size", 2304)
+    layers = getattr(config, "num_hidden_layers", 24)
+    experts = getattr(config, "n_routed_experts", 128)
+    inner = getattr(config, "moe_intermediate_size", 1152)
+    routes = getattr(config, "num_experts_per_tok", 8)
+    vocab = getattr(config, "unpadded_vocab_size", 200058)
+    # Three routed matrices per expert. Allow twelve square projections per
+    # physical layer for attention, messages and shared experts.
+    params = layers * width * (3 * experts * inner + 12 * width) + 2 * width * vocab
+    # Two FP32 checkpoint inputs per visit and one routed layer's BF16 workspace.
+    visits = layers + (getattr(config, "loop_num_passes", 3) - 1) * (
+        getattr(config, "loop_layer_index_end", 18) - getattr(config, "loop_layer_index_start", 6)
+    )
+    activations = tokens * width * (2 * visits * 4 + routes * 8 * 2)
+    return 2 * params + activations + head_reserve(tokens, vocab, chunked, static) > limit

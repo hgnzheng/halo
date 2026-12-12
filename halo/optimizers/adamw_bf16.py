@@ -332,7 +332,7 @@ def _device_capability(device):
 
 def _tensors_per_launch(device: torch.device) -> int:
     capability = _device_capability(device)
-    if capability == (9, 0) and inkling_mini.options.batch_adam:
+    if inkling_mini.options.batch_adam and capability[0] >= 8:
         return _MAX_TENSORS_PER_LAUNCH
     if capability in _MULTI_TENSOR_LAUNCH_CAPABILITIES:
         return _MAX_TENSORS_PER_LAUNCH

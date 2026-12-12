@@ -14,7 +14,9 @@ def require(condition, message):
 
 
 def check_record(r):
-    require(r["world_size"] == 1 and "H100" in r["gpu_name"], "expected one H100")
+    require(
+        r["world_size"] == 1 and isinstance(r["gpu_name"], str) and r["gpu_name"].strip(), "expected one named GPU"
+    )
     require(r["num_steps"] == 25 and r["measured_from_step"] == 6, "incomplete timing window")
     require(r["data_verification"]["result"] == "exact match", "data verification failed")
     for field in ("losses", "grad_norms", "step_times_s"):
@@ -24,7 +26,9 @@ def check_record(r):
             f"missing or nonfinite {field}",
         )
     require(all(v >= 0 for v in r["grad_norms"]) and all(v > 0 for v in r["step_times_s"]), "invalid norm or time")
-    require(r["tokens_per_step_list"] == [1024] * 25 and r["samples_per_step_list"] == [1] * 25, "wrong shape")
+    for field in ("tokens_per_step_list", "samples_per_step_list"):
+        values = r[field]
+        require(len(values) == r["num_steps"] and all(type(n) is int and n > 0 for n in values), f"invalid {field}")
     require(len(r["batch_digests"]["0"]) == 25 and all(r["batch_digests"]["0"]), "missing batch digests")
     require(r["stepped_parameters"] == {"0": [240] * 25}, "expected 240 updated adapter tensors per step")
     require(math.isfinite(r["tokens_per_second_per_gpu"]) and r["tokens_per_second_per_gpu"] > 0, "invalid rate")
@@ -33,7 +37,16 @@ def check_record(r):
 def compare(actual, ref):
     check_record(actual)
     check_record(ref)
-    for key in ("batch_digests", "layout_digests", "order_verification", "parameter_steps", "versions", "gpu_name"):
+    for key in (
+        "batch_digests",
+        "layout_digests",
+        "order_verification",
+        "parameter_steps",
+        "versions",
+        "gpu_name",
+        "tokens_per_step_list",
+        "samples_per_step_list",
+    ):
         require(actual[key] == ref[key], f"unmatched {key}")
     losses = [abs(a - b) for a, b in zip(actual["losses"], ref["losses"], strict=True)]
     ratios = []
