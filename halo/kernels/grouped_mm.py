@@ -1,6 +1,8 @@
 """``torch.nn.functional.grouped_mm`` with a backward that materializes the broadcast (zero-stride) grads SM100+
 rejects (``"Invalid strides/sizes, got [0, 0, 0]"``) and offsets cast to the int32 the kernel requires."""
 
+from itertools import accumulate
+
 import torch
 import torch.nn.functional as F
 from torch.autograd import Function
@@ -22,9 +24,30 @@ def grouped_product(mat_a, mat_b, *, offs):
     return F.grouped_mm(mat_a, mat_b, offs=offs)
 
 
+def remember_segments(offs, counts):
+    """The unpadded dispatch already returned exact per-expert slot counts on the host."""
+    if not offs.is_inference():
+        offs._halo_segments = offs._version, tuple(accumulate(counts))
+
+
+def _host_ends(offs):
+    cached = getattr(offs, "_halo_segments", None)
+    return cached[1] if cached is not None and cached[0] == offs._version else None
+
+
+def merge_expert_offsets(first, second):
+    """Preserve the group ends when split dispatch restores the weight-gradient row order."""
+    merged = first + second
+    a, b = _host_ends(first), _host_ends(second)
+    if a is not None and b is not None and not merged.is_inference():
+        merged._halo_segments = merged._version, tuple(x + y for x, y in zip(a, b, strict=True))
+    return merged
+
+
 def segmented_product(mat_a, mat_b, offs):
-    # The local fallback trades one count readback for dense cuBLAS coverage.
-    ends = offs.tolist()
+    ends = _host_ends(offs)
+    if ends is None:
+        ends = offs.tolist()
     spans = list(zip([0, *ends[:-1]], ends, strict=True))
     with torch.autocast(mat_a.device.type, enabled=False):
         if mat_b.ndim == 3:

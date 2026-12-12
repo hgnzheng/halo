@@ -72,9 +72,8 @@ _MULTI_TENSOR_LAUNCH_CAPABILITIES = frozenset({(9, 0), (10, 0), (10, 3), (12, 0)
 # costs about what a lone launch's program does; more would leave a launch of small tensors too few programs to fill
 # the GPU.
 _BLOCKS_PER_PROGRAM = 16
-# 64K registers over 2,048 threads, a lone tensor's launch's count. Uncapped, the per-tensor scalars a program holds
-# across its blocks take 48, and an SM fits 5 programs instead of 8.
-_ADAM_MAX_REGISTERS = 32
+# At 32 registers the table lookup spills. Masked tail blocks need more than 40.
+_ADAM_MAX_REGISTERS = 64
 # Triton's launcher specializes an integer argument as divisible when it is a multiple of this, and a pointer
 # argument when its address is.
 _DIVISIBILITY = tl.constexpr(16)
@@ -934,7 +933,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                 IS_FP32=chunk.is_fp32,
                 STREAM_FP32=_stream_fp32(chunk.device, chunk.is_fp32),
                 **_adam_launch_shape(self._wide_expert_step and chunk.is_expert and chunk.is_fp32
-                                     and chunk.grad_dtype == torch.bfloat16
+                                     and chunk.grad_dtype == torch.bfloat16 and all(chunk.spec_kwargs.values())
                                      and torch.cuda.get_device_capability(chunk.device) == (9, 0)),
                 **chunk.spec_kwargs,
             )

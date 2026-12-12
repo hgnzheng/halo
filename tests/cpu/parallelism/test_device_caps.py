@@ -14,7 +14,7 @@ from halo.distributed.expert_parallel.deepep.dispatcher import DeepEPDispatcher
 from halo.entrypoints import qwen35_execution
 from halo.entrypoints.qwen35_execution import configure_qwen35_execution
 from halo.env import env_flag
-from halo.kernels.grouped_mm import segmented_product
+from halo.kernels.grouped_mm import merge_expert_offsets, remember_segments, segmented_product
 from halo.kernels.qwen35_replay_graph import segment_bytes, segment_graphs, segment_shape
 from halo.runtime.consensus import rank_min
 from halo.runtime.device_caps import Memory, device_caps, memory_snapshot
@@ -147,6 +147,23 @@ def test_segmented_products_with_empty_expert():
     assert torch.equal(dx, segmented_product(grad, w.transpose(1, 2), ends))
     assert torch.equal(dw, segmented_product(x.T, grad, ends))
     assert not dw[1].any()
+
+
+def test_segmented_products_reuse_dispatch_counts(monkeypatch):
+    x = torch.arange(15).view(5, 3).float()
+    w = torch.randn(3, 3, 4)
+    first, second = torch.tensor([1, 1, 3]), torch.tensor([1, 1, 2])
+    remember_segments(first, (1, 0, 2))
+    remember_segments(second, (1, 0, 1))
+    merged = merge_expert_offsets(first, second)
+    with monkeypatch.context() as m:
+        m.setattr(torch.Tensor, "tolist", lambda _: pytest.fail("read expert offsets"))
+        assert torch.equal(segmented_product(x[:3], w, first), torch.cat([x[:1] @ w[0], x[1:3] @ w[2]]))
+        assert torch.equal(segmented_product(x, w, merged), torch.cat([x[:2] @ w[0], x[2:] @ w[2]]))
+        dw = segmented_product(x.T, torch.ones(5, 4), merged)
+        assert not dw[1].any()
+    merged[0] = 0
+    assert torch.equal(segmented_product(x, w, merged), torch.cat([x[:2] @ w[1], x[2:] @ w[2]]))
 
 
 if __name__ == "__main__":

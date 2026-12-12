@@ -7,6 +7,32 @@ from halo.kernels.cuda_nvrtc.runtime import aligned, module
 UNIT = "moe_route_permute"
 
 
+def expert_load(ids, experts, counter):
+    """Count unweighted top-k selections before dispatch. Each count must be exact in FP32."""
+    lib = module(UNIT, ids)
+    n = ids.numel()
+    if (
+        lib is None
+        or ids.dtype != torch.int64
+        or not ids.is_contiguous()
+        or ids.is_neg()
+        or not 0 < n <= 2**24
+        or not 0 < experts <= 256
+        or (counter is not None and (
+            counter.dtype != torch.float32 or counter.shape != (experts,) or counter.is_neg() or not aligned(ids, counter)
+        ))
+    ):
+        return None
+    blocks = (n + 255) // 256
+    hist = ids.new_empty((experts, blocks), dtype=torch.int32)
+    out = ids.new_empty(experts, dtype=torch.float32) if counter is None else counter
+    lib.launch("histogram", blocks, ids, hist, n, experts)
+    lib.launch("add_load", (experts + 7) // 8, hist, out, blocks, experts, int(counter is None))
+    if counter is not None:
+        torch.autograd.graph.increment_version(counter)
+    return out
+
+
 def sort_slots(ids, experts, valid, message):
     lib = module(UNIT, ids)
     n, k = ids.numel(), ids.shape[1]

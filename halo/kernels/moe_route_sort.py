@@ -11,8 +11,10 @@ import triton
 import triton.language as tl
 
 from halo.kernels.cuda_nvrtc.routing import sort_slots
+from halo.kernels.grouped_mm import remember_segments
 from halo.kernels.histogram import sync_free_bincount
 from halo.kernels.moe_permute import build_inv_map
+from halo.runtime.device_caps import capability
 
 # Whole rows of the padded top_k, so every slot of a row lands in the one program that builds its ``inv_map``.
 _BLOCK_SLOTS = 1024
@@ -183,6 +185,13 @@ class _PermuteRoutingWeights(torch.autograd.Function):
 def _counting_sort(
     experts: torch.Tensor, num_local_experts: int, counts: tuple[int, ...] | None, *, aligned=False
 ) -> RoutingSortPlan:
+    plan = _sort_slots(experts, num_local_experts, counts, aligned)
+    if counts is not None and not aligned and experts.is_cuda and capability(experts.device) == (12, 0):
+        remember_segments(plan.offsets, counts)
+    return plan
+
+
+def _sort_slots(experts, num_local_experts, counts, aligned):
     n_rows, top_k = experts.shape
     device = experts.device
     k_pad = triton.next_power_of_2(top_k)
@@ -229,6 +238,7 @@ def _counting_sort(
         num_local_experts,
         n_valid,
         LANE_BITS=_LANE_BITS,
+        num_warps=8,  # Four 64-bit sort keys per thread.
         **block,
     )
     return RoutingSortPlan(sorted_token_idx, sorted_expert_ids, offs, inv_map, sorted_slots, dest)

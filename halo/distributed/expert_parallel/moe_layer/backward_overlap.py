@@ -14,7 +14,7 @@ from halo.kernels.cuda_nvrtc.routing import gather_rows, gather_tokens
 from halo.kernels.expert_shadow import expert_shadow
 from halo.kernels.fp8_expert import dispatched_gate_up, packed_projection
 from halo.kernels.fused_glu import packed_glu_backward, packed_glu_forward
-from halo.kernels.grouped_mm import grouped_mm_grads, grouped_product
+from halo.kernels.grouped_mm import grouped_mm_grads, grouped_product, merge_expert_offsets
 from halo.kernels.moe_chunk_merge import ExpertRows, expert_destinations, pack_operands
 from halo.kernels.moe_fused_tail import moe_recompute_expert_out_elems
 from halo.kernels.moe_permute import gather_reduce_rows, weighted_unpermute_grads
@@ -299,7 +299,7 @@ def _bank_grads(first, second, gate, down, rank):
         # Independent BF16 dW products would round twice. Restore the stable
         # unsplit reduction axis before either bank's single grouped product.
         dest = expert_destinations(first.rows, second.rows, rank)
-        offsets = first.rows.offsets + second.rows.offsets
+        offsets = merge_expert_offsets(first.rows.offsets, second.rows.offsets)
         act, grad = pack_operands(first.down, second.down, dest)
         first.down = second.down = ()
     _, grad_down = grouped_mm_grads(act, down, grad, offsets, False, True)

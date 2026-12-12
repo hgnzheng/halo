@@ -178,18 +178,19 @@ def test_stacked_states_restore_and_repeat(monkeypatch):
 
 
 @pytest.mark.parametrize("weight", ["*bf16", "*fp32"])
-def test_sm90_chunk_norm(weight):
-    sig = ["*bf16"] * 4 + ["*fp32", "*bf16", weight, "*bf16", "*fp32", "*bf16", "fp32", "fp32"]
+@pytest.mark.parametrize("sm", [90, 100, 103, 120])
+def test_chunk_norm_compilation(weight, sm):
+    sig = ["*bf16"] * 4 + ["*fp32", "*bf16", weight, "*bf16", "*fp32", "*bf16", "fp32", "fp32", "constexpr"]
     source = ASTSource(
         chunk_norm_kernel,
         dict(zip(chunk_norm_kernel.arg_names, sig, strict=True)),
-        {},
+        {"SPLIT_ROWS": sm == 120},
         attrs={(i,): [["tt.divisibility", 16]] for i in range(10)},
     )
     code = triton.compile(
-        source, target=GPUTarget("cuda", 90, 32), options={"num_warps": 8, "num_stages": 1, "enable_fp_fusion": False}
+        source, target=GPUTarget("cuda", sm, 32), options={"num_warps": 8, "num_stages": 1, "enable_fp_fusion": False}
     )
-    assert ".target sm_90" in code.asm["ptx"] and code.asm["cubin"]
+    assert f".target sm_{sm}" in code.asm["ptx"] and code.asm["cubin"]
 
 
 def test_chunk_norm_interpreter():

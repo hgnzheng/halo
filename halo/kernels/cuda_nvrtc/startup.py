@@ -32,6 +32,12 @@ def _verify_routing(device):
     for actual, ref in zip(maps, expected, strict=True):
         _check(actual, ref)
 
+    selected = (flat + 1).mul(63).to(device)
+    counts = (flat + 1).mul(63).bincount(minlength=256).float()
+    counter = routing.expert_load(selected, 256, None)
+    _check(counter, counts)
+    _check(routing.expert_load(selected, 256, counter), counts * 2)
+
     x = (torch.arange(len(ids) * 16, device="cpu").view(-1, 16) % 13 - 6).bfloat16()
     weights = (torch.arange(len(flat), device="cpu") % 7 + 1).float() / 8
     packed, routed = routing.gather_tokens(x.to(device), maps[0], weights.to(device), maps[4])

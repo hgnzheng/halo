@@ -152,7 +152,7 @@ def matches_native_conv(device):
 
 
 @triton.jit
-def chunk_norm_kernel(Q, K, V, H, G, Z, W, Raw, Inv, Out, eps, scale):
+def chunk_norm_kernel(Q, K, V, H, G, Z, W, Raw, Inv, Out, eps, scale, SPLIT_ROWS: tl.constexpr):
     """Finish the chunk delta rule and gate its rounded output without rereading it."""
     chunk = tl.program_id(0)
     head = tl.program_id(1)
@@ -167,7 +167,15 @@ def chunk_norm_kernel(Q, K, V, H, G, Z, W, Raw, Inv, Out, eps, scale):
     q = tl.load(Q + off)
     k = tl.load(K + off)
     h = tl.load(H + state + feature[:, None] * 128 + feature[None, :])
-    history = tl.dot(q, h)
+    if SPLIT_ROWS:
+        # Split token rows on SM120. Both products keep the full contraction width.
+        first = (chunk * 64 + tl.arange(0, 32)) * 16 + head // 2
+        left = Q + first[:, None] * 128 + feature[None, :]
+        lo = tl.dot(tl.load(left), h)
+        hi = tl.dot(tl.load(left + 32 * 16 * 128), h)
+        history = tl.reshape(tl.permute(tl.join(lo, hi), (2, 0, 1)), (64, 128))
+    else:
+        history = tl.dot(q, h)
     scores = tl.dot(q, tl.trans(k))
     g = tl.load(G + hv)
     causal = time[:, None] >= time[None, :]
@@ -187,8 +195,9 @@ def chunk_norm(q, k, v, h, g, z, weight, eps, scale):
     raw = torch.empty_like(v)
     inv = torch.empty_like(g)
     out = torch.empty_like(v)
+    split_rows = q.is_cuda and capability(q.device) == (12, 0)
     chunk_norm_kernel[(q.shape[0] * q.shape[1] // 64, 32)](
-        q, k, v, h, g, z, weight, raw, inv, out, eps, scale, num_warps=8, num_stages=1, enable_fp_fusion=False
+        q, k, v, h, g, z, weight, raw, inv, out, eps, scale, split_rows, num_warps=8, num_stages=1, enable_fp_fusion=False
     )
     return out, raw, inv
 

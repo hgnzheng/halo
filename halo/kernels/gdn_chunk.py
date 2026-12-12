@@ -162,7 +162,7 @@ def warm_gdn_chunk(module, device):
 
 
 @triton.jit
-def gdn_rectangular_backward(Q, K, V, DO, H, DH, DV, G, DQ, DK, DW, DG, BK: tl.constexpr, BV: tl.constexpr):
+def gdn_rectangular_backward(Q, K, V, DO, H, DH, DV, G, DQ, DK, DW, DG, width, BK: tl.constexpr, BV: tl.constexpr):
     """One complete chunk and value head per program. Stream slices of the key dimension through the score tile."""
     chunk = tl.program_id(0)
     head = tl.program_id(1)
@@ -173,9 +173,10 @@ def gdn_rectangular_backward(Q, K, V, DO, H, DH, DV, G, DQ, DK, DW, DG, BK: tl.c
     state = (chunk * 32 + head) * 16384
     gate = tl.load(G + hv).to(tl.float32)
     last = tl.load(G + (chunk * 64 + 63) * 32 + head).to(tl.float32)
+    # A runtime bound prevents full unrolling of the value loops. Keep each 32-term reduction intact.
     ds = tl.full((64, 64), 0, tl.float32)
-    for i in range(128 // BV):
-        v = i * BV + tl.arange(0, BV)
+    for i in tl.range(0, width, BV):
+        v = i + tl.arange(0, BV)
         off = hv[:, None] * 128 + v[None, :]
         ds = tl.dot(tl.load(DO + off), tl.trans(tl.load(V + off)), ds)
     causal = t[:, None] >= t[None, :]
@@ -192,8 +193,8 @@ def gdn_rectangular_backward(Q, K, V, DO, H, DH, DV, G, DQ, DK, DW, DG, BK: tl.c
         dst = hv[:, None] * 128 + k[None, :]
         dq = tl.full((64, BK), 0, tl.float32)
         dw = tl.full((64, BK), 0, tl.float32)
-        for i in range(128 // BV):
-            v = i * BV + tl.arange(0, BV)
+        for i in tl.range(0, width, BV):
+            v = i + tl.arange(0, BV)
             off = hv[:, None] * 128 + v[None, :]
             h = tl.load(H + state + k[None, :] * 128 + v[:, None])
             dq = tl.dot(tl.load(DO + off), h, dq)
@@ -204,9 +205,14 @@ def gdn_rectangular_backward(Q, K, V, DO, H, DH, DV, G, DQ, DK, DW, DG, BK: tl.c
         dq = (dq * tl.exp2(gate)[:, None]) * scale + tl.dot(scores, key)
         tl.store(DQ + dst, dq)
         dgq += tl.sum(dq * query.to(tl.float32), 1)
+    # Finish dQ and dW before allocating the accumulator for dK.
+    for j in tl.range(128 // BK, loop_unroll_factor=1):
+        k = j * BK + tl.arange(0, BK)
+        src = qk[:, None] * 128 + k[None, :]
+        dst = hv[:, None] * 128 + k[None, :]
         dk = tl.full((64, BK), 0, tl.float32)
-        for i in range(128 // BV):
-            v = i * BV + tl.arange(0, BV)
+        for i in tl.range(0, width, BV):
+            v = i + tl.arange(0, BV)
             off = hv[:, None] * 128 + v[None, :]
             hoff = state + k[None, :] * 128 + v[:, None]
             dh = tl.load(DH + hoff)
@@ -214,6 +220,8 @@ def gdn_rectangular_backward(Q, K, V, DO, H, DH, DV, G, DQ, DK, DW, DG, BK: tl.c
             inner += tl.sum(tl.sum(h.to(tl.float32) * dh.to(tl.float32), 0), 0)
             dk = tl.dot(tl.load(V + off), dh, dk)
         dk *= tl.exp2(last - gate)[:, None]
+        key = tl.load(K + src)
+        query = tl.load(Q + src)
         dk_last += tl.sum(tl.sum(dk * key.to(tl.float32), 1), 0)
         dk = dk + tl.dot(tl.trans(scores), query)
         tl.store(DK + dst, dk)
@@ -257,6 +265,7 @@ def rectangular_backward(q, k, v, do, h, dh, w, g, dv, scale, state_v_first, cu_
         dk,
         dw,
         dg,
+        v.size(-1),
         BK=16,
         BV=32,
         num_warps=2,

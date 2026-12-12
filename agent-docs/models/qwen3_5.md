@@ -8,7 +8,7 @@ Per-axis support (MoE and dense rows): [Compatibility matrix](README.md#compatib
 
 The training policy selects kernels by input shape and memory budget. Expert inputs use BF16 by default. Set `HALO_OPT_HF_FP8_MOE=1` to enable FP8 expert projections. All ranks must use the same settings before model loading. Start a fresh job after changing them. Keep the training row and checkpoint planner fixed across comparisons.
 
-- `HALO_OPT_HF_GDN_TILED=1` computes all four gated chunk gradients in one kernel for complete, unsegmented 64-token chunks. One program keeps the score gradient and processes 16 key columns at a time. Check the loss after changing the order of the FP32 reductions.
+- `HALO_OPT_HF_GDN_TILED=1` computes all four gated chunk gradients in one kernel for complete, unsegmented 64-token chunks. One program keeps the score gradient and processes 16 key columns at a time. It finishes the query and weight gradients before accumulating the key gradient. Check the loss after changing the order of the FP32 reductions.
 - `HALO_OPT_HF_GDN_FUSION=1` splits the 8,192-wide causal convolution output and normalizes the query and key heads in one pass. The backward kernel joins their gradients with the value gradient. For complete 64-token chunks without packed boundaries, the checkpoint replay also combines both decay gradients with the reverse scan and gate derivative.
 - `HALO_OPT_HF_WIDE_GRAPH=1` groups graph copies by dtype. It also admits the original no-grad router pass within a 256 MiB workspace budget when the device has room for the extra graph.
 - `HALO_OPT_HF_QUACK_RMS=1` uses Quack's offset of one for Qwen RMSNorm. Residual addition remains in the input dtype. The gated output norm retains its original implementation.
@@ -82,7 +82,7 @@ The resolver keys on `model_type` alone, not `architectures`. A `*-patched` chec
 
 ## EP layer
 
-`EPQwen3_5MoELayer` (`halo/distributed/expert_parallel/families/qwen3_5.py`) replaces `Qwen3_5MoeSparseMoeBlock`. Softmax top-k routing via `Qwen3_5MoeTopKRouter`. The shared expert (`Qwen3_5MoeMLP`, sigmoid-gated output) stays local on every rank and is combined with routed-expert output after DeepEP combine. Routed experts use the fused `gate_up_proj [E, 2M, H]` + `down_proj [E, H, M]` layout, sharded along the expert dimension, SwiGLU, grouped GEMM on SM90+.
+`EPQwen3_5MoELayer` (`halo/distributed/expert_parallel/families/qwen3_5.py`) replaces `Qwen3_5MoeSparseMoeBlock`. `Qwen3_5MoeTopKRouter` selects the top experts. For unweighted load balancing with up to 256 experts, the CUDA kernels count selections in blocks of 256 and add one total per expert to the FP32 counter. The shared expert (`Qwen3_5MoeMLP`, sigmoid-gated output) stays local on every rank and is combined with routed-expert output after DeepEP combine. Routed experts use the fused `gate_up_proj [E, 2M, H]` + `down_proj [E, H, M]` layout, sharded along the expert dimension, SwiGLU, grouped GEMM on SM90+.
 
 Transient bias balancing selects the top-k of the bias-adjusted probabilities and computes weights by applying softmax to the selected unbiased logits. The direct projection runs one selection and retains its integer IDs for checkpoint recompute, which projects the live hidden states again. The native router forward serves hooks, router-logit output, forced routing, and separately sharded gates. See [Configuration Reference](../reference/configuration-reference.md#environment-variables).
 

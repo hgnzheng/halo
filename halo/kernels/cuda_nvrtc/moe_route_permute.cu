@@ -1,6 +1,6 @@
-// Each block covers eight complete warps of slots. Only local ids enter the histogram.
+// Each block covers eight complete warps of slots. Count ids in the supplied expert range.
 extern "C" __global__ void histogram(const i64* ids, int* hist, int n, int experts) {
-    __shared__ int bins[32];
+    __shared__ int bins[256];
     int t = threadIdx.x, i = blockIdx.x * 256 + t;
     if (t < experts) bins[t] = 0;
     __syncthreads();
@@ -8,6 +8,17 @@ extern "C" __global__ void histogram(const i64* ids, int* hist, int n, int exper
     if (id >= 0 && id < experts) atomicAdd(bins + id, 1);
     __syncthreads();
     if (t < experts) hist[t * gridDim.x + blockIdx.x] = bins[t];
+}
+
+// One warp per global expert. Sum the block counts before adding to the FP32 counter.
+extern "C" __global__ void add_load(const int* hist, float* counter, int blocks, int experts, int fresh) {
+    int e = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x & 31;
+    if (e >= experts) return;
+    int count = 0;
+    for (int j = lane; j < blocks; j += 32) count += hist[e * blocks + j];
+    #pragma unroll
+    for (int d = 16; d; d >>= 1) count += __shfl_down_sync(0xffffffff, count, d);
+    if (!lane) counter[e] = (fresh ? 0.f : counter[e]) + float(count);
 }
 
 __device__ __forceinline__ int inclusive(int x) {

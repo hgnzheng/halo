@@ -75,7 +75,7 @@ def test_sm90_gate(log, bias, tmp_path):
 
 
 def test_sm90_tiled(tmp_path):
-    types = ["*bf16"] * 7 + ["*fp32"] + ["*bf16"] * 3 + ["*fp32", "constexpr", "constexpr"]
+    types = ["*bf16"] * 7 + ["*fp32"] + ["*bf16"] * 3 + ["*fp32", "i32", "constexpr", "constexpr"]
     assemble(gdn_rectangular_backward, types, {"BK": 16, "BV": 32}, 2, tmp_path)
 
 

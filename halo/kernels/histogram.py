@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import torch
 
+from halo.kernels.cuda_nvrtc.routing import expert_load
+
 
 def sync_free_bincount(
     indices: torch.Tensor, size: int, *, dtype: torch.dtype = torch.float32, weights: torch.Tensor | None = None
@@ -22,5 +24,7 @@ def accumulate_bincount(
     counter: torch.Tensor | None, indices: torch.Tensor, size: int, *, weights: torch.Tensor | None = None
 ) -> torch.Tensor:
     """``counter`` is ``None`` until the first forward that routes and is added into in place afterwards."""
+    if weights is None and indices.is_cuda and (result := expert_load(indices, size, counter)) is not None:
+        return result
     counts = sync_free_bincount(indices, size, weights=weights)
     return counts if counter is None else counter.add_(counts)

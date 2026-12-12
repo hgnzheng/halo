@@ -181,6 +181,11 @@ def test_route_probe_checks_maps_and_numerics(monkeypatch):
     def backward(dy, x, w, idx, raw):
         return dy[idx] * w[:, None], (dy[idx].float() * x).sum(1)
 
+    def load(ids, size, counter):
+        counts = ids.bincount(minlength=size).float()
+        return counts if counter is None else counter.add_(counts)
+
+    monkeypatch.setattr(routing, "expert_load", load)
     monkeypatch.setattr(routing, "sort_slots", sort)
     monkeypatch.setattr(routing, "gather_tokens", lambda x, idx, w, slots: (x[idx], w[slots].bfloat16()))
     monkeypatch.setattr(routing, "combine", padded_gather_reduce)
@@ -216,6 +221,34 @@ def test_optimizer_probe_checks_clipping_and_skips(monkeypatch):
     respect_skip = False
     with pytest.raises(AssertionError):
         startup._verify_adam("cpu")
+
+
+def test_unweighted_load_uses_two_launches_and_reuses_counter(monkeypatch):
+    calls = []
+
+    def launch(name, blocks, *args):
+        calls.append((name, blocks, args))
+        if name == "histogram":
+            ids, hist, n, experts = args
+            assert n == ids.numel() and hist.shape == (experts, blocks)
+            for i, part in enumerate(ids.flatten().split(256)):
+                hist[:, i] = part.bincount(minlength=experts)
+        else:
+            hist, out, _, _, fresh = args
+            counts = hist.sum(1).float()
+            out.copy_(counts if fresh else out + counts)
+
+    monkeypatch.setattr(routing, "module", lambda *args: SimpleNamespace(launch=launch))
+    ids = torch.arange(33 * 8).view(33, 8) % 256
+    counter = routing.expert_load(ids, 256, None)
+    expected = ids.flatten().bincount(minlength=256).float()
+    assert torch.equal(counter, expected)
+    assert routing.expert_load(ids, 256, counter) is counter
+    assert torch.equal(counter, expected * 2)
+    assert routing.expert_load(ids.T, 256, None) is None
+    assert routing.expert_load(ids, 257, None) is None
+    assert routing.expert_load(ids, 256, counter.double()) is None
+    assert [(name, blocks) for name, blocks, _ in calls] == [("histogram", 2), ("add_load", 32)] * 2
 
 
 if __name__ == "__main__":
