@@ -60,7 +60,7 @@ class GemmaBPE:
         )
         self.rules = np.zeros((1 << (2 * n).bit_length(), 2), dtype=np.uint64)
         # Use the run's scratch volume for both the compiler and its output.
-        with tempfile.TemporaryDirectory(prefix="halo-bpe-", dir=os.environ["TMPDIR"]) as temp:
+        with tempfile.TemporaryDirectory(prefix="halo-bpe-", dir=os.environ.get("TMPDIR")) as temp:
             lib = Path(temp) / "encoder.so"
             subprocess.run(
                 ["cc", "-O3", "-std=c11", "-fPIC", "-shared", str(_SOURCE), "-o", str(lib)],

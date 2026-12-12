@@ -262,7 +262,7 @@ def test_rank_minimum_and_prior_limit_restored_after_failure(length):
     assert pool.capture_ceiling is None and not hasattr(pool, "counts")
     assert not hasattr(model, "_gemma_counts")
     assert not any(hasattr(layer.experts, "_gemma_counts") for layer in layers)
-    rank_min.assert_called_once_with([68 * GIB, 1, length, -1, -length, length])
+    rank_min.assert_called_once_with([72 * GIB, 1, length, -1, -length, length])
     assert [c.args for c in cap.call_args_list] == [(55 / 80, 0), (0.9, 0)]
     assert not any(hasattr(layer, "gradient_checkpointing") for layer in layers)
 
