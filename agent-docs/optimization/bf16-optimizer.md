@@ -37,7 +37,7 @@ A per-step table, copied to the device pinned and non-blocking, holds one row pe
 
 Every launch on a device searches a table of that device's launch width and leaves its tensor count unspecialized, so the number of tensors in a launch selects no kernel variant. A step whose set of gradient-bearing tensors changes, such as an EP rank whose local experts get no tokens in a layer, compiles a variant mid-run only for a grad dtype, divisibility or clip/skip mode no earlier step launched.
 
-The kernel is capped at a lone launch's 32 registers, so an SM holds as many of its programs as of a lone launch's. Each tensor gets the specialization Triton's launcher would give it alone: whether its element count is a multiple of 16, and which of its four local tensors start 16-byte aligned. It therefore compiles to its lone launch's per-element code, with the same vector widths and register layout.
+The Triton kernel allows up to 64 registers per thread. At 32 registers, the compiler spills intermediate values to local memory. At 64, the register file still fits four blocks of 256 threads. Triton specializes each tensor by whether its element count is a multiple of 16 and which of its four local tensors start on a 16-byte boundary. This preserves the vector widths and arithmetic of the single-tensor launch.
 
 The compiled FMA association of an element depends on its register, so a launch hinted with any other alignment can change the element's last bit. Most LLM parameters and FSDP2 shards are aligned throughout, and an FSDP2 grad view shifted off the boundary keeps its parameter and moments vectorized. The step refuses a local shard that is not contiguous or not element-aligned, which the kernel's flat indexing would misread.
 

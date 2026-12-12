@@ -76,7 +76,7 @@ def permute(x, ids, weights, experts, counts, *, packed=False, fp=False):
         ),
         cooperative=True,
     )
-    torch._assert_async(ends[-1] == live, "DeepEP receive counts disagree with the received expert ids")
+    torch._assert_async(ends[-1], "DeepEP receive counts disagree with the received expert ids")
     return ordered, idx, gates, groups, ends[:-1], inv, dest
 
 

@@ -85,7 +85,7 @@ INLINE float sum(float v) {
 extern "C" __global__ void route(const I* ids, const float* weights, const BF* x, BF* sorted,
     int* hist, int* offsets, I* inverse, int* dest, I* tokens, I* groups, void* gates,
     int rows, int k, int experts, int width, int pitch, int live, int packed, int fp) {
-    __shared__ int count[256], per_warp[8][256], sums[256];
+    __shared__ int count[256], per_warp[8][256], sums[8];
     const int t = threadIdx.x, w = t / 32, lane = t % 32, b = blockIdx.x;
     int start = I(rows)*b/gridDim.x, end = I(rows)*(b+1)/gridDim.x;
     count[t] = 0;
@@ -97,29 +97,33 @@ extern "C" __global__ void route(const I* ids, const float* weights, const BF* x
         }
     }
     __syncthreads();
-    hist[b*256 + t] = count[t];
+    if (t < experts) hist[b*256+t] = count[t];
     cooperative_groups::this_grid().sync();
 
     // Coalesced across experts. Each block also needs the number of its own predecessors.
     int total = 0, prior = 0;
-    for (int j = 0; j < gridDim.x; ++j) {
-        int n = hist[j*256+t];
-        if (j < b) prior += n;
-        total += n;
+    if (t < experts) {
+        for (int j = 0; j < gridDim.x; ++j) {
+            int n = hist[j*256+t];
+            if (j < b) prior += n;
+            total += n;
+        }
     }
-    sums[t] = total;
+    // Scan expert counts within each warp, then add the preceding warps' totals.
+    int prefix = total;
+    #pragma unroll
+    for (int d=1; d<32; d<<=1) {
+        int left = __shfl_up_sync(warp_mask, prefix, d);
+        if (lane >= d) prefix += left;
+    }
+    if (lane == 31) sums[w] = prefix;
     __syncthreads();
-    for (int s = 1; s < 256; s <<= 1) {
-        int v = t >= s ? sums[t-s] : 0;
-        __syncthreads();
-        sums[t] += v;
-        __syncthreads();
-    }
-    count[t] = sums[t] - total + prior;
+    prefix += __reduce_add_sync(warp_mask, lane < w ? sums[lane] : 0);
+    count[t] = prefix - total + prior;
     if (b == 0) {
-        // The last element checks the allocation size independently of the expert ends.
-        if (t < experts) offsets[t] = sums[t];
-        if (t == 255) offsets[experts] = sums[t];
+        if (t < experts) offsets[t] = prefix;
+        // The last element is the allocation check consumed by the asynchronous assertion.
+        if (t == 255) offsets[experts] = prefix == live;
     }
     // Warp votes rank equal IDs in lane order. Prefix across warps preserves input order.
     for (int base = start*k; base < end*k; base += 256) {

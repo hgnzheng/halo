@@ -271,7 +271,9 @@ class TiledLinearCE(torch.autograd.Function):
         reuse = saved is not None and not torch._C._autograd._get_current_graph_task_keep_graph()
         block = min(width & -width, 1024)
         if reuse:
-            _cached_grad[(rows + pad, width // block, v // width)](saved, y, lse, scale, saved, rows, 0, width, cap, block)
+            _cached_grad[(rows + pad, width // block, v // width)](
+                saved, y, lse, scale, saved, rows, 0, width, cap, block
+            )
         else:
             dz = x.new_empty((rows + pad, width))
             if pad and saved is None:
@@ -322,9 +324,12 @@ class TiledLinearCE(torch.autograd.Function):
 
 @cache
 @torch.no_grad()
-def warm_tiled_ce(device, cap, accuracy, cache=False):
+def warm_tiled_ce(device, cap, accuracy, cache=False, *, supervised):
     """Launch one tile per specialization before any rank can enter the backbone."""
-    h, v, width = 2816, 262144, 8192
+    # The supervised path uses torch GEMMs for both linear gradients.
+    # A single vocabulary tile suffices for its Triton projection warmup.
+    h, v, width = 2816, 262144, 128 if supervised else 8192
+    tile = (64, 128, 64)
     x = torch.zeros((2, h), device=device, dtype=torch.bfloat16)
     w = x.new_zeros((width, h))
     y = torch.zeros(2, device=device, dtype=torch.long)
@@ -352,9 +357,7 @@ def warm_tiled_ce(device, cap, accuracy, cache=False):
         cap,
         False,
         accuracy,
-        64,
-        128,
-        64,
+        *tile,
     )
     _merge_ce[(2,)](
         peak,
@@ -369,15 +372,16 @@ def warm_tiled_ce(device, cap, accuracy, cache=False):
         accuracy,
     )
     if cache:
-        saved = x.new_zeros((2, v))
+        stripe = 32768
+        saved = x.new_zeros((2, stripe))
         _project_ce[(1, 1)](
-            x, w, y, peak, total, winner, target, None, None, saved, 2, 32768, 2, h, v, cap, False, accuracy, 64, 128, 64
+            x, w, y, peak, total, winner, target, None, None, saved, 2, stripe, 2, h, v, cap, False, accuracy, *tile
         )
-        dz = x.new_zeros((2, 32768))
-        _cached_grad[(2, 32, 1)](saved, y, lse, target, dz, 2, 0, 32768, cap, 1024)
-        _linear_grad[(1, 1)](dz, x, w, 2, h, 32768, True, 64, 128, 64)
-        # Only one output tile is needed to load the wider dX kernel.
-        _linear_grad[(1, 1)](dz, x.new_zeros((32768, h)), x.float(), 2, h, 32768, False, 64, 128, 64)
+        dz = torch.empty_like(saved)
+        _cached_grad[(2, 32, 1)](saved, y, lse, target, dz, 2, 0, stripe, cap, 1024)
+        if not supervised:
+            _linear_grad[(1, 1)](dz, x, w, 2, h, stripe, True, *tile)
+            _linear_grad[(1, 1)](dz, x.new_zeros((stripe, h)), x.float(), 2, h, stripe, False, *tile)
     dz = x.new_zeros((2, width))
     _project_ce[(1, width // 128)](
         x,
@@ -398,9 +402,8 @@ def warm_tiled_ce(device, cap, accuracy, cache=False):
         cap,
         True,
         False,
-        64,
-        128,
-        64,
+        *tile,
     )
-    _linear_grad[(1, 1)](dz, w, x.float(), 2, h, width, False, 64, 128, 64)
-    _linear_grad[(1, 1)](dz, x, w, 2, h, width, True, 64, 128, 64)
+    if not supervised:
+        _linear_grad[(1, 1)](dz, w, x.float(), 2, h, width, False, *tile)
+        _linear_grad[(1, 1)](dz, x, w, 2, h, width, True, *tile)

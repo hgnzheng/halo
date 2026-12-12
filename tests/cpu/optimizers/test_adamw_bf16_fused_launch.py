@@ -5,6 +5,8 @@ since ``TRITON_INTERPRET`` is read at kernel definition."""
 import collections
 import math
 import re
+import shutil
+import subprocess
 import types
 
 import pytest
@@ -488,7 +490,7 @@ def test_a_changing_set_of_gradients_compiles_one_variant_per_specialization(mon
         for g, s, d, k, t in _COMPILED_CELLS
     ],
 )
-def test_compiled_kernel_matches_a_lone_tensor_launch(grad_dtype, has_scale, divisible, has_skip, target):
+def test_compiled_kernel_matches_a_lone_tensor_launch(grad_dtype, has_scale, divisible, has_skip, target, tmp_path):
     """The PTX schedule may place ops around the table loads and block loop; the skip flag adds its one read and
     changes nothing else."""
     scale_ptr = "*fp32" if has_scale else f"*{grad_dtype}"
@@ -547,6 +549,12 @@ def test_compiled_kernel_matches_a_lone_tensor_launch(grad_dtype, has_scale, div
         (*(f"{role}_base" for role in roles), "index_table", "hparam_table", "grad_scale_ptr"),
         maxnreg=_ADAM_MAX_REGISTERS,
     )
+
+    if tool := shutil.which("cuobjdump"):
+        binary = tmp_path / "adam.cubin"
+        binary.write_bytes(fused["cubin"])
+        usage = subprocess.check_output([tool, "-res-usage", binary], text=True)
+        assert "STACK:0 " in usage and "LOCAL:0 " in usage, usage
 
     def data_accesses(ptx: str) -> collections.Counter:
         return collections.Counter(

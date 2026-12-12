@@ -117,14 +117,16 @@ def _place_kernel(
 ):
     lane, slot, exists, expert, local = _block_slots(experts_ptr, n_rows, n_local, TOP_K, K_PAD, ROWS)
     pid = tl.program_id(0).to(tl.int64)
-    if STORE_SLOT and TOP_K == 8 and E_PAD == 16:
+    # Include the invalid sentinel in the expert field of a nonnegative int32 key.
+    rank_slots: tl.constexpr = TOP_K == 8 and E_PAD < (1 << (31 - LANE_BITS - 3))
+    if rank_slots:
         # Within a token, ascending (expert, original slot) is also ascending
         # destination. Carry that rank through the block sort to emit the
         # inverse map directly. Invalid slots follow the real ones.
         key = tl.where(local, expert, n_local).to(tl.int32)
         pairs = tl.reshape((key << 3) | (lane & 7), ROWS, 8)
         ranked = tl.reshape(tl.sort(pairs, dim=1), ROWS * 8)
-        # 5 expert bits, LANE_BITS for the ranked lane, 3 for the original slot.
+        # Preserve slot order within an expert, including duplicate assignments.
         packed = tl.sort(((ranked >> 3) << (LANE_BITS + 3)) | (lane << 3) | (ranked & 7))
         s_key = packed >> (LANE_BITS + 3)
         rank = (packed >> 3) & ((1 << LANE_BITS) - 1)
@@ -142,7 +144,9 @@ def _place_kernel(
     tl.store(sorted_token_ptr + s_dest, s_slot if STORE_SLOT else s_row, mask=s_local)
     tl.store(sorted_weight_ptr + s_dest, tl.load(weights_ptr + s_slot, mask=s_local), mask=s_local)
     tl.store(sorted_expert_ptr + s_dest, s_key, mask=s_local)
-    if STORE_SLOT and TOP_K == 8 and E_PAD == 16:
+    if rank_slots:
+        if not STORE_SLOT:
+            tl.store(dest_ptr + s_slot, s_dest.to(tl.int32), mask=s_row < n_rows)
         tl.store(inv_map_ptr + pid * ROWS * 8 + rank, s_dest, mask=s_row < n_rows)
     else:
         # Back in slot order by a sort on the lane (every lane distinct), then each row's sorted positions ascending, its

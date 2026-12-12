@@ -86,6 +86,23 @@ def test_supervised_compile(arch):
     compile_kernel(ce._cached_grad, "*bf16", "*i64", "*fp32", "*fp32", "*bf16", "i32", "i32", 262144, 30.0, 1024)
 
 
+@pytest.mark.parametrize("cache", [False, True])
+@pytest.mark.parametrize("supervised", [False, True])
+def test_head_warmup_covers_only_used_gradients(supervised, cache):
+    with (
+        patch.object(ce, "_project_ce") as project,
+        patch.object(ce, "_merge_ce"),
+        patch.object(ce, "_cached_grad") as cached,
+        patch.object(ce, "_linear_grad") as linear,
+    ):
+        ce.warm_tiled_ce.__wrapped__("meta", 30.0, True, cache, supervised=supervised)
+    assert cached.__getitem__.call_count == int(cache)
+    assert linear.__getitem__.call_count == (0 if supervised else 2 + 2 * int(cache))
+    for call in project.__getitem__.return_value.call_args_list:
+        assert call.args[1].shape == (128 if supervised else 8192, 2816)
+    assert project.__getitem__.call_count == 2 + int(cache)
+
+
 def test_supervised_dispatch():
     weight = torch.empty((262144, 2816), device="meta", dtype=torch.bfloat16)
     hidden = SimpleNamespace(is_cuda=True, device="cuda", dtype=weight.dtype, shape=(16384, 2816))

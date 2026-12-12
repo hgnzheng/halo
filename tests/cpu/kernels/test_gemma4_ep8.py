@@ -228,6 +228,23 @@ def _interpret():
             ref.flatten()[g] = torch.arange(pos, pos + g.numel())
             pos += count
         assert torch.equal(inv, ref.sort(1).values)
+    # EP2 and EP8 also need the inverse in original slot order for routing gradients.
+    for local in (16, 64):
+        ids = torch.randint(-1, local + 1, (259, 8))
+        ids[127:129] = torch.tensor([local - 1, 1, -1, 1, local, 0, 0, -1])
+        valid = (ids >= 0) & (ids < local)
+        counts = torch.bincount(ids[valid], minlength=local)
+        weights = torch.randn_like(ids, dtype=torch.float32)
+        tok, sw, group, ends, inv, dest = moe_route_sort.route_slots(ids, weights, local, counts.tolist())
+        slots = ids.masked_fill(~valid, local).flatten().argsort(stable=True)[: counts.sum()]
+        expected = torch.full_like(ids.flatten(), slots.numel())
+        expected[slots] = torch.arange(slots.numel())
+        assert torch.equal(dest, expected)
+        assert torch.equal(inv, expected.view_as(ids).sort(1).values)
+        assert torch.equal(ends, counts.cumsum(0))
+        assert torch.equal(tok, slots // 8)
+        assert torch.equal(sw, weights.flatten()[slots])
+        assert torch.equal(group, ids.flatten()[slots])
     for bm in (64, 128):
         k, n = bm + 3, 131
         x = torch.randint(-2, 3, (70, k)).float()

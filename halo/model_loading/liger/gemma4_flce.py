@@ -332,18 +332,20 @@ def patch_gemma4_multimodal_flce() -> bool:
             device = self.lm_head.weight.device
             _ensure_autograd_cublas_handle(device)
             cfg = self.config.get_text_config()
+            supervised = env_flag("HALO_OPT_GEMMA4_SUPERVISED_CE", True)
             if (
                 (cfg.vocab_size, cfg.hidden_size) == (262144, 2816)
                 and not use_token_scaling
                 and _gemma4_flce_compact_enabled()
                 and env_flag("HALO_OPT_GEMMA4_TILED_CE", True)
-                and _supports_tiled_ce(device, env_flag("HALO_OPT_GEMMA4_SUPERVISED_CE", True))
+                and _supports_tiled_ce(device, supervised)
             ):
                 warm_tiled_ce(
                     device,
                     float(getattr(cfg, "final_logit_softcapping", None) or 0),
                     return_token_accuracy,
                     cache=bool(head_budget[0]),
+                    supervised=supervised,
                 )
 
         if (
