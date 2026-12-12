@@ -1,4 +1,4 @@
-"""Select a rank-uniform suffix of GPT-OSS layers whose backward can use the original activations."""
+"""Select rank-uniform GPT-OSS layers whose backward can use the original activations."""
 
 import logging
 
@@ -7,7 +7,7 @@ from transformers import TrainerCallback
 
 from halo.models.gradient_checkpointing import enable_scoped_gradient_checkpointing
 from halo.models.gradient_checkpointing_plan import plan_layers
-from halo.runtime.consensus import rank_min
+from halo.runtime.consensus import agree_across_ranks, rank_min
 from halo.runtime.device_caps import memory_snapshot
 from halo.runtime.dtensor import to_local
 
@@ -36,6 +36,19 @@ def retained_layers(tokens, depth, capacity, resident, *, peak=None, previous=0,
     return limit
 
 
+def retention_order(config, depth):
+    """Flash attention saves linear storage for both layer types. Prefer the longer attention span."""
+    order = list(reversed(range(depth)))
+    kinds = getattr(config, "layer_types", None)
+    if len(kinds or ()) == depth and getattr(config, "_attn_implementation", "") in (
+        "flash_attention_2",
+        "flash_attention_3",
+        "flash_attention_4",
+    ):
+        order.sort(key=lambda i: kinds[i] != "full_attention")
+    return order
+
+
 class GptOssMemory(TrainerCallback):
     """Decide before the first forward and recheck after Adam has allocated its moments."""
 
@@ -46,12 +59,21 @@ class GptOssMemory(TrainerCallback):
 
     def on_train_begin(self, args, state, control, model=None, **kwargs):
         self.steps = 0
+        self.order = retention_order(model.config, len(plan_layers(model)))
+        if not agree_across_ranks((self.tokens, self.order)):
+            raise RuntimeError("GPT-OSS activation planning requires matching token bounds and attention layouts")
         self._plan(model, initial=True)
 
     def on_step_end(self, args, state, control, model=None, **kwargs):
         self.steps += 1
         if self.steps == 2:
             self._plan(model, initial=False)
+        elif self.retained:
+            # No local retry after an EP exchange. Evict between complete steps on every peer.
+            remaining = memory_snapshot().remaining(torch.cuda.max_memory_allocated())
+            if not rank_min([remaining])[0]:
+                logger.warning("GPT-OSS activation reserve reached, restoring scoped checkpoints")
+                self._apply(model, 0)
 
     def _plan(self, model, *, initial):
         layers = plan_layers(model)
@@ -68,14 +90,7 @@ class GptOssMemory(TrainerCallback):
             previous=self.retained,
             pending=pending,
         )
-        self.retained = rank_min([local])[0]
-        boundary = len(layers) - self.retained
-        if boundary and not all(
-            getattr(getattr(layer, "_gradient_checkpointing_func", None), "_ep_scoped", False) for layer in layers
-        ):
-            enable_scoped_gradient_checkpointing(model, gradient_checkpointing_kwargs={"use_reentrant": True})
-        for index, layer in enumerate(layers):
-            layer.gradient_checkpointing = index < boundary
+        self._apply(model, rank_min([local])[0])
         logger.info(
             "GPT-OSS activation budget at %d tokens: retained %d/%d, local limit %d, available %.2f GiB, peak %s",
             self.tokens,
@@ -85,6 +100,17 @@ class GptOssMemory(TrainerCallback):
             capacity / _GIB,
             peak,
         )
+
+    def _apply(self, model, count):
+        layers = plan_layers(model)
+        self.retained = count
+        keep = set(self.order[:count])
+        if count < len(layers) and not all(
+            getattr(getattr(layer, "_gradient_checkpointing_func", None), "_ep_scoped", False) for layer in layers
+        ):
+            enable_scoped_gradient_checkpointing(model, gradient_checkpointing_kwargs={"use_reentrant": True})
+        for index, layer in enumerate(layers):
+            layer.gradient_checkpointing = index not in keep
 
 
 def gpt_oss_memory_callback(model, config, policy):

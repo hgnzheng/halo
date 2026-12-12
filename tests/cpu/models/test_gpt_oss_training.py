@@ -71,6 +71,29 @@ def test_aux_loss_and_gradients(masked, dtype):
     torch.testing.assert_close(torch.autograd.grad(result, inputs), torch.autograd.grad(ref, inputs))
 
 
+def test_retention_order_and_pressure(monkeypatch):
+    config = SimpleNamespace(
+        layer_types=["sliding_attention", "full_attention"] * 12, _attn_implementation="flash_attention_2"
+    )
+    assert memory.retention_order(config, 24) == list(range(23, 0, -2)) + list(range(22, -1, -2))
+    config._attn_implementation = "eager"
+    assert memory.retention_order(config, 24) == list(range(23, -1, -1))
+    config._attn_implementation = "flash_attention_2"
+    model = SimpleNamespace(config=config, parameters=lambda: ())
+    layers = [SimpleNamespace(_gradient_checkpointing_func=SimpleNamespace(_ep_scoped=True)) for _ in range(24)]
+    monkeypatch.setattr(memory, "plan_layers", lambda model: layers)
+    monkeypatch.setattr(memory, "memory_snapshot", lambda: Memory(80 << 30, 80 << 30))
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda: 20 << 30)
+    monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda: 72 << 30)
+    callback = memory.GptOssMemory(16384)
+    callback.on_train_begin(None, None, None, model)
+    assert callback.retained == 13
+    assert all(not layer.gradient_checkpointing for layer in layers[1::2])
+    callback.steps = 2
+    callback.on_step_end(None, None, None, model)
+    assert not callback.retained and all(layer.gradient_checkpointing for layer in layers)
+
+
 def test_retention_pressure_and_skew():
     gib = 1 << 30
     keep = memory.retained_layers

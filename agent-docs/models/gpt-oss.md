@@ -87,8 +87,11 @@ GptOss attention adds a per-head learnable scalar to the attention logits before
 
 Full supervised training can project just the shifted labels that contribute to the loss.
 The chunked projection reuses its BF16 logits for gradients, with FP32 reductions for loss and entropy.
-The decoder retains a suffix of layers sized for the rank with the least available memory.
-Earlier layers replay local computation using their saved DeepEP exchanges.
+The 20B decoder uses the smallest layer allowance across ranks and checks it again after two steps.
+With FlashAttention, both attention types save linear storage. Full attention takes priority because
+it spans more tokens. Later layers take precedence within each type. Other backends keep the last layers.
+Checkpointed layers reuse their saved DeepEP exchanges. If any rank reaches the reserve, all ranks
+restore scoped checkpoints at a step boundary.
 An explicit checkpoint interval, offload policy or automatic checkpoint plan takes precedence.
 
 On unpadded single rows through 4,096 tokens, the FlashAttention 2 path can reuse separate CUDA
