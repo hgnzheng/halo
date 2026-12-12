@@ -149,7 +149,7 @@ def apply_retention(layers, count, *, selective=False, capture=False, upgraded=0
         attention_only = selective and i < count - upgraded
         layer.gradient_checkpointing = attention_only
         layer._muse_keep_attention = attention_only
-    return retained
+    return list(retained)
 
 
 def adapt(model, args, reading, observed, prices=(None, None)):

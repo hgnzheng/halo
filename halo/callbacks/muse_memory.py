@@ -43,7 +43,7 @@ class MuseMemoryCallback(TrainerCallback):
         if getattr(model, "_muse_fsdp_units", None):
             set_residency(model, len(model._muse_fsdp_units))
         self.units = 0
-        for layer in self.retained + self.active:
+        for layer in (*self.retained, *self.active):
             layer._muse_keep_attention = False
             layer.gradient_checkpointing = True
         self.retained = []
