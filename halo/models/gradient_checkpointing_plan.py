@@ -162,8 +162,7 @@ def ep_activation_fraction() -> float:
 
 
 def ep_activation_budget(step, total_device_bytes, resident, fraction):
-    """Budget measured in allocated bytes. Reserve headroom on the space left after
-    the persistent model and optimizer state. Discount fragmentation on the whole device."""
+    """Discount fragmentation across the device, then spend a fraction of the space above the baseline."""
     usable = (total_device_bytes - max(0, step.non_torch_bytes)) * step.peak // max(1, step.reserved_peak, step.peak)
     resident = min(resident, usable)
     return resident + int(fraction * (usable - resident))

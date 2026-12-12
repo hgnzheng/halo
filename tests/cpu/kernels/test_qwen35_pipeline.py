@@ -92,7 +92,7 @@ def test_sm90_compact(accuracy, mean):
 
 def test_pipeline_interpreter():
     env = {**os.environ, "TRITON_INTERPRET": "1", "CUDA_VISIBLE_DEVICES": ""}
-    subprocess.run([sys.executable, "-m", "tests.common.qwen35_pipeline"], env=env, check=True)
+    subprocess.run([sys.executable, "-m", "tests.cpu.kernels.qwen35_pipeline"], env=env, check=True)
 
 
 @pytest.mark.parametrize("length,batch", [(1024, 1), (2048, 1), (4096, 1), (1024, 7), (2048, 3)])
@@ -195,7 +195,7 @@ def test_chunk_norm_compilation(weight, sm):
 
 def test_chunk_norm_interpreter():
     env = {**os.environ, "TRITON_INTERPRET": "1", "CUDA_VISIBLE_DEVICES": ""}
-    subprocess.run([sys.executable, "-m", "tests.common.qwen35_pipeline", "chunk"], env=env, check=True)
+    subprocess.run([sys.executable, "-m", "tests.cpu.kernels.qwen35_pipeline", "chunk"], env=env, check=True)
 
 
 def test_static_dispatch_bound(monkeypatch):

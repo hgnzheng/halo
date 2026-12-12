@@ -20,7 +20,7 @@ from halo.kernels.moe_chunk_merge import join_chunk_grads, join_chunks
 from halo.kernels.moe_route_weights import route_weights
 from halo.model_loading.liger import compact_loss
 from halo.models import gated_delta_recompute as handoff
-from tests.common.gdn_interpreter import _cpu_binary, _cpu_dot, _LoopIndex, _untimed
+from tests.cpu.kernels.gdn_interpreter import _cpu_binary, _cpu_dot, _LoopIndex, _untimed
 
 
 def _causal(x, w):

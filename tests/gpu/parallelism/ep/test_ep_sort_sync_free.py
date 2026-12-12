@@ -20,9 +20,8 @@ from halo.distributed.expert_parallel.deepep.capacity import padded_wire_hidden
 from halo.distributed.expert_parallel.moe_layer.compute import _WARMUP_TOKENS
 from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase, named_ep_layers
 from halo.distributed.expert_parallel.parallelize import apply_ep_layers
-from halo.kernels import moe_route_sort
 from halo.kernels.moe_permute import MoEExpertBiasGather, MoEGatherPermute, warm_permute_kernels
-from halo.kernels.moe_route_sort import build_routing_sort_plan, sort_routing_by_expert, warm_route_sort_kernels
+from halo.kernels.moe_route_sort import sort_routing_by_expert, warm_route_sort_kernels
 from tests.common.ep_reference import (
     GroupedSortLayer,
     dispatched_receive_counts,
@@ -48,6 +47,7 @@ from tests.common.route_sort_reference import (
     swept_receives,
 )
 from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
+from tests.cpu.kernels.route_sort_plans import argsort_with_weights
 
 EXPERTS_PER_RANK = 8
 TOP_K = 4
@@ -204,7 +204,7 @@ def check_counting_sort(device) -> dict[str, bool]:
     pinned = 0
     for index, case in enumerate(CASES):
         inputs = receive(case, device, seed=index)
-        want = sort_with_grad(moe_route_sort._argsort_routing, case, inputs)
+        want = sort_with_grad(argsort_with_weights, case, inputs)
         cold = compiled_sort_binaries()
         warm_route_sort_kernels(case.top_k, case.local_experts, device)
         warm = compiled_sort_binaries()
@@ -213,7 +213,7 @@ def check_counting_sort(device) -> dict[str, bool]:
         requests = pinned_host_requests()
         try:
             with cuda_syncs_are_errors():
-                got = sort_with_grad(build_routing_sort_plan, case, inputs)
+                got = sort_with_grad(sort_routing_by_expert, case, inputs)
             torch.cuda.synchronize()
         except RuntimeError as exc:
             log(f"[counting sort] {case.name} raised {exc}")

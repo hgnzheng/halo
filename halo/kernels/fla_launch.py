@@ -4,6 +4,7 @@ dtype; on every run, the Hopper gated chunk backends where fla refuses its Trito
 
 import ast
 import functools
+import weakref
 
 import torch
 import torch.nn as nn
@@ -120,12 +121,14 @@ def patch_flash_attn_packed_check() -> None:
     orig = getattr(hf_fa_utils, "_is_packed_sequence", None)
     if orig is None or getattr(orig, "_halo_cached", False):
         return
-    cache: dict[tuple[int, int, int, int, tuple[int, ...]], bool] = {}
+    cache: dict[tuple, tuple[weakref.ReferenceType, bool]] = {}
 
     @functools.wraps(orig)
     def cached_is_packed_sequence(position_ids, batch_size):
         if position_ids is None or batch_size != 1 or position_ids.shape[-1] == 1:
             return False
+        if position_ids.is_inference():
+            return orig(position_ids, batch_size)
         key = (
             id(position_ids),
             int(getattr(position_ids, "_version", 0)),
@@ -134,12 +137,12 @@ def patch_flash_attn_packed_check() -> None:
             tuple(position_ids.shape),
         )
         hit = cache.get(key)
-        if hit is not None:
-            return hit
+        if hit is not None and hit[0]() is position_ids:
+            return hit[1]
         if len(cache) >= 64:
             cache.clear()
         result = bool(orig(position_ids, batch_size))
-        cache[key] = result
+        cache[key] = (weakref.ref(position_ids), result)
         return result
 
     cached_is_packed_sequence._halo_cached = True

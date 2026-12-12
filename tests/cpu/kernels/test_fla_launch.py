@@ -4,12 +4,15 @@ kernel and one tuned config per width."""
 import ast
 import inspect
 import types
+import weakref
 
+import numpy as np
 import pytest
 import torch
 import triton
 import triton.language as tl
 from fla.modules import l2norm as fla_l2norm
+from transformers import modeling_flash_attention_utils as flash_utils
 from triton.runtime.autotuner import Autotuner
 
 from halo.kernels import fla_launch
@@ -20,6 +23,7 @@ from halo.kernels.fla_launch import (
 )
 from halo.model_loading import finalization
 from halo.model_loading.finalization import finalize_loaded_model
+from tests.common.packed_flash_varlen import ReferenceFlash
 
 L2NORM_KNOB = "HALO_FLA_L2NORM_FIXED_NB"
 _CONFIGS = [triton.Config({"BT": 8}, num_warps=1), triton.Config({"BT": 16}, num_warps=2)]
@@ -190,6 +194,45 @@ def test_fixed_nb_defaults_on_with_explicit_opt_out(monkeypatch):
     assert fla_launch.uses_fla_l2norm_fixed_nb()
     monkeypatch.setenv(L2NORM_KNOB, "0")
     assert not fla_launch.uses_fla_l2norm_fixed_nb()
+
+
+@pytest.mark.parametrize("inference", [False, True], ids=["reused_id", "inference"])
+def test_packed_dispatch_on_reused_storage(monkeypatch, inference):
+    """Each new tensor shares the previous cache key, even when its document boundaries differ."""
+    original = inspect.unwrap(flash_utils._is_packed_sequence)
+    checks = 0
+
+    def counted(position_ids, batch_size):
+        nonlocal checks
+        checks += 1
+        return original(position_ids, batch_size)
+
+    # Force ID reuse without depending on the Python allocator. Storage, version and shape match naturally.
+    monkeypatch.setattr(fla_launch, "id", lambda tensor: 1, raising=False)
+    monkeypatch.setattr(flash_utils, "_is_packed_sequence", counted)
+    fla_launch.patch_flash_attn_packed_check()
+    kernels = ReferenceFlash()
+    process = flash_utils._lazy_define_process_function(kernels.varlen)
+    backends = (kernels.dense, kernels.varlen, None, None, None), (process, None)
+    monkeypatch.setattr(flash_utils, "lazy_import_flash_attention", lambda impl: backends)
+
+    buffer = np.empty((1, 4), dtype=np.int64)
+    q = torch.zeros(1, 4, 1, 8, dtype=torch.bfloat16)
+    for batch, packed in enumerate((False, True, False, True), start=1):
+        buffer[0] = [0, 1, 0, 1] if packed else [0, 1, 2, 3]
+        with torch.inference_mode(inference):
+            positions = torch.from_numpy(buffer)
+        assert positions.is_inference() is inference
+        ref = weakref.ref(positions)
+        for _ in range(2):
+            flash_utils._flash_attention_forward(q, q, q, None, 4, True, position_ids=positions)
+            call = kernels.calls.pop()
+            assert call[0] == ("varlen" if packed else "dense")
+            if packed:
+                assert call[1] == call[2] == [0, 2, 4]
+        assert checks == batch * (2 if inference else 1)
+        del positions
+        assert ref() is None
 
 
 if __name__ == "__main__":

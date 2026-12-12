@@ -341,6 +341,30 @@ def _memory(**fields) -> StepMemory:
     return StepMemory(**{**base, **fields})
 
 
+@pytest.mark.parametrize("compare", [False, True])
+def test_activation_budget_charges_fragmentation_once(monkeypatch, compare):
+    fingerprint = {
+        "ep_compare_replay": compare,
+        "ep_activation_fraction": 0.85,
+        "per_device_train_batch_size": 2,
+        "max_length": 512,
+    }
+    context = SimpleNamespace(fingerprint=fingerprint)
+    probe = SimpleNamespace(resident=500)
+    reader = SimpleNamespace(ceiling=lambda: 850)
+    callback = GradientCheckpointingPlanCallback(context, total_device_bytes=1000, reader=reader)
+    monkeypatch.setattr(plan_callback.segment_graphs, "input_shape", (2, 512))
+    step = _memory(peak=600, reserved_peak=720, non_torch_bytes=100)
+    # After fragmentation, 900 physical bytes support 750 allocated bytes.
+    budget = callback._activation_budget(probe, step, capture=False)
+    assert budget == (727 if compare else 712)
+    if compare:
+        assert callback._pool_budget == 127
+        assert callback._activation_budget(probe, _memory(peak=700, reserved_peak=700), capture=True) == budget
+    reader.ceiling = lambda: 650
+    assert callback._activation_budget(probe, step, capture=compare) == 650
+
+
 def test_resolve_policy_takes_the_least_recompute_that_fits_a_reserved_and_non_torch_net_budget():
     step = _memory()
     assert candidate_policies(LAYERS) == [CHECKPOINTING_OFF, 8, 4, 3, 2, 1]

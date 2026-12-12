@@ -22,7 +22,9 @@ import os
 os.environ["TRITON_INTERPRET"] = "1"
 from halo.kernels import moe_route_sort
 {setup}from tests.common.route_sort_reference import {check}
-print({marker!r} + "|".join({check}({args})))
+from tests.cpu.kernels.route_sort_plans import weighted_sorts
+with weighted_sorts():
+    print({marker!r} + "|".join({check}({args})))
 """
 _TARGETS = tuple(GPUTarget("cuda", arch, 32) for arch in (90, 100, 103))
 # Every reference case's (top_k, local experts), the shapes the GPU leg runs on Blackwell; sm_90 has only this check.

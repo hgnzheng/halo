@@ -126,7 +126,7 @@ def test_stock_fla_parity():
         "OPENBLAS_NUM_THREADS": "1",
         "HALO_OPT_GDN_RECOMPUTE_HANDOFF": "1",
     }
-    subprocess.run([sys.executable, "-m", "tests.common.gdn_interpreter"], env=env, check=True)
+    subprocess.run([sys.executable, "-m", "tests.cpu.kernels.gdn_interpreter"], env=env, check=True)
 
 
 if __name__ == "__main__":

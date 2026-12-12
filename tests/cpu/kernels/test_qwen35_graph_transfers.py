@@ -33,9 +33,9 @@ def test_router_admission_and_owner_stream(monkeypatch, tokens, wide):
     assert pool.run(*args) is None
     with torch.no_grad():
         if tokens == 4096 and wide:
-            monkeypatch.setattr(router, "memory_snapshot", lambda: Memory(80 << 30, 8 << 30))
+            monkeypatch.setattr(router, "memory_snapshot", lambda: Memory(80 << 30, 4 << 30))
             assert pool.run(*args) is None
-        monkeypatch.setattr(router, "memory_snapshot", lambda: Memory(80 << 30, 9 << 30))
+        monkeypatch.setattr(router, "memory_snapshot", lambda: Memory(80 << 30, 5 << 30))
         result = pool.run(*args)
         if tokens * 15552 + w.nbytes + bias.nbytes <= (256 if wide else 128) << 20:
             assert result[0] is hidden

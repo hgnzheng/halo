@@ -624,15 +624,15 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
 
     def _activation_budget(self, probe, reading, capture):
         fraction = self.context.fingerprint["ep_activation_fraction"]
-        budget = ep_activation_budget(reading, self.total_device_bytes, probe.resident, fraction)
+        # Both replay trials must fit the fully checkpointed step. Reserve slack
+        # on the extra activations and graph storage above its measured peak.
+        baseline = reading.peak if self._compare else probe.resident
+        budget = ep_activation_budget(reading, self.total_device_bytes, baseline, fraction)
         if self.reader.ceiling is not None:
-            capacity = self.reader.ceiling()
-            if not self._compare:
-                capacity = capacity * reading.peak // max(1, reading.peak, reading.reserved_peak)
-            budget = min(budget, capacity)
+            # The activation budget already accounts for allocator fragmentation.
+            budget = min(budget, self.reader.ceiling())
         if self._compare:
-            # ep_activation_budget already discounts fragmentation. Both arms
-            # share the eager ceiling even if free memory subsequently grows.
+            # Both arms share the eager ceiling even if free memory subsequently grows.
             if capture:
                 self._replay_budget = min(budget, self._eager_budget)
                 return self._replay_budget
