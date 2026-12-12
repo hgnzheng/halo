@@ -350,7 +350,8 @@ norms. The EP and TP clips share one norm, `_compute_global_grad_norm`:
 - DTensor params (TP, EP+TP): take the local shard via `._local_tensor` and all-reduce shard norms
   over the group that tiles them into the non-expert norm.
 - ETP: all-reduce expert shard norms within `expert_tp_group` first.
-- All EP topologies: all-reduce expert norms within the dispatch (sub-EP) group.
+- All EP topologies reduce expert norms within the dispatch group. When it covers the same ranks
+  as the FSDP shard group, one reduction can carry both sums. Replicated gradients count once.
 - Multiple EP groups: no replica reduce. Every multi-group topology defers, and the clip runs the
   deferred sweep before the norm, so the replicas already hold identical expert grads.
 
@@ -405,8 +406,14 @@ every clip path, so every rank reaches the same verdict. The optimizer picks how
 
 | Optimizer | Skip | Host read of the norm |
 |---|---|---|
-| AdamWBF16 and Muon (`DeviceStepSkipMixin`, `halo/optimizers/step_skip.py`) | On the device: the step runs under a 0-dim flag, set for a non-finite norm, and its kernels write no parameter or moment; transformers' per-step `zero_grad` drops the gradients | Late, without a stall: the norm is copied non-blocking to pinned memory and read at the first of the next step's norm, a step that logs, evaluates or saves, the end of training, and the next `train()` call |
-| Any other: torch's, and FlashAdamW, whose third-party kernel takes no flag | On the host: the step is not called, and its gradients are discarded through the optimizer's `zero_grad` | Before every step |
+| AdamWBF16 and Muon | A device flag suppresses updates to weights and moments. AdamWBF16 tracks newly created state and reverses the counter increments on a skip. | After the update when logging every step |
+| PyTorch AdamW with every group fused and a log at every step | The fused kernel reads `found_inf`. PyTorch reverses the counter increments and the trainer removes any new state on a skip. | After the update when logging every step |
+| Other optimizers, including FlashAdamW | The trainer discards the gradients and skips the call. | Before the update |
+
+With a device flag and a log at every step, the trainer keeps the scalar norm on the device until
+the logging boundary. With less frequent logs, toolkit optimizers can copy the norm asynchronously to pinned memory.
+PyTorch AdamW then reads the norm before the update.
+A mixed-precision loss scaler retains control of overflow handling.
 
 | Step | Outcome |
 |---|---|

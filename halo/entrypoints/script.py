@@ -26,16 +26,19 @@ from halo.configs.parallelism_arguments import (
 from halo.configs.parser import HaloArgumentParser, expand_strftime_directives
 from halo.data.pipeline.coordinated_map import datasets_cache_dir
 from halo.distributed.expert_parallel.deepep.dispatcher import destroy_all_dispatchers
+from halo.distributed.numa_affinity import bind_rank_to_gpu_numa, numa_affinity_enabled
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.distributed.rank_uniform_env import agree_rank_uniform_env
 from halo.entrypoints.data_setup import carry_image_refusal_above_adapters, reject_pp_media_placeholder_rows
 from halo.entrypoints.run_setup import configure_training_run, install_log_tee, prepare_distributed_resume
 from halo.env import nccl_timeout
+from halo.kernels.qwen35_replay_graph import decoder_replay_graphs, segment_graphs
 from halo.log import configure_training_logging
 from halo.model_loading.parallel.peft_setup import split_expert_lora_targets
 from halo.models.attention.selection import effective_attn_implementation, enable_flash_attention_deterministic
 from halo.models.introspection.unwrapping import base_transformers_model
 from halo.models.moe.balancing import BIAS_UPDATE_MODES
+from halo.models.qwen35_trunk_graph import _trunks
 from halo.runtime.collectives import broadcast_from_rank0
 from halo.runtime.consensus import run_on_rank0_raising_everywhere
 from halo.runtime.filesystem import verify_input_filesystem_sharing, verify_output_filesystem_sharing
@@ -92,6 +95,8 @@ def parse_script_args(*dataclass_types: type) -> Any:
     TrainingArguments touches ``self.device``, which makes accelerate initialize the default group without
     ``device_id``, costing a ``new_group`` per mesh dim and leaving every barrier to infer its device."""
     configure_training_logging()
+    if numa_affinity_enabled():
+        bind_rank_to_gpu_numa(get_local_rank())
     init_distributed()
     # Before the first Hub read: a follower reads only the cache its scope's main rank fills.
     verify_input_filesystem_sharing(
@@ -103,6 +108,9 @@ def parse_script_args(*dataclass_types: type) -> Any:
         # Rank 0's expansion: a per-rank datetime.now() can straddle a second, teeing each node's run.log elsewhere.
         values["output_dir"] = broadcast_from_rank0(expand_strftime_directives(values["output_dir"]))
     output = parser.parse_dict(values)
+    for obj in output:
+        if hasattr(obj, "gradient_checkpointing_plan"):
+            obj._checkpoint_plan_explicit = "gradient_checkpointing_plan" in values
     _reject_ddp_timeout(output)
     _enable_flash_determinism_from_args(output)
     install_log_tee(
@@ -219,6 +227,7 @@ def configure_balancing_and_build_callbacks(
     packed_rows: bool = False,
     multimodal_rows: bool = False,
     teacher_is_student_checkpoint: bool = False,
+    fixed_length_rows: bool = False,
 ) -> list:
     """COLLECTIVE. Configure MoE balancing for ``context.trainer_cls``'s loss and weight-sync capabilities, then build
     the callback roster, the checkpointing plan last. ``packed_rows`` and ``multimodal_rows`` describe the collator.
@@ -250,6 +259,7 @@ def configure_balancing_and_build_callbacks(
                 context.trainer_cls,
                 packed_rows=packed_rows,
                 multimodal_rows=multimodal_rows,
+                **({"fixed_length_rows": True} if fixed_length_rows else {}),
             )
         )
     return callbacks
@@ -326,6 +336,9 @@ def run_trainer(
 def _tear_down_distributed() -> None:
     """COLLECTIVE: destroy the EP dispatchers, then the process group."""
     destroy_all_dispatchers()
+    decoder_replay_graphs.clear()
+    segment_graphs.clear()
+    _trunks.clear()
     if has_process_group():
         dist.destroy_process_group()
 

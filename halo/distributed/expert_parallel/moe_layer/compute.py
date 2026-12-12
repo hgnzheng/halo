@@ -3,22 +3,48 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
+import threading
+import weakref
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
 
 import torch
 import torch.nn as nn
+from torch.distributed.tensor import DTensor
 from transformers.activations import ACT2FN
 
 from halo.distributed.expert_parallel.config import EPConfig
+from halo.env import env_flag
 from halo.kernels.expert_gemm import expert_gemm
+from halo.kernels.expert_shadow import expert_shadow
+from halo.kernels.fp8_expert import fp8_expert_mm, fp8_wire_operand, prepare_fp8_segments, route_fp8
 from halo.kernels.fused_glu import GluCombine, fused_glu_enabled, resolve_fused_glu_mul
 from halo.kernels.grouped_mm import GROUPED_MM_SMALL_TILE_DIM
 from halo.kernels.lowp.deepgemm import warm_fp8_wgrad
 from halo.kernels.lowp.frozen_bank import FrozenExpertBank
 from halo.kernels.lowp.spec import LowpSpec
+from halo.kernels.moe_chunk_merge import warm_operand_packing
+from halo.kernels.moe_fused_tail import (
+    fused_moe_tail_enabled,
+    fused_packed_glu_down,
+    fused_packed_glu_down_unpermute,
+    moe_recompute_expert_out_elems,
+)
 from halo.kernels.moe_permute import MoEGatherPermute, MoEWeightedUnpermute, warm_permute_kernels
-from halo.kernels.moe_route_sort import RECEIVE_COUNTS_DISAGREE, sort_routing_by_expert, warm_route_sort_kernels
+from halo.kernels.moe_route_sort import (
+    RECEIVE_COUNTS_DISAGREE,
+    RoutingSortPlan,
+    aligned_fp8_routing_plan,
+    build_routing_sort_plan,
+    warm_route_sort_kernels,
+)
+from halo.kernels.moe_route_weights import route_weights
+from halo.models.expert_gate_checkpointing import retain_gate_up
+from halo.models.gradient_checkpointing import active_recompute_scope
 from halo.models.moe.expert_layout import ExpertLayoutKind
+from halo.runtime.device_caps import memory_snapshot
 from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
@@ -27,10 +53,99 @@ logger = logging.getLogger(__name__)
 # (``do_not_specialize``), so one count compiles the binary every dispatch size runs.
 _WARMUP_TOKENS = 16
 
+# Limit extra expert tensor storage during checkpoint replay.
+EXPERT_CHECKPOINT_INPUT_BUDGET = 32 << 20
+
+
+class _ReuseCastWeightFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, weight: torch.Tensor, cast: torch.Tensor) -> torch.Tensor:
+        ctx.gradient_dtype = getattr(weight, "grad_dtype", weight.dtype)
+        return cast
+
+    @staticmethod
+    def backward(ctx, grad: torch.Tensor) -> tuple[torch.Tensor, None]:
+        return grad.to(ctx.gradient_dtype), None
+
+
+@dataclass(eq=False, slots=True, weakref_slot=True)
+class _ExpertWeightCast:
+    key: tuple[int, int, int, torch.device, torch.dtype]
+    weight_ref: weakref.ReferenceType[torch.Tensor]
+    cast: torch.Tensor
+    stream: torch.cuda.Stream | None
+
+
+@dataclass(slots=True)
+class _ExpertWeightCastFrame:
+    owner: object
+    casts: dict[str, _ExpertWeightCast]
+    recompute: bool
+    stream: torch.cuda.Stream | None
+
+
+_expert_weight_cast_frame: ContextVar[_ExpertWeightCastFrame | None] = ContextVar(
+    "expert_weight_cast_frame", default=None
+)
+_live_expert_weight_casts: weakref.WeakSet[_ExpertWeightCast] = weakref.WeakSet()
+_expert_weight_cast_lock = threading.Lock()
+
+
+def _cast_budget(device: torch.device) -> int:
+    if device.type != "cuda":
+        return 0
+    memory = memory_snapshot()
+    return memory.ceiling // 8 if memory.fresh > 0 else 0
+
+
+_split_banks = ContextVar("split_ep_banks", default=None)
+_cache_sort_plan = ContextVar("cache_ep_routing_sort_plan", default=True)
+
+
+@contextmanager
+def fresh_routing_sort_plans():
+    """Two original chunk permutations cannot serve the full-size gradient reduction."""
+    token = _cache_sort_plan.set(False)
+    banks = _split_banks.set(None if torch.is_grad_enabled() else {})
+    try:
+        yield
+    finally:
+        _split_banks.reset(banks)
+        _cache_sort_plan.reset(token)
+
+
+def resolve_routing_sort_plan(
+    owner: EPExpertComputeMixin, experts: torch.Tensor, recv_counts: tuple[int, ...] | None
+) -> RoutingSortPlan:
+    """Build the receive permutation or consume its checkpointed copy."""
+    counts = owner._require_recv_counts(recv_counts) if owner.ep_size > 1 else None
+    # Only a replayed dispatch guarantees the same receive layout on both passes.
+    scope = (
+        active_recompute_scope()
+        if counts is not None and _cache_sort_plan.get() and env_flag("HALO_OPT_REPLAY_MOE_SORT", True)
+        else None
+    )
+    slot = scope.slot(owner, "moe_sort_plan") if scope is not None and scope.grad_enabled else None
+    if slot is not None and scope.is_recompute:
+        return slot.pop("plan")
+    if getattr(owner, "_hf_fp8_dispatch", False):
+        plan = aligned_fp8_routing_plan(experts, counts)
+        prepare_fp8_segments(plan)
+    else:
+        plan = build_routing_sort_plan(experts, owner.experts_per_rank, counts)
+    if counts is not None and getattr(owner, "_hf_fp8_moe", False):
+        plan.offsets._halo_host_expert_counts = counts
+    if slot is not None:
+        slot["plan"] = plan
+    return plan
+
 
 class EPExpertComputeMixin:
     """Expert compute, mixed into :class:`EPMoELayerBase`, whose construction builds the state annotated here."""
 
+    _hf_direct_cast_grad = False
+    _hf_fp8_moe = False
+    _hf_fp8_dispatch = False
     ep_config: EPConfig
     ep_size: int
     experts_per_rank: int
@@ -171,6 +286,21 @@ class EPExpertComputeMixin:
                 if grouped:
                     self._warm_expert_gemm(device, dtype, hidden)
                     warm_route_sort_kernels(top_k, self.experts_per_rank, device)
+                    if hidden == 2048 and width == 1024 and env_flag("HALO_OPT_HF_TWO_CHUNK_EP"):
+                        warm_operand_packing(device)
+                        if env_flag("HALO_OPT_HF_ROUTE_WEIGHTS"):
+                            index = torch.zeros(1, device=device, dtype=torch.int32)
+                            values = torch.zeros(1, device=device, dtype=torch.float32)
+                            route_weights(values, index)
+                            route_weights(values, index, backward=True)
+                    if self._hf_fp8_dispatch:
+                        ids = torch.zeros((_WARMUP_TOKENS, top_k), dtype=torch.long, device=device)
+                        aligned = (_WARMUP_TOKENS * top_k + 127) // 128 * 128
+                        counts = (aligned,) + (0,) * (self.experts_per_rank - 1)
+                        plan = aligned_fp8_routing_plan(ids, counts)
+                        prepare_fp8_segments(plan)
+                        wire = fp8_wire_operand(torch.zeros((_WARMUP_TOKENS, hidden), dtype=dtype, device=device))
+                        route_fp8(wire, plan)
                     warm_permute_kernels(_WARMUP_TOKENS, hidden, top_k, device, dtype)
                 if dispatched:
                     gate_up = torch.zeros((_WARMUP_TOKENS, width), device=device, dtype=dtype, requires_grad=True)
@@ -233,6 +363,21 @@ class EPExpertComputeMixin:
             return self._compute_experts_grouped(tokens, experts, weights, output_dtype, recv_counts=recv_counts)
         return self._compute_experts_loop(tokens, experts, weights, output_dtype, recv_counts=recv_counts)
 
+    def _can_use_fused_packed_moe_tail(self, tokens: torch.Tensor) -> bool:
+        """Whether this layer runs standard BF16/FP16 packed-GLU grouped GEMM without biases, LoRA, or lowp."""
+        return (
+            fused_moe_tail_enabled()
+            and fused_glu_enabled()
+            and tokens.is_cuda
+            and self._stores_fused_glu
+            and isinstance(self._fused_glu_mul, GluCombine)
+            and (self._lowp is None or not self._lowp.enabled)
+            and not (self._expert_adapters_enabled and self._expert_lora_attrs)
+            and type(self)._grouped_expert_ffn is EPExpertComputeMixin._grouped_expert_ffn
+            and type(self)._glu_ffn is EPExpertComputeMixin._glu_ffn
+            and type(self)._expert_base_proj is EPExpertComputeMixin._expert_base_proj
+        )
+
     def _compute_experts_grouped(
         self,
         tokens: torch.Tensor,
@@ -248,8 +393,25 @@ class EPExpertComputeMixin:
             self._sort_tokens_for_grouped_mm(tokens, experts, weights, recv_counts=recv_counts)
         )
 
-        with torch.amp.autocast("cuda", dtype=output_dtype):
-            expert_out = self._grouped_expert_ffn(sorted_tokens, offs, sorted_expert_ids, output_dtype)
+        use_large_tail = sorted_weights.requires_grad and sorted_tokens.numel() >= moe_recompute_expert_out_elems()
+        if not self._hf_fp8_moe and self._can_use_fused_packed_moe_tail(sorted_tokens) and (
+            use_large_tail or env_flag("HALO_OPT_SMALL_MOE_TAIL")
+        ):
+            with torch.amp.autocast("cuda", dtype=output_dtype):
+                gate_up = self._expert_base_proj(sorted_tokens, "gate_up_proj", offs, output_dtype)
+                del sorted_tokens
+                down_w = self._cast_expert_weight("down_proj", output_dtype)
+                combine = self._fused_glu_mul
+                assert isinstance(combine, GluCombine)
+                if use_large_tail:
+                    return fused_packed_glu_down_unpermute(
+                        gate_up, down_w, sorted_weights.to(output_dtype), sorted_token_idx, inv_map, offs, combine
+                    )
+                expert_out = fused_packed_glu_down(gate_up, down_w, offs, combine)
+        else:
+            with torch.amp.autocast("cuda", dtype=output_dtype):
+                expert_out = self._grouped_expert_ffn(sorted_tokens, offs, sorted_expert_ids, output_dtype)
+            del sorted_tokens
 
         return MoEWeightedUnpermute.apply(
             expert_out.to(output_dtype).contiguous(), sorted_weights.to(output_dtype), sorted_token_idx, inv_map
@@ -285,14 +447,18 @@ class EPExpertComputeMixin:
         """``(sorted_tokens, offs, sorted_token_idx, sorted_weights, sorted_expert_ids, inv_map)`` over the valid local
         assignments; DeepEP's -1 padding is dropped (it would misalign the groups). At ``ep_size > 1`` the host-side
         counts size the sort, so it reads nothing back from the device."""
-        counts = self._require_recv_counts(recv_counts) if self.ep_size > 1 else None
-        sorted_token_idx, sorted_weights, sorted_expert_ids, offs, inv_map = sort_routing_by_expert(
-            experts, weights, self.experts_per_rank, counts
-        )
+        plan = resolve_routing_sort_plan(self, experts, recv_counts)
+        if (
+            not torch.is_grad_enabled() and weights.is_cuda and weights.dtype == torch.float32
+            and tokens.dtype == torch.bfloat16 and self._hf_direct_cast_grad and env_flag("HALO_OPT_HF_ROUTE_WEIGHTS")
+        ):
+            sorted_weights = route_weights(weights, plan.sorted_slots)
+        else:
+            sorted_weights = plan.permute_weights(weights)
         # Atomic-free in both directions: the bf16 ``index_add_`` of the default gather backward and the
         # scatter-back is a CAS-loop atomic, ~1.5 ms per call on the gpt-oss-20b ep8 shape.
-        sorted_tokens = MoEGatherPermute.apply(tokens, sorted_token_idx, inv_map)
-        return sorted_tokens, offs, sorted_token_idx, sorted_weights, sorted_expert_ids, inv_map
+        sorted_tokens = MoEGatherPermute.apply(tokens, plan.token_indices, plan.inv_map)
+        return sorted_tokens, plan.offsets, plan.token_indices, sorted_weights, plan.expert_ids, plan.inv_map
 
     def _expert_proj(
         self, x: torch.Tensor, weight_attr: str, offs: torch.Tensor, out_dtype: torch.dtype
@@ -311,7 +477,104 @@ class EPExpertComputeMixin:
         self, x: torch.Tensor, weight_attr: str, offs: torch.Tensor, out_dtype: torch.dtype
     ) -> torch.Tensor:
         """``x @ W[weight_attr]`` over the base weight alone; a layer whose base is no parameter overrides it."""
-        return self._grouped_mm(x, getattr(self, weight_attr).to(out_dtype), offs=offs)
+        if self._hf_fp8_moe and (self._lowp is None or not self._lowp.enabled):
+            out = fp8_expert_mm(x, getattr(self, weight_attr), offs)
+        else:
+            out = self._grouped_mm(x, self._cast_expert_weight(weight_attr, out_dtype), offs=offs)
+        if (
+            weight_attr == "gate_up_proj"
+            and not torch.is_grad_enabled()
+            and (getattr(self, "_halo_gate_byte_cap", 0) or getattr(self, "_halo_price_eager_activations", False))
+        ):
+            retain_gate_up(self, offs, out)
+        return out
+
+    @contextmanager
+    def _expert_weight_cast_scope(self, flat: torch.Tensor, out_dtype: torch.dtype) -> Iterator[None]:
+        """Hold a layer's BF16 casts in its checkpoint frame for the duration of expert compute."""
+        eligible = (
+            out_dtype == torch.bfloat16
+            and flat.nbytes < EXPERT_CHECKPOINT_INPUT_BUDGET
+            and self._use_grouped_mm
+            and self.fp32_experts
+            and not self.ep_config.experts_fsdp_managed
+            and env_flag("HALO_OPT_REUSE_EP_BF16_WEIGHTS", False)
+        )
+        scope = active_recompute_scope() if eligible else None
+        if scope is None or not scope.grad_enabled:
+            yield
+            return
+
+        # Reentrant checkpointing disables grad only in the original pass. The scope holds
+        # each microbatch's casts and drops them if its graph is discarded or recompute exits.
+        casts = scope.slot(self, "expert_weight_casts")
+        stream = torch.cuda.current_stream(flat.device) if flat.is_cuda else None
+        token = _expert_weight_cast_frame.set(_ExpertWeightCastFrame(self, casts, scope.is_recompute, stream))
+        try:
+            yield
+        finally:
+            _expert_weight_cast_frame.reset(token)
+
+    def _cast_expert_weight(self, weight_attr: str, out_dtype: torch.dtype) -> torch.Tensor:
+        weight = getattr(self, weight_attr)
+        if self._hf_direct_cast_grad and out_dtype == torch.bfloat16:
+            shadow = expert_shadow(weight)
+            if shadow is not None:
+                return _ReuseCastWeightFn.apply(weight, shadow) if torch.is_grad_enabled() else shadow
+        banks = _split_banks.get()
+        if banks is not None and not torch.is_grad_enabled() and weight.dtype == torch.float32:
+            # Both half-batches use this immutable cast on the same stream.
+            # Release it before the next layer, even if a collective failed.
+            key = (id(weight), weight.data_ptr(), weight._version, out_dtype)
+            if key not in banks:
+                banks[key] = weight.to(out_dtype)
+            return banks[key]
+        frame = _expert_weight_cast_frame.get()
+        if (
+            frame is None and self._hf_direct_cast_grad and torch.is_grad_enabled()
+            and weight.dtype == torch.float32 and out_dtype == torch.bfloat16
+            and not isinstance(weight, DTensor) and weight.is_leaf and weight.requires_grad
+            and getattr(weight, "grad_dtype", None) == out_dtype
+        ):
+            # Native ToCopyBackward widens dW to FP32 before the leaf narrows it again.
+            return _ReuseCastWeightFn.apply(weight, weight.detach().to(out_dtype))
+        if (
+            frame is None
+            or frame.owner is not self
+            or weight.dtype != torch.float32
+            or out_dtype != torch.bfloat16
+            or isinstance(weight, DTensor)
+            or not weight.requires_grad
+            or getattr(weight, "grad_dtype", None) != torch.bfloat16
+            or torch.is_grad_enabled() != frame.recompute
+        ):
+            return weight.to(out_dtype)
+
+        # AdamWBF16 marks the single-use grouped banks with BF16 leaf gradients.
+        key = (id(weight), weight.data_ptr(), weight._version, weight.device, out_dtype)
+        if frame.recompute:
+            entry = frame.casts.pop(weight_attr, None)
+            if (
+                entry is not None
+                and entry.key == key
+                and entry.weight_ref() is weight
+                and entry.stream == frame.stream
+            ):
+                return _ReuseCastWeightFn.apply(weight, entry.cast)
+            return weight.to(out_dtype)
+
+        cast = weight.to(out_dtype)
+        budget = _cast_budget(weight.device)
+        if budget:
+            with _expert_weight_cast_lock:
+                retained_bytes = sum(
+                    entry.cast.nbytes for entry in _live_expert_weight_casts if entry.cast.device == weight.device
+                )
+                if retained_bytes + cast.nbytes <= budget:
+                    entry = _ExpertWeightCast(key, weakref.ref(weight), cast, frame.stream)
+                    frame.casts[weight_attr] = entry
+                    _live_expert_weight_casts.add(entry)
+        return cast
 
     def _grouped_mm(
         self,

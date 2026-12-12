@@ -2,6 +2,7 @@
 multi-layer unit's hooks and :func:`complete_fsdp2_post_backward` drive FSDP2 internals of the installed torch."""
 
 import functools
+import inspect
 import logging
 from collections.abc import Sequence
 
@@ -9,7 +10,7 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 from torch.distributed.device_mesh import DeviceMesh
-from torch.distributed.fsdp import FSDPModule, MixedPrecisionPolicy, fully_shard
+from torch.distributed.fsdp import FSDPModule, MixedPrecisionPolicy, fully_shard, register_fsdp_forward_method
 from torch.distributed.fsdp._fully_shard._fsdp_common import (
     DDPMeshInfo,
     FSDPMeshInfo,
@@ -24,6 +25,8 @@ from torch.distributed.utils import _apply_to_tensors
 from transformers.modeling_utils import PreTrainedModel
 
 from halo.distributed.mesh import MeshDim, build_dp_mesh, mesh_dim_names
+from halo.env import env_flag
+from halo.models.introspection.config_access import model_type_matches
 from halo.models.introspection.loops import module_calls
 from halo.models.introspection.modality import config_declares_multimodality
 from halo.models.introspection.module_tree import (
@@ -37,6 +40,7 @@ from halo.models.introspection.unwrapping import base_transformers_model
 from halo.models.mtp.head import find_mtp_head
 from halo.runtime.collectives import nccl_safe_broadcast
 from halo.runtime.dtensor import to_local
+from halo.runtime.host_read import HostRead
 from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
@@ -45,6 +49,101 @@ logger = logging.getLogger(__name__)
 # ZeRO-2 keeps every layer gathered from forward to backward anyway; under ZeRO-3 FSDP2 holds the running group and its
 # prefetch, so units would multiply the gathered window ZeRO-3 exists to bound.
 LAYERS_PER_UNIT = 2
+_COALESCED_LAYERS_PER_UNIT = 6
+_COALESCED_MIN_TRUNK_LAYERS = 12
+_MEDIA_TOWER_ATTRS = (
+    "vision_tower",
+    "embed_vision",
+    "audio_tower",
+    "embed_audio",
+    "visual",
+    "vision_model",
+    "audio_model",
+    "multi_modal_projector",
+)
+_MEDIA_INPUT_KWARGS = (
+    "pixel_values",
+    "pixel_values_videos",
+    "input_features",
+    "image_grid_thw",
+    "video_grid_thw",
+    "audio_values",
+)
+
+
+def _isolate_media_towers(
+    embed_backbone: nn.Module,
+    underlying_model: nn.Module,
+    dp_mesh: DeviceMesh,
+    shard_fn,
+    root_reserved: "IdentityParamSet",
+    ignored_params: "IdentityParamSet",
+    default_enable: bool = False,
+) -> list[nn.Module]:
+    """Shard top-level vision/audio towers into their own FSDP2 groups so text-only batches skip
+    all-gathering gigabytes of untouched encoder weights. On mixed multimodal batches where any rank
+    carries media inputs, a 1-byte rank-max pre-forward hook unshards every tower on all ranks."""
+    if not env_flag("HALO_OPT_FSDP2_ISOLATE_MEDIA_TOWERS", default_enable) or dp_mesh is None:
+        return []
+    towers: list[nn.Module] = []
+    for name in _MEDIA_TOWER_ATTRS:
+        sub = getattr(embed_backbone, name, None)
+        if not isinstance(sub, nn.Module) or isinstance(sub, FSDPModule):
+            continue
+        if sub is underlying_model or any(m is underlying_model for m in sub.modules()):
+            continue
+        has_managed = any(
+            p not in ignored_params and p not in root_reserved for p in sub.parameters()
+        )
+        if not has_managed:
+            continue
+        shard_fn(sub, reserved=root_reserved)
+        _agree_grad_presence_before_reducing(sub)
+        towers.append(sub)
+    if not towers:
+        return []
+
+    # Precompute positional indices of media arguments on embed_backbone.forward once.
+    media_pos_indices: tuple[int, ...] = ()
+    try:
+        params = list(inspect.signature(embed_backbone.forward).parameters.values())
+        media_pos_indices = tuple(
+            i for i, p in enumerate(params) if p.name in _MEDIA_INPUT_KWARGS
+        )
+    except (TypeError, ValueError):
+        pass
+
+    dp_groups = (
+        [dp_mesh.get_group()]
+        if dp_mesh.ndim == 1
+        else [dp_mesh.get_group(dim) for dim in range(dp_mesh.ndim)]
+    )
+
+    def _sync_media_unshard(module: nn.Module, args: tuple, kwargs: dict):
+        if is_bw():
+            return None
+        has_local_media = any(kwargs.get(k) is not None for k in _MEDIA_INPUT_KWARGS) or any(
+            idx < len(args) and args[idx] is not None for idx in media_pos_indices
+        )
+        if dp_mesh.size() > 1:
+            dev = next((p.device for p in towers[0].parameters()), torch.device("cuda"))
+            flag = torch.tensor([1 if has_local_media else 0], dtype=torch.uint8, device=dev)
+            for grp in dp_groups:
+                dist.all_reduce(flag, op=dist.ReduceOp.MAX, group=grp)
+            any_media = bool(flag.item())
+        else:
+            any_media = has_local_media
+        if any_media:
+            for tower in towers:
+                if isinstance(tower, FSDPModule):
+                    tower.unshard()
+        return None
+
+    embed_backbone.register_forward_pre_hook(_sync_media_unshard, prepend=True, with_kwargs=True)
+    if is_global_main_process():
+        names = [n for n in _MEDIA_TOWER_ATTRS if getattr(embed_backbone, n, None) in towers]
+        logger.info(f"    - Isolated multimodal tower FSDP2 group(s) (lazy on text-only): {names}")
+    return towers
 
 
 class IdentityParamSet:
@@ -222,6 +321,58 @@ def layers_per_shard_group(reshard_after_forward: bool) -> int:
     return 1 if reshard_after_forward else LAYERS_PER_UNIT
 
 
+def _configure_fsdp2_prefetch(
+    embed_backbone: nn.Module,
+    unit_heads: list[nn.Module],
+    *,
+    reshard_after_forward: bool,
+    has_looped_layers: bool,
+    lookahead: bool = False,
+) -> int:
+    """Schedule each all-gather once. Only retained, distinct units can start two units ahead."""
+    if has_looped_layers or len(unit_heads) < 2 or not env_flag("HALO_OPT_FSDP2_PREFETCH", True):
+        return 0
+    if lookahead and not reshard_after_forward:
+        chain = [embed_backbone, *unit_heads]
+        if all(isinstance(m, FSDPModule) for m in chain) and len(
+            {id(m._get_fsdp_state()) for m in chain}
+        ) == len(chain):
+            # The embedding starts the first two gathers. Each decoder unit then
+            # schedules one new gather while the preceding gather is in flight.
+            embed_backbone.set_modules_to_forward_prefetch(unit_heads[:2])
+            for cur, future in zip(unit_heads[:-2], unit_heads[2:], strict=True):
+                cur.set_modules_to_forward_prefetch([future])
+            return len(unit_heads)
+    configured = 0
+    if (
+        isinstance(embed_backbone, FSDPModule)
+        and isinstance(unit_heads[0], FSDPModule)
+        and embed_backbone is not unit_heads[0]
+        and embed_backbone._get_fsdp_state() is not unit_heads[0]._get_fsdp_state()
+    ):
+        embed_backbone.set_modules_to_forward_prefetch([unit_heads[0]])
+        configured += 1
+    for i in range(len(unit_heads) - 1):
+        cur, nxt = unit_heads[i], unit_heads[i + 1]
+        if (
+            isinstance(cur, FSDPModule)
+            and isinstance(nxt, FSDPModule)
+            and cur._get_fsdp_state() is not nxt._get_fsdp_state()
+        ):
+            cur.set_modules_to_forward_prefetch([nxt])
+            configured += 1
+    if reshard_after_forward:
+        for i in range(1, len(unit_heads)):
+            cur, prev = unit_heads[i], unit_heads[i - 1]
+            if (
+                isinstance(cur, FSDPModule)
+                and isinstance(prev, FSDPModule)
+                and cur._get_fsdp_state() is not prev._get_fsdp_state()
+            ):
+                cur.set_modules_to_backward_prefetch([prev])
+    return configured
+
+
 def _install_unit_hooks(unit: list[nn.Module]) -> None:
     """Replace torch's forward hooks on a multi-layer ``fully_shard`` group so its layers train as in groups of their
     own, per-layer GC included. The first layer's pre-forward and the last's post-forward bracket the forward, and each
@@ -296,9 +447,12 @@ def _agree_unsharded_grad_presence(group: FSDPParamGroup) -> None:
         dist.all_reduce(present, op=dist.ReduceOp.MAX, group=group._reduce_scatter_process_group)
     if isinstance(group.mesh_info, DDPMeshInfo):
         dist.all_reduce(present, op=dist.ReduceOp.MAX, group=group._all_reduce_process_group)
-    for fsdp_param, here, anywhere in zip(trainable, local, present.tolist(), strict=True):
-        if anywhere and not here:
-            fsdp_param.unsharded_param.grad = torch.zeros_like(fsdp_param.unsharded_param)
+    # Every rank contributed above. Only ranks with a missing gradient need the result.
+    if not all(local):
+        flags = HostRead(present).tolist() if present.is_cuda else present.tolist()
+        for fsdp_param, here, anywhere in zip(trainable, local, flags, strict=True):
+            if anywhere and not here:
+                fsdp_param.unsharded_param.grad = torch.zeros_like(fsdp_param.unsharded_param)
     # The reduce takes one dtype, and an earlier microstep moved its parameters' gradients to the reduce dtype.
     if any(fsdp_param.unsharded_accumulated_grad is not None for fsdp_param in trainable):
         for fsdp_param in trainable:
@@ -321,6 +475,20 @@ def _agree_grad_presence_before_reducing(module: nn.Module) -> None:
         post_backward(*unused)
 
     group.post_backward = agreeing_post_backward
+
+
+def configure_fused_output_head(head: nn.Module) -> None:
+    """Expose the isolated linear's native hook IDs and forward registration to the fused loss."""
+    if type(head).__bases__ != (FSDPModule, nn.Linear):
+        return
+    state = head._get_fsdp_state()
+    if len(state._modules) == 1:
+        head._halo_loss_adapter = (
+            state._pre_forward_hook_handle.id,
+            state._post_forward_hook_handle.id,
+            state._mp_policy.param_dtype,
+            register_fsdp_forward_method,
+        )
 
 
 def apply_fsdp2_per_layer(
@@ -352,13 +520,13 @@ def apply_fsdp2_per_layer(
             p for module in modules for p in module.parameters() if p in ignored_params or p in reserved
         )
 
-    def _shard(*modules: nn.Module, reserved: "IdentityParamSet") -> None:
+    def _shard(*modules: nn.Module, reserved: "IdentityParamSet", reshard: bool | None = None) -> None:
         scoped = _left_out(modules, reserved)
         fully_shard(
             modules[0] if len(modules) == 1 else list(modules),
             mesh=dp_mesh,
             mp_policy=mp_policy,
-            reshard_after_forward=reshard_after_forward,
+            reshard_after_forward=reshard_after_forward if reshard is None else reshard,
             **({"ignored_params": scoped} if scoped else {}),
         )
 
@@ -374,11 +542,24 @@ def apply_fsdp2_per_layer(
         layers = trunk if head is None else [*trunk, head]
         left_out = [_left_out((layer,), root_reserved) for layer in layers]
         splits = [_uniform_dtype_split(layer, scoped) for layer, scoped in zip(layers, left_out, strict=True)]
-        per_unit = layers_per_shard_group(reshard_after_forward) if layers_per_unit is None else layers_per_unit
         layer_calls = module_calls(model)
+        has_looped_layers = any(layer_calls.get(id(layer), 1) > 1 for layer in trunk)
+        if layers_per_unit is not None:
+            per_unit = layers_per_unit
+        elif (
+            not reshard_after_forward
+            and not model_type_matches(getattr(model, "config", None), "qwen3_5_moe")
+            and not has_looped_layers
+            and len(trunk) >= _COALESCED_MIN_TRUNK_LAYERS
+            and env_flag("HALO_OPT_FSDP2_UNIT_COALESCING", True)
+        ):
+            per_unit = _COALESCED_LAYERS_PER_UNIT
+        else:
+            per_unit = layers_per_shard_group(reshard_after_forward)
         units = _layer_units(trunk, splits, left_out, per_unit, [layer_calls.get(id(layer), 1) for layer in trunk])
         if head is not None:
             units.append([len(trunk)])
+        unit_heads: list[nn.Module] = []
         for unit in units:
             unit_layers = [layers[index] for index in unit]
             for index in unit:
@@ -391,9 +572,75 @@ def apply_fsdp2_per_layer(
             for index in unit:
                 if splits[index]:
                     _unshard_with_layer(layers[index], splits[index])
+            unit_heads.append(unit_layers[0])
             sharded += 1 + sum(len(splits[index]) for index in unit)
+        if config_declares_multimodality(getattr(model, "config", None)):
+            isolated_towers = _isolate_media_towers(
+                embed_backbone,
+                underlying_model,
+                dp_mesh,
+                _shard,
+                root_reserved,
+                ignored_params,
+                default_enable=model_type_matches(getattr(model, "config", None), "qwen3_5_moe"),
+            )
+            sharded += len(isolated_towers)
+        if (
+            not reshard_after_forward
+            and model_type_matches(getattr(model, "config", None), "qwen3_5_moe")
+            and env_flag("HALO_OPT_FSDP2_SPLIT_VOCAB", True)
+        ):
+            # Isolate untied large vocabulary leaves so neither holds ~1 GiB unsharded across the trunk:
+            # embed_tokens reshards right after lookup; lm_head stays sharded until loss and frees right after head bwd.
+            tied_all = _tied_parameters(model)
+            embed_mod = model.get_input_embeddings() if hasattr(model, "get_input_embeddings") else None
+            if (
+                isinstance(embed_mod, nn.Embedding)
+                and type(embed_mod) is nn.Embedding
+                and embed_mod.weight.requires_grad
+                and embed_mod.weight not in tied_all
+                and embed_mod.weight not in ignored_params
+                and not hasattr(embed_mod, "parametrizations")
+                and len(list(embed_mod.parameters())) == 1
+            ):
+                _shard(embed_mod, reserved=root_reserved, reshard=True)
+                sharded += 1
+            head_mod = model.get_output_embeddings() if hasattr(model, "get_output_embeddings") else None
+            # An attached multi-token prediction head projects inside a backbone
+            # hook, including frozen weight views outside the linear's FSDP hooks.
+            # Keep that projection in its enclosing sharding group.
+            if (
+                head is None
+                and isinstance(head_mod, nn.Linear)
+                and type(head_mod) is nn.Linear
+                and head_mod.bias is None
+                and head_mod.weight.requires_grad
+                and head_mod.weight not in tied_all
+                and head_mod.weight not in ignored_params
+                and not hasattr(head_mod, "parametrizations")
+                and len(list(head_mod.parameters())) == 1
+            ):
+                _shard(head_mod, reserved=IdentityParamSet(), reshard=False)
+                configure_fused_output_head(head_mod)
+                sharded += 1
         _shard(embed_backbone, reserved=root_reserved)
         sharded += 1
+        prefetched = _configure_fsdp2_prefetch(
+            embed_backbone,
+            unit_heads,
+            reshard_after_forward=reshard_after_forward,
+            has_looped_layers=has_looped_layers,
+            lookahead=(
+                head is None
+                and model_type_matches(getattr(model, "config", None), "qwen3_5_moe")
+                and env_flag("HALO_OPT_HF_SEGMENTS")
+            ),
+        )
+        if prefetched and is_global_main_process():
+            logger.info(
+                f"    - Explicit FSDP2 prefetch wired across {prefetched} group boundary(ies) "
+                f"(backward_prefetch={reshard_after_forward})"
+            )
         if split_off and is_global_main_process():
             logger.info(
                 f"    - {len(split_off)} submodule(s) sharded as their own group for a uniform trainable "

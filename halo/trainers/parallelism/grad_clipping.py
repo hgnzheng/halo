@@ -5,15 +5,179 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable
+from dataclasses import dataclass
+from functools import lru_cache
+from threading import Lock
 
 import torch
 import torch.distributed as dist
 import torch.nn as nn
 from torch.distributed.tensor import DTensor
 
+try:
+    import triton
+    import triton.language as tl
+
+    _HAS_TRITON = True
+except ImportError:
+    _HAS_TRITON = False
+
 from halo.distributed.mesh import MeshDim, dp_group, mesh_dim_names, tp_group
+from halo.env import env_flag
 from halo.hardware import current_device
+from halo.kernels.cuda_nvrtc.adam import bucket_norms
 from halo.trainers.parallelism.ep_layers import require_ep_config
+
+_NORM_MAX_TENSORS = 1024
+_NORM_BLOCK_SIZE = 4096
+_NORM_BLOCKS_PER_PROG = 64
+_NORM_RING_SIZE = 16
+
+
+@dataclass
+class _NormSlot:
+    pin: torch.Tensor
+    done: torch.cuda.Event
+    device_metadata: torch.Tensor | None = None
+
+
+_norm_staging: dict[int, list[_NormSlot]] = {}
+_norm_ring_pos: dict[int, int] = {}
+_norm_staging_lock = Lock()
+
+if _HAS_TRITON:
+
+    @triton.jit(do_not_specialize=["num_tensors"])
+    def _mt_norm_sq_kernel(
+        base_ptr,
+        meta_ptr,
+        num_tensors,
+        out_ptr,
+        TABLE_SIZE: tl.constexpr,
+        BLOCK_SIZE: tl.constexpr,
+        BLOCKS_PER_PROG: tl.constexpr,
+    ):
+        pid = tl.program_id(0)
+        t_idx = 0
+        for level in tl.static_range(10):  # TABLE_SIZE == 1024 == 2**10
+            probe = tl.minimum(t_idx + (TABLE_SIZE >> (level + 1)), num_tensors - 1)
+            t_idx = tl.where(tl.load(meta_ptr + probe) <= pid, probe, t_idx)
+        n = tl.load(meta_ptr + num_tensors + t_idx)
+        off = tl.load(meta_ptr + 2 * num_tensors + t_idx)
+        first_blk = (pid - tl.load(meta_ptr + t_idx)) * BLOCKS_PER_PROG
+        end_blk = tl.minimum(first_blk + BLOCKS_PER_PROG, tl.cdiv(n, BLOCK_SIZE))
+        acc = tl.zeros((BLOCK_SIZE,), dtype=tl.float32)
+        for b in range(first_blk, end_blk):
+            idx = b * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+            mask = idx < n
+            v = tl.load(base_ptr + off + idx, mask=mask, other=0.0).to(tl.float32)
+            acc += v * v
+        tl.store(out_ptr + pid, tl.sum(acc, axis=0))
+
+
+def fused_ep_clip_enabled() -> bool:
+    return env_flag("HALO_OPT_FUSED_EP_CLIP", True)
+
+
+def _norm_program_offsets(numels: tuple[int, ...]) -> tuple[list[int], int]:
+    per_prog = _NORM_BLOCK_SIZE * _NORM_BLOCKS_PER_PROG
+    first_progs = []
+    nprogs = 0
+    for n in numels:
+        first_progs.append(nprogs)
+        nprogs += (n + per_prog - 1) // per_prog
+    return first_progs, nprogs
+
+
+@lru_cache(maxsize=128)
+def _cached_norm_metadata(numels: tuple[int, ...]) -> tuple[torch.Tensor, int]:
+    first_progs, nprogs = _norm_program_offsets(numels)
+    return torch.tensor((first_progs, numels), dtype=torch.int64, device="cpu"), nprogs
+
+
+def _triton_typed_norm_sq(shards: list[torch.Tensor], device) -> torch.Tensor | None:
+    """Single-pass multi-tensor fp32 squared L2 norm for contiguous CUDA bf16 or fp32 tensors of one dtype."""
+    if not (_HAS_TRITON and fused_ep_clip_enabled()):
+        return None
+    first = shards[0]
+    dtype = first.dtype
+    if not first.is_cuda or dtype not in (torch.bfloat16, torch.float32):
+        return None
+    dev = first.device
+    for t in shards:
+        if t.device != dev or t.dtype != dtype or not t.is_contiguous():
+            return None
+    non_empty = [t for t in shards if t.numel() > 0]
+    if not non_empty:
+        return torch.zeros((), device=device, dtype=torch.float32)
+
+    dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
+    esize = first.element_size()
+    reuse_metadata = env_flag("HALO_OPT_REUSE_NORM_METADATA", True)
+    total: torch.Tensor | None = None
+    for start in range(0, len(non_empty), _NORM_MAX_TENSORS):
+        chunk = non_empty[start : start + _NORM_MAX_TENSORS]
+        nt = len(chunk)
+        base_t = chunk[0]
+        base_ptr = base_t.data_ptr()
+        offs: list[int] = []
+        for t in chunk:
+            byte_off = t.data_ptr() - base_ptr
+            if byte_off % esize:
+                return None
+            offs.append(byte_off // esize)
+        numels = tuple(t.numel() for t in chunk)
+        if reuse_metadata:
+            static, nprogs = _cached_norm_metadata(numels)
+            offsets = torch.tensor(offs, dtype=torch.int64, device="cpu")
+        else:
+            first_progs, nprogs = _norm_program_offsets(numels)
+            metadata = torch.tensor((first_progs, numels, offs), dtype=torch.int64, device="cpu")
+        part = torch.empty(nprogs, device=dev, dtype=torch.float32)
+        with _norm_staging_lock:
+            slots = _norm_staging.setdefault(dev_idx, [])
+            slot_idx = _norm_ring_pos.get(dev_idx, 0)
+            # Never overwrite a table while its consumer is pending. An unusually busy ring spills
+            # into a private table on this stream; the pinned allocator tracks the async H2D copy.
+            if len(slots) <= slot_idx or not slots[slot_idx].done.query():
+                meta_pin = torch.empty(3 * _NORM_MAX_TENSORS, dtype=torch.int64, device="cpu", pin_memory=True)
+                slot = _NormSlot(meta_pin, torch.cuda.Event())
+                if len(slots) <= slot_idx:
+                    slots.append(slot)
+            else:
+                slot = slots[slot_idx]
+            meta_view = slot.pin[: 3 * nt].view(3, nt)
+            if reuse_metadata:
+                meta_view[:2].copy_(static)
+                meta_view[2].copy_(offsets)
+                if slot.device_metadata is None:
+                    slot.device_metadata = torch.empty(slot.pin.numel(), dtype=torch.int64, device=dev)
+                meta_dev = slot.device_metadata[: 3 * nt]
+                meta_dev.copy_(meta_view.view(-1), non_blocking=True)
+            else:
+                meta_view.copy_(metadata)
+                meta_dev = meta_view.to(dev, non_blocking=True)
+                slot.done.record(torch.cuda.current_stream(dev))
+            try:
+                _mt_norm_sq_kernel[(nprogs,)](
+                    base_t,
+                    meta_dev,
+                    nt,
+                    part,
+                    TABLE_SIZE=_NORM_MAX_TENSORS,
+                    BLOCK_SIZE=_NORM_BLOCK_SIZE,
+                    BLOCKS_PER_PROG=_NORM_BLOCKS_PER_PROG,
+                    num_warps=8,
+                )
+            finally:
+                if reuse_metadata:
+                    # The device slot can only be overwritten once the reader has finished.
+                    slot.done.record(torch.cuda.current_stream(dev))
+                _norm_ring_pos[dev_idx] = (slot_idx + 1) % _NORM_RING_SIZE
+        s = part.sum()
+        total = s if total is None else total + s
+    assert total is not None
+    return total.to(device)
 
 
 def require_l2(norm_type, path: str) -> None:
@@ -37,7 +201,8 @@ def trainable_clip_params(parameters) -> list[nn.Parameter]:
 def is_clipping_enabled(max_norm) -> bool:
     """``max_grad_norm <= 0`` or unset disables clipping (HF's convention), where scaling by ``0 / norm`` would zero
     every gradient. transformers' infinite threshold at ``<= 0`` clips nothing either, so it skips the pass."""
-    return bool(max_norm) and 0 < max_norm < math.inf
+    # Tensor thresholds are masked by clip_coefficient on the gradient device.
+    return isinstance(max_norm, torch.Tensor) or (bool(max_norm) and 0 < max_norm < math.inf)
 
 
 def local_grad_shards(params) -> list[torch.Tensor]:
@@ -50,6 +215,27 @@ def local_grad_norm_sq(shards: list[torch.Tensor], *, device) -> torch.Tensor:
     empty list returns a zero, since every caller reduces the result across ranks."""
     if not shards:
         return torch.zeros((), device=device, dtype=torch.float32)
+    if _HAS_TRITON and fused_ep_clip_enabled():
+        groups: dict[tuple[torch.device, torch.dtype], list[torch.Tensor]] = {}
+        other: list[torch.Tensor] = []
+        for t in shards:
+            if t.is_cuda and t.dtype in (torch.bfloat16, torch.float32) and t.is_contiguous() and t.numel() > 0:
+                groups.setdefault((t.device, t.dtype), []).append(t)
+            else:
+                other.append(t)
+        if groups:
+            acc: torch.Tensor | None = None
+            for group_shards in groups.values():
+                fast = _triton_typed_norm_sq(group_shards, device)
+                if fast is None:
+                    other.extend(group_shards)
+                else:
+                    acc = fast if acc is None else acc + fast
+            if acc is not None:
+                if not other:
+                    return acc
+                norms = torch._foreach_norm(other, dtype=torch.float32)
+                return acc + torch.linalg.vector_norm(torch.stack(norms)).pow(2).to(device)
     norms = torch._foreach_norm(shards, dtype=torch.float32)
     return torch.linalg.vector_norm(torch.stack(norms)).pow(2).to(device)
 
@@ -57,7 +243,13 @@ def local_grad_norm_sq(shards: list[torch.Tensor], *, device) -> torch.Tensor:
 def clip_coefficient(max_norm: float | torch.Tensor, total_norm: torch.Tensor) -> torch.Tensor:
     """``min(1, max_norm / total_norm)``, device-resident. ``nan_to_num`` before the clamp leaves gradients untouched
     on a NaN norm; the epsilon guards an all-zero step, as torch's own clip does."""
-    return torch.nan_to_num(max_norm / (total_norm + 1e-6), nan=1.0).clamp(max=1.0)
+    if isinstance(max_norm, torch.Tensor):
+        max_norm = max_norm.to(total_norm.device, non_blocking=True)
+    ratio = max_norm / (total_norm + 1e-6)
+    if isinstance(max_norm, torch.Tensor):
+        # A tensor threshold must never pass through bool() or float(), even when clipping is disabled.
+        ratio = torch.where((max_norm > 0) & (max_norm < math.inf), ratio, 1.0)
+    return ratio.nan_to_num_(nan=1.0).clamp_max_(1.0)
 
 
 def scale_shards_to_max_norm_(
@@ -102,7 +294,9 @@ class GradientClippingMixin:
             if self.parallelism_config.is_tp_mode:
                 self._sync_tp_replicated_grads(self._non_expert_params(params))
 
-        self.accelerator.clip_grad_norm_ = self._global_norm_clip("Expert-parallel", sync, defer_to_optimizer=True)
+        self.accelerator.clip_grad_norm_ = self._global_norm_clip(
+            "Expert-parallel", sync, defer_to_optimizer=True, defer_expert_div=True
+        )
 
     def _install_tp_clip(self) -> None:
         """TP mixes DTensor params with plain replicated ones, which accelerate's ``torch._foreach_norm`` refuses
@@ -122,7 +316,14 @@ class GradientClippingMixin:
 
         self.accelerator.clip_grad_norm_ = qlora_clip_grad_norm_
 
-    def _global_norm_clip(self, path: str, sync: Callable[[list], None], *, defer_to_optimizer: bool):
+    def _global_norm_clip(
+        self,
+        path: str,
+        sync: Callable[[list], None],
+        *,
+        defer_to_optimizer: bool,
+        defer_expert_div: bool = False,
+    ):
         """A ``clip_grad_norm_`` that runs ``sync``, then clips to the global L2 norm; with ``defer_to_optimizer`` the
         coefficient goes to :meth:`_grad_scale_deferring_optimizer` instead of a pass over the grads."""
 
@@ -132,19 +333,74 @@ class GradientClippingMixin:
             # Structural, never grad-presence: the sync and the norm issue collectives.
             if not params:
                 return torch.tensor(0.0, device=current_device())
-            sync(params)
-            global_norm = self._compute_global_grad_norm(params)
+            deferred = self._grad_scale_deferring_optimizer(params) if defer_to_optimizer else None
+            expert_norm_divisor = 1
+            if (
+                defer_expert_div
+                and deferred is not None
+                and fused_ep_clip_enabled()
+                and hasattr(self, "_try_defer_expert_grad_sweep")
+            ):
+                expert_norm_divisor = self._try_defer_expert_grad_sweep(deferred)
+                if expert_norm_divisor > 1:
+                    if self.parallelism_config.is_tp_mode:
+                        self._sync_tp_replicated_grads(self._non_expert_params(params))
+                else:
+                    sync(params)
+            else:
+                sync(params)
+            global_norm = (
+                self._compute_global_grad_norm(params, expert_norm_divisor=expert_norm_divisor)
+                if expert_norm_divisor > 1
+                else self._compute_global_grad_norm(params)
+            )
             # Device-resident: reading the norm back stalls the launch queue.
             if not is_clipping_enabled(max_norm):
                 return global_norm
-            deferred = self._grad_scale_deferring_optimizer(params) if defer_to_optimizer else None
             if deferred is not None:
-                deferred.defer_grad_scale(clip_coefficient(float(max_norm), global_norm))
+                if getattr(deferred, "_cuda_hashes", None) is not None and type(max_norm) in (int, float):
+                    deferred.defer_grad_norm(global_norm, max_norm)
+                else:
+                    deferred.defer_grad_scale(clip_coefficient(max_norm, global_norm))
             else:
-                scale_shards_to_max_norm_(local_grad_shards(params), float(max_norm), global_norm)
+                scale_shards_to_max_norm_(local_grad_shards(params), max_norm, global_norm)
             return global_norm
 
         return clip_grad_norm_
+
+    def _packed_ep_norm(self, params: list[nn.Parameter]) -> torch.Tensor | None:
+        """COLLECTIVE. Reduce two independent FP32 sums together only if both shard groups tile the same ranks."""
+        config = self._ep_config
+        if (
+            config is None
+            or self._device_mesh is not None
+            or not self._fsdp_wrapped
+            or self._pp_chain_group is not None
+            or config.expert_tp_size != 1
+            or config.dispatch_ep_group is None
+            or not dist.is_initialized()
+        ):
+            return None
+        # Select the group from parameters. A rank with no local gradients must still enter the reduction.
+        experts = self._get_sharded_expert_param_ids()
+        sharded = next(
+            (p for p in self._top_level_model().parameters() if isinstance(p, DTensor) and id(p) not in experts),
+            None,
+        )
+        if sharded is None:
+            return None
+        group = self._fsdp_shard_group(sharded.device_mesh)
+        dispatch = config.dispatch_ep_group
+        if group is not dispatch and dist.get_process_group_ranks(group) != dist.get_process_group_ranks(dispatch):
+            return None
+
+        device = current_device()
+        buckets = self._bucket_grad_shards(params)
+        pair = torch.stack([local_grad_norm_sq(buckets[key], device=device) for key in ("fsdp_full", "expert")])
+        # Keep replicas outside the collective and retain the original order of the two additions.
+        replicas = local_grad_norm_sq(buckets["other"], device=device)
+        dist.all_reduce(pair, op=dist.ReduceOp.SUM, group=group)
+        return (replicas + pair[0] + pair[1]).sqrt()
 
     def _grad_scale_deferring_optimizer(self, params: list):
         """Only an optimizer exposing ``defer_grad_scale`` (AdamWBF16) whose parameters with gradients are exactly the
@@ -158,58 +414,102 @@ class GradientClippingMixin:
         stepped = {id(p) for group in optimizer.param_groups for p in group["params"] if p.grad is not None}
         return optimizer if clipped == stepped else None
 
-    def _compute_global_grad_norm(self, params: list[nn.Parameter]) -> torch.Tensor:
+    def _compute_global_grad_norm(self, params: list[nn.Parameter], *, expert_norm_divisor: int = 1) -> torch.Tensor:
         """COLLECTIVE. Each bucket reduces over the group that tiles its shards once. Every reduce is gated on config,
         never on which grads exist; under PP each is stage-scoped and the chain sum adds the disjoint stages."""
+        # A deferred expert divisor has its own norm correction and fused reduction.
+        if not hasattr(self, "_try_defer_expert_grad_sweep"):
+            packed = self._packed_ep_norm(params)
+            if packed is not None:
+                return packed
         device = current_device()
-        norm_sq = {
-            name: local_grad_norm_sq(shards, device=device)
-            for name, shards in self._bucket_grad_shards(params).items()
+        # Only the mesh path consumes TP and DP buckets. Empty buckets otherwise launch
+        # one zero-fill each, even in an EP-only row.
+        buckets = self._bucket_grad_shards(params)
+        names = ("expert", "fsdp_full", "other") if self._device_mesh is None else buckets
+        norm_sq = bucket_norms({name: buckets[name] for name in names}) or {
+            name: local_grad_norm_sq(buckets[name], device=device) for name in names
         }
+        if expert_norm_divisor > 1:
+            norm_sq["expert"] = norm_sq["expert"] * (1.0 / (expert_norm_divisor * expert_norm_divisor))
         total_norm_sq = norm_sq["other"]
+        ep_cfg = self._ep_config
+        fsdp_group = None
+        fused_fsdp_ep = False
         if self._device_mesh is not None:
             total_norm_sq = total_norm_sq + self._reduce_shard_norm_buckets(
                 norm_sq["tp1d"], norm_sq["tp2d"], norm_sq["dp"]
             )
         elif self._fsdp_wrapped:
-            # Off the first non-expert DTensor *parameter*, which exists in identical order on every rank
-            # (unlike the first non-None grad); without one, the stage group, never a cross-stage reduce.
-            expert_ids = self._get_sharded_expert_param_ids()
-            sharded = next(
-                (
-                    p
-                    for p in self._top_level_model().parameters()
-                    if id(p) not in expert_ids and isinstance(p, DTensor)
-                ),
-                None,
+            cache_key = (
+                id(self._top_level_model()),
+                id(ep_cfg),
+                getattr(ep_cfg, "expert_tp_size", None),
+                id(getattr(ep_cfg, "dispatch_ep_group", None)),
+                fused_ep_clip_enabled(),
             )
-            group = self._pp_stage_group if sharded is None else self._fsdp_shard_group(sharded.device_mesh)
-            dist.all_reduce(norm_sq["fsdp_full"], op=dist.ReduceOp.SUM, group=group)
-            total_norm_sq = total_norm_sq + norm_sq["fsdp_full"]
-
-        # The EP config holds the expert groups; a dense TP run has none and no expert bucket.
-        ep_cfg = self._ep_config
-        if ep_cfg is not None:
-            expert_norm_sq = norm_sq["expert"]
-            if ep_cfg.expert_tp_size > 1 and ep_cfg.expert_tp_group is not None:
-                dist.all_reduce(expert_norm_sq, op=dist.ReduceOp.SUM, group=ep_cfg.expert_tp_group)
-            if ep_cfg.dispatch_ep_group is not None:
-                dist.all_reduce(expert_norm_sq, op=dist.ReduceOp.SUM, group=ep_cfg.dispatch_ep_group)
-            total_norm_sq = total_norm_sq + expert_norm_sq
+            cached = getattr(self, "_clip_fsdp_ep_cache", None)
+            if cached is not None and cached[0] == cache_key:
+                fsdp_group, fused_fsdp_ep = cached[1], cached[2]
+            else:
+                # Off the first non-expert DTensor *parameter*, which exists in identical order on every rank
+                # (unlike the first non-None grad); without one, the stage group, never a cross-stage reduce.
+                expert_ids = self._get_sharded_expert_param_ids()
+                sharded = next(
+                    (
+                        p
+                        for p in self._top_level_model().parameters()
+                        if id(p) not in expert_ids and isinstance(p, DTensor)
+                    ),
+                    None,
+                )
+                fsdp_group = self._pp_stage_group if sharded is None else self._fsdp_shard_group(sharded.device_mesh)
+                # Fuse FSDP + EP scalar reductions into one all-reduce when both tile the exact same ranks.
+                fused_fsdp_ep = (
+                    fsdp_group is not None
+                    and ep_cfg is not None
+                    and ep_cfg.expert_tp_size == 1
+                    and ep_cfg.dispatch_ep_group is not None
+                    and fused_ep_clip_enabled()
+                    and (
+                        fsdp_group is ep_cfg.dispatch_ep_group
+                        or (
+                            dist.is_initialized()
+                            and dist.get_process_group_ranks(fsdp_group)
+                            == dist.get_process_group_ranks(ep_cfg.dispatch_ep_group)
+                        )
+                    )
+                )
+                self._clip_fsdp_ep_cache = (cache_key, fsdp_group, fused_fsdp_ep)
+        if fused_fsdp_ep:
+            combined = norm_sq["fsdp_full"] + norm_sq["expert"]
+            dist.all_reduce(combined, op=dist.ReduceOp.SUM, group=fsdp_group)
+            total_norm_sq = total_norm_sq + combined
+        else:
+            if fsdp_group is not None:
+                dist.all_reduce(norm_sq["fsdp_full"], op=dist.ReduceOp.SUM, group=fsdp_group)
+                total_norm_sq = total_norm_sq + norm_sq["fsdp_full"]
+            # The EP config holds the expert groups; a dense TP run has none and no expert bucket.
+            if ep_cfg is not None:
+                expert_norm_sq = norm_sq["expert"]
+                if ep_cfg.expert_tp_size > 1 and ep_cfg.expert_tp_group is not None:
+                    dist.all_reduce(expert_norm_sq, op=dist.ReduceOp.SUM, group=ep_cfg.expert_tp_group)
+                if ep_cfg.dispatch_ep_group is not None:
+                    dist.all_reduce(expert_norm_sq, op=dist.ReduceOp.SUM, group=ep_cfg.dispatch_ep_group)
+                total_norm_sq = total_norm_sq + expert_norm_sq
 
         if self._pp_chain_group is not None:
             dist.all_reduce(total_norm_sq, op=dist.ReduceOp.SUM, group=self._pp_chain_group)
         return total_norm_sq.sqrt()
 
     def _bucket_grad_shards(self, params: list[nn.Parameter]) -> dict[str, list[torch.Tensor]]:
-        """Every bucket is declared so an empty one still joins its reduce: ``expert`` (EP/ETP-distributed shards),
-        ``fsdp_full`` (EP-only / EP+CP FSDP2, no device mesh), the TP buckets, ``other`` (replicated)."""
+        """Declare buckets by topology so even an empty shard joins its group's reduction."""
         expert_ids = self._get_sharded_expert_param_ids()
         # Plain tensors the TP plan sharded by hand (GptOss sinks): disjoint slices, not replicas.
         tp_sharded_plain_ids = self._tp_sharded_plain_param_ids()
-        shards: dict[str, list[torch.Tensor]] = {
-            name: [] for name in ("expert", "fsdp_full", "tp1d", "tp2d", "dp", "other")
-        }
+        # An unused bucket would launch a scalar zero-fill even when no rank needs that mesh.
+        names = ("fsdp_full",) if self._device_mesh is None else ("tp1d", "tp2d", "dp")
+        shards: dict[str, list[torch.Tensor]] = {name: [] for name in ("expert", *names, "other")}
         for param in params:
             grad = param.grad
             if grad is None:

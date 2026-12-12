@@ -84,6 +84,14 @@ unit all-gathers its parameters in one collective and reduce-scatters its gradie
 collectives, copy launches and FSDP2 hook calls of one-layer groups, the host work every group adds to a
 host-bound step.
 
+With `HALO_OPT_FSDP2_UNIT_COALESCING` enabled, non-looped trunks of at least 12 layers use six-layer units under
+ZeRO-2. Qwen3.5 MoE keeps two-layer units to bound its reduce-scatter buffer. Gemma 4 retains six-layer units.
+With decoder segments and distinct sharding states, the Qwen3.5 embedding starts the first two forward gathers.
+Each decoder unit starts one further gather. Looped layers disable explicit prefetch. Units that release their
+weights after forward retain the one-unit schedule.
+A separately sharded Qwen3.5 FLCE head runs its loss through `register_fsdp_forward_method` so native FSDP2
+unsharding, resharding and backward hooks surround the fused loss. A root-owned head uses the root unit.
+
 A unit ends early where the layers run out (a pipeline stage's odd count included) or where the next layer's
 trainable dtype, outside its nested groups, differs from the unit's. FSDP2 shards each parameter on its own, so
 state-dict keys, shapes and placements, the saved weights and optimizer shards, and the weight sync are the same

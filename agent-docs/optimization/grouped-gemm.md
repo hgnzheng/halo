@@ -2,11 +2,13 @@
 
 Grouped GEMM (`torch.nn.functional.grouped_mm`) batches a rank's per-expert matmuls into one kernel launch, which removes the per-expert launch overhead of MoE layers. It runs on SM90+ (Hopper, Blackwell) with the pinned PyTorch 2.11.x and is on by default; `use_grouped_gemm: false` runs the per-expert loop.
 
-The MoE expert step sorts tokens by expert into contiguous per-expert blocks, builds an int32 cumulative-offset tensor, runs one `F.grouped_mm` over all groups, then scatters outputs back and applies routing weights. The sort (`sort_routing_by_expert` in `halo/kernels/moe_route_sort.py`, called from `_sort_tokens_for_grouped_mm` in `halo/distributed/expert_parallel/moe_layer/compute.py`) drops the `-1` padding of a DeepEP dispatch, the expert IDs outside `[0, experts_per_rank)`. An unfiltered padding ID misaligns the groups and produces NaN. At `ep_size == 1` nothing is dispatched and nothing padded, so an ID outside that range is an error and raises a device-side assert of its own ([Troubleshooting](../reference/troubleshooting.md#symptom--cause--fix)).
+The MoE expert step sorts tokens by expert into contiguous per-expert blocks, builds an int32 cumulative-offset tensor, runs one `F.grouped_mm` over all groups, then scatters outputs back and applies routing weights. The sort (`build_routing_sort_plan` in `halo/kernels/moe_route_sort.py`) drops the `-1` padding of a DeepEP dispatch, the expert IDs outside `[0, experts_per_rank)`. An unfiltered padding ID misaligns the groups and produces NaN. At `ep_size == 1` nothing is dispatched and nothing padded, so an ID outside that range is an error and raises a device-side assert of its own ([Troubleshooting](../reference/troubleshooting.md#symptom--cause--fix)).
 
-On CUDA the sort is a counting sort in three Triton launches: a per-block histogram, a scan over the blocks that also writes the group offsets, and a placement that also builds the permute's `inv_map`. Its outputs are sized by the sum of the dispatch's host-side receive counts at `ep_size > 1`, and by every slot at `ep_size == 1`, where every ID is local. So the sort never syncs the host and copies nothing to the device; a per-sort copy would take a pinned host block each time.
+On CUDA the plan uses three Triton launches for the block histogram, the scan that writes group offsets, and the placement that writes the slot maps. The sum of the dispatch's host-side receive counts sizes the plan at `ep_size > 1`. At `ep_size == 1` every slot is local and contributes to the size. The sort needs neither a host sync nor a host-to-device copy.
 
-The sort runs no chain of small aten ops between the dispatch and the first grouped GEMM ([DeepEP](../infrastructure/deepep.md#how-the-toolkit-drives-it)), and it compiles no kernel per size, where the torch construction's argsort picks its kernels by the slot count. Off CUDA the sort is the torch construction: a stable argsort and a `scatter_add_` histogram. The two give the same integers in the same order, gate-weight gradient included (`tests/cpu/kernels/test_moe_route_sort.py`).
+The slot maps gather the live routing weights and give nonlocal slots zero gradient. Each checkpoint frame holds its own integer maps for a replayed DeepEP receive and releases them as recompute consumes them. The recompute still gathers tokens and weights and runs the expert FFN. See [Configuration Reference](../reference/configuration-reference.md#environment-variables).
+
+Off CUDA a stable argsort and a `scatter_add_` histogram build the plan. Both implementations preserve slot order within each expert and return identical weight gradients (`tests/cpu/kernels/test_moe_route_sort.py`).
 
 ## Performance
 
@@ -161,6 +163,26 @@ torchrun --nproc_per_node=8 scripts/training/sft.py \
 The EP layer keeps the packed-3D layout used at `ep_size > 1`, so checkpoints stay shape-compatible across `ep_size`. Requires `torchrun`: a MoE whose family has an EP layer class, with `use_grouped_gemm: true` under any `accelerate launch`, is rejected at load, because the EP layers need the mixin-managed FSDP2 path. Launch with torchrun or set `use_grouped_gemm: false`.
 
 Liger's fused MoE kernel never runs the routed experts: its `LigerExperts` swap is inert under the EP layer (`ep1` included), which replaces the very module the swap targets, and is kept off wherever no EP layer is installed ([Liger Kernels](liger-kernels.md#routed-experts)). Non-expert Liger kernels (RMSNorm, RoPE, CrossEntropy/FusedLinearCE) still apply, and a family whose toolkit spec also names the dense and shared-expert MLPs keeps its fused GLU: [Liger Kernels](liger-kernels.md#ep--cp--tp--pp-behavior).
+
+## Hopper execution for Qwen3.5 routed experts
+
+Full text SFT with preprocessed rows, reentrant checkpointing and eight expert ranks defaults to BF16 on Hopper. For the 2,048-wide model with 256 experts, each 64-token chunk needs a 1 MiB BF16 recurrent state. Each sequence rounds up independently. Complete chunks with at most 16 MiB of state per layer use fused projections, tiled gated backward and batched graph copies. Above 64 MiB the default excludes the extended trunk and decoder graph pools. Explicit kernel settings take precedence. The process logs the resolved settings before loading weights.
+
+On fixed-length rows the planner measures layer costs on the second step. It gives BF16 gate outputs priority if at least seven eighths of the layers fit after a 25% routing allowance. Otherwise it chooses how many layers to recompute first. The tightest rank limits the remaining gate budget. A larger receive recomputes its projection. The optional BF16 bank cache consumes two bytes per expert parameter and defaults to off.
+
+### Overlap across two token batches
+
+On one node, legacy DeepEP splits the source tokens after routing. The two halves differ by at most one token. The native communication stream dispatches the second half while the first runs its expert projections. It then combines the first half while the second runs its projections. Both halves share one communication arena.
+
+Checkpoint replay returns the saved output. The backward pass uses each dispatch handle to send output gradients to the experts and overlaps the exchanges with the other half’s projections and input gradients. Layers that the fixed-length planner leaves outside replay retain their forward activations under the same size limit. Each rank restores the original order within each expert by sender, then by token and routing slot. The final combine can run during the two full weight-gradient products. Each product rounds to BF16 once.
+
+### FP8 precision disclosure
+
+Set both `HALO_OPT_HF_FP8_MOE=1` and `HALO_OPT_HF_FP8_DISPATCH=1` for single-node DeepEP with E4M3 expert inputs and FP32 block scales. The backward pass sends the BF16 inputs again for the weight gradients. The router and optimizer keep their configured precision. Neither Quack operation is required. Report the dispatch, projection and gradient settings together with a separate BF16 comparison.
+
+On H100, set `HALO_OPT_HF_FP8_MOE=1` to run the routed gate/up and down projections with DeepGEMM at EP8. Each token has one FP32 scale per 128 input features. Each 128×128 weight block has one FP32 scale. DeepGEMM multiplies E4M3 operands and writes BF16 outputs. Up to 64 MiB of recurrent state per layer, the forward pass caches each quantized bank until its FP32 master changes. Larger batches recast each bank on demand to free memory for activations. Input gradients use a temporary transpose.
+
+The H100 runner screens FP8 with BF16 input gradients (`HALO_OPT_HF_FP8_DX=0`). Set `HALO_OPT_HF_FP8_DX=1` to use the same quantized weight blocks for input gradients. Both settings compute expert weight gradients from BF16 activations and BF16 output gradients. The BF16 comparison uses `HALO_OPT_HF_FP8_MOE=0`. Each arm trains the FP32 master weights.
 
 ## Weight layout
 

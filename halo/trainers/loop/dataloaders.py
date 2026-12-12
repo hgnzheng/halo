@@ -18,6 +18,7 @@ from torch.utils.data import DataLoader
 from transformers.trainer_utils import seed_worker
 
 from halo.distributed.context_parallel.sequence_chunks import LeftPaddingGuard
+from halo.distributed.numa_affinity import place_loader_workers
 from halo.hardware import current_device
 from halo.runtime.collectives import all_gather_cat
 from halo.runtime.consensus import rank_consensus, rank_max
@@ -131,7 +132,7 @@ class DataParallelLoaderMixin:
 
     def get_train_dataloader(self) -> DataLoader:
         if not self._needs_custom_dataloader():
-            return super().get_train_dataloader()
+            return place_loader_workers(super().get_train_dataloader())
 
         if self.train_dataset is None:
             raise ValueError("Training requires a train_dataset.")
@@ -160,7 +161,7 @@ class DataParallelLoaderMixin:
                     rank=self.parallelism_config.get_data_parallel_rank(),
                 )
 
-        return self._prepare_dataloader(DataLoader(train_dataset, **params))
+        return place_loader_workers(self._prepare_dataloader(DataLoader(train_dataset, **params)))
 
     def get_eval_dataloader(self, eval_dataset=None) -> DataLoader:
         if not self._needs_custom_dataloader():

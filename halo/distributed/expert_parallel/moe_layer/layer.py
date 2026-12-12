@@ -13,9 +13,19 @@ import torch
 import torch.nn as nn
 
 from halo.distributed.expert_parallel.config import EPConfig
+from halo.distributed.expert_parallel.deepep.collective_ep import CollectiveEP
 from halo.distributed.expert_parallel.deepep.dispatcher import DeepEPDispatcher
+from halo.distributed.expert_parallel.moe_layer.backward_overlap import (
+    overlapped_ep_expert_block,
+    split_ep_expert_block,
+)
 from halo.distributed.expert_parallel.moe_layer.balancing_bias import EPBalancingBiasMixin
-from halo.distributed.expert_parallel.moe_layer.compute import EPExpertComputeMixin
+from halo.distributed.expert_parallel.moe_layer.compute import (
+    EXPERT_CHECKPOINT_INPUT_BUDGET,
+    EPExpertComputeMixin,
+    fresh_routing_sort_plans,
+    resolve_routing_sort_plan,
+)
 from halo.distributed.expert_parallel.moe_layer.expert_lora import EPExpertLoraMixin
 from halo.distributed.expert_parallel.moe_layer.gather import EPGatherMixin
 from halo.distributed.expert_parallel.moe_layer.grad_sync import EPGradSyncMixin
@@ -23,13 +33,15 @@ from halo.distributed.expert_parallel.moe_layer.routing import EPRoutingMixin
 from halo.distributed.grad_reduce import SumAcrossGroup, SumGradAcrossGroup
 from halo.env import env_flag
 from halo.hardware import current_device
-from halo.models.moe.family_specs import MoEFamilySpec
+from halo.kernels.expert_shadow import has_expert_shadow
+from halo.models.gradient_checkpointing import active_recompute_scope
+from halo.models.moe.family_specs import QWEN3_5, MoEFamilySpec
+from halo.runtime.consensus import rank_consensus
 from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
 
 # Opt-in overlap of the shared-expert FFN with the latency-bound dispatch all-to-all; one stream per device.
-_SHARED_OVERLAP_ENABLED = env_flag("HALO_EP_SHARED_OVERLAP")
 _shared_overlap_streams: dict[int, torch.cuda.Stream] = {}
 
 
@@ -155,6 +167,31 @@ class EPMoELayerBase(
         self._grad_sync_hooks = []
 
         self._use_grouped_mm = ep_config.grouped_gemm_enabled
+        qwen_ep = self.FAMILY is QWEN3_5 and self.ep_size == 8 and self.fp32_experts
+        self._hf_direct_cast_grad = qwen_ep and env_flag("HALO_OPT_HF_FAST_ADAM_HOSTGAP", True)
+        self._hf_fp8_moe = qwen_ep and self._use_grouped_mm and env_flag("HALO_OPT_HF_FP8_MOE", False)
+        self._hf_fp8_dispatch = (
+            env_flag("HALO_OPT_HF_FP8_DISPATCH") and not isinstance(self.dispatcher.backend, CollectiveEP)
+        )
+        if self._hf_fp8_dispatch and (
+            not self._hf_fp8_moe
+            or self.expert_tp_size != 1
+            or ep_config.spans_domains
+            or not self.dispatcher.backend.supports_two_chunk_dispatch
+            or env_flag("HALO_OPT_HF_TWO_CHUNK_EP")
+            or not env_flag("HALO_OPT_EP_BWD_DW_OVERLAP", True)
+        ):
+            raise ValueError(
+                "HALO_OPT_HF_FP8_DISPATCH requires Qwen3.5 EP8, HALO_OPT_HF_FP8_MOE=1, legacy DeepEP, "
+                "single-chunk dispatch, no expert TP and HALO_OPT_EP_BWD_DW_OVERLAP=1"
+            )
+        if self._hf_fp8_dispatch and is_global_main_process():
+            logger.info("DeepEP E4M3 dispatch with cached BF16 redispatch for gate/up weight gradients")
+        if self._hf_fp8_moe and ep_config.experts_fsdp_managed:
+            raise ValueError("Hopper FP8 needs rank-local expert parameters with live version counters")
+        if self._hf_fp8_moe and is_global_main_process():
+            logger.info("Qwen3.5 routed experts: SM90 DeepGEMM E4M3 forward (1x128 tokens, 128x128 banks), %s, BF16 dW, FP32 masters",
+                        "FP8 dX" if env_flag("HALO_OPT_HF_FP8_DX") else "BF16 dX")
 
         # Latched on the first forward: at init the eager loader may still hold this layer on CPU.
         self._expert_kernels_warmed = False
@@ -289,13 +326,15 @@ class EPMoELayerBase(
         if shared_fn is None:
             return self._dispatch_compute_combine(flat, experts, weights, input_dtype).view(*orig_shape)
 
-        if _SHARED_OVERLAP_ENABLED and flat.is_cuda:
+        if env_flag("HALO_EP_SHARED_OVERLAP") and flat.is_cuda:
             idx = flat.device.index if flat.device.index is not None else torch.cuda.current_device()
             if idx not in _shared_overlap_streams:
                 _shared_overlap_streams[idx] = torch.cuda.Stream(device=idx)
             side = _shared_overlap_streams[idx]
             current = torch.cuda.current_stream()
             side.wait_stream(current)
+            # Keep the input tensor storage alive until side-stream shared_fn() completes.
+            flat.record_stream(side)
             with torch.cuda.stream(side):
                 shared = shared_fn()
             routed = self._dispatch_compute_combine(flat, experts, weights, input_dtype).view(*orig_shape)
@@ -329,12 +368,124 @@ class EPMoELayerBase(
 
         flat = self._rank_uniform_dispatch_input(flat, weights)
 
-        with self._perf("ep.dispatch"):
-            recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts = self.dispatcher.dispatch(
-                flat, experts, weights, owner=self
-            )
+        if self._hf_fp8_dispatch:
+            if (
+                flat.dtype != input_dtype or input_dtype != torch.bfloat16
+                or not self._can_use_fused_packed_moe_tail(flat)
+                or self._expert_lora_attrs
+                or not self.gate_up_proj.requires_grad or not self.down_proj.requires_grad
+            ):
+                raise ValueError("FP8 dispatch requires BF16 inputs, trainable fused GLU banks and no adapters")
+            return self._expert_block(flat, experts, weights, input_dtype, overlap=True, two_chunks=False)
+        two_chunks = self._two_chunk_checkpoint(flat, input_dtype)
+        # Only a fixed-length plan admitted on every rank may use two real
+        # dispatches outside a checkpoint scope.
+        direct = (
+            getattr(self, "_halo_unchecked_expert", False)
+            and getattr(self, "_split_admitted", False)
+            and active_recompute_scope() is None
+            and env_flag("HALO_OPT_HF_TWO_CHUNK_EP")
+        )
+        split_backward = (
+            # Amortize both exchanges over a full routing tile per expert.
+            (direct or (two_chunks and experts.numel() >= 256 * 128))
+            and self.ep_size == 8
+            and not self._hf_fp8_moe
+            and env_flag("HALO_OPT_HF_SPLIT_BACKWARD", True)
+            and env_flag("HALO_OPT_EP_SKIP_REPLAY_GATHER", True)
+        )
+        overlap = self._can_overlap_ep_backward(flat, input_dtype, split_backward=split_backward)
+        if overlap and split_backward:
+            with self._perf("ep.two_chunk_forward" if direct else "ep.two_chunk_replay"):
+                return split_ep_expert_block(flat, weights, self, experts if direct else None)
+        plans = fresh_routing_sort_plans() if two_chunks else contextlib.nullcontext()
+        with plans:
+            if two_chunks and not torch.is_grad_enabled():
 
-        with self._perf("ep.expert_compute"):
+                def compute(received):
+                    tokens, ids, gates, _, counts = received
+                    return self._compute_experts(tokens, ids, gates, input_dtype, recv_counts=counts)
+
+                with self._perf("ep.two_chunk_forward"), self._expert_weight_cast_scope(flat, input_dtype):
+                    combined = self.dispatcher.dispatch_two_chunks(flat, experts, weights, compute, owner=self)
+                active_recompute_scope().slot(self, "combine")["combined"] = combined.detach()
+                return combined
+            return self._expert_block(flat, experts, weights, input_dtype, overlap, two_chunks)
+
+    def supports_split_experts(self):
+        return (
+            self.FAMILY is QWEN3_5
+            and self.expert_tp_size == 1
+            and self._use_grouped_mm
+            and not self._expert_lora_attrs
+            and (self._lowp is None or not self._lowp.enabled)
+            and self.dispatcher.backend.supports_two_chunk_dispatch
+        )
+
+    def _two_chunk_checkpoint(self, flat, input_dtype):
+        if not env_flag("HALO_OPT_HF_TWO_CHUNK_EP") or self.FAMILY is not QWEN3_5 or self.ep_size <= 1:
+            return False
+        scope = active_recompute_scope()
+        if scope is None or not scope.grad_enabled:
+            return False
+        if getattr(self, "_split_admitted", None) is False:
+            return False
+        mode = scope.slot(self, "two_chunk_ep")
+        if not scope.is_recompute:
+            local_ok = (
+                not torch.is_grad_enabled()
+                and self.training
+                and flat.dtype == input_dtype == torch.bfloat16
+                and self.supports_split_experts()
+            )
+            # In fixed-shape SFT this is a construction-time decision. A changed
+            # contract after admission cannot silently change collective order.
+            if getattr(self, "_split_admitted", False):
+                if not local_ok:
+                    raise RuntimeError("Expected a reentrant BF16 training forward after split admission")
+                mode["active"] = True
+                return True
+            if not hasattr(self, "_two_chunk_contract"):
+                agreed = rank_consensus(local_ok, group=self.dispatcher.dispatch_group).all_ok
+                self._two_chunk_contract = local_ok, agreed
+            original, mode["active"] = self._two_chunk_contract
+            if original != local_ok:
+                raise RuntimeError("Two-chunk EP training contract changed after admission")
+        return mode["active"]
+
+    def _expert_block(self, flat, experts, weights, input_dtype, overlap, two_chunks):
+        with self._perf("ep.dispatch"):
+            if self._hf_fp8_dispatch:
+                received = self.dispatcher.dispatch_fp8(flat, experts, weights, owner=self)
+            elif two_chunks:
+                received = self.dispatcher.replay_two_chunks(flat, experts, weights, owner=self, overlap=overlap)
+            elif overlap and active_recompute_scope() is not None:
+                received = self.dispatcher.get_recomputed_dispatch(owner=self)
+            elif overlap:
+                # The custom block below owns both collective adjoints.
+                with torch.no_grad():
+                    received = self.dispatcher.dispatch(flat, experts, weights, owner=self)
+            else:
+                received = self.dispatcher.dispatch(flat, experts, weights, owner=self)
+        recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts = received
+
+        if overlap:
+            with self._perf("ep.expert_compute_combine"), self._expert_weight_cast_scope(flat, input_dtype):
+                plan = gate_up_weight = down_weight = None
+                if recv_topk_weights.shape[0]:
+                    plan = resolve_routing_sort_plan(self, recv_topk_idx, recv_counts)
+                    if (
+                        self._hf_fp8_moe or active_recompute_scope() is None
+                        or has_expert_shadow(self.gate_up_proj)
+                        or getattr(self, "_halo_price_eager_activations", False)
+                    ):
+                        gate_up_weight, down_weight = self.gate_up_proj, self.down_proj
+                    else:
+                        gate_up_weight = self._cast_expert_weight("gate_up_proj", input_dtype)
+                        down_weight = self._cast_expert_weight("down_proj", input_dtype)
+                return overlapped_ep_expert_block(flat, weights, gate_up_weight, down_weight, received, self, plan)
+
+        with self._perf("ep.expert_compute"), self._expert_weight_cast_scope(flat, input_dtype):
             output = self._compute_experts(
                 recv_x, recv_topk_idx, recv_topk_weights, input_dtype, recv_counts=recv_counts
             )
@@ -348,6 +499,39 @@ class EPMoELayerBase(
             combined = SumAcrossGroup.apply(combined.clone(), self.expert_tp_group)
 
         return combined
+
+    def _can_overlap_ep_backward(self, flat, input_dtype, *, split_backward):
+        if (
+            (getattr(self, "_halo_price_eager_activations", False) and not env_flag("HALO_OPT_HF_PRICE_MASTER"))
+            or not env_flag("HALO_OPT_EP_BWD_DW_OVERLAP", True)
+            or self.FAMILY is not QWEN3_5
+            or (not split_backward and flat.nbytes >= EXPERT_CHECKPOINT_INPUT_BUDGET)
+        ):
+            return False
+        scope = active_recompute_scope()
+        if scope is None:
+            if not getattr(self, "_halo_unchecked_expert", False):
+                return False
+        else:
+            mode = scope.slot(self, "ep_bwd_dw_overlap")
+            if not scope.is_recompute:
+                mode["reentrant"] = scope.grad_enabled and not torch.is_grad_enabled()
+                return False
+            if not mode.pop("reentrant"):
+                return False
+        return (
+            self.training
+            and torch.is_grad_enabled()
+            and input_dtype == flat.dtype == torch.bfloat16
+            and self._use_grouped_mm
+            and self.expert_tp_size == 1
+            and not self._expert_lora_attrs
+            and self.dispatcher.backend is not None
+            and self.dispatcher.backend.supports_async_dispatch_backward
+            and self._can_use_fused_packed_moe_tail(flat)
+            and self.gate_up_proj.requires_grad
+            and self.down_proj.requires_grad
+        )
 
     def _rank_uniform_dispatch_input(self, flat: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
         """``flat`` as a grad-requiring leaf when the experts train but no dispatch operand needs grad, so every rank

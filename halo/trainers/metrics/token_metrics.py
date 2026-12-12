@@ -12,8 +12,10 @@ import torch
 
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.models.attention.tree_plan import TREE_ATTENTION_KEY
+from halo.runtime.collectives import collective_device
+from halo.runtime.host_read import HostRead
 from halo.runtime.ranks import get_global_world_size, is_global_main_process
-from halo.trainers.metrics.world_metrics import world_sums
+from halo.trainers.metrics.world_metrics import world_sum_tensor, world_sums
 
 logger = logging.getLogger(__name__)
 
@@ -185,10 +187,33 @@ class TokenMetricsMixin:
         prev = getattr(self, "_local_attention_work_accum", None)
         self._local_attention_work_accum = step if prev is None else prev + step
 
+    _pending_step_work: HostRead | None = None
+
+    def stage_step_work(self) -> None:
+        """Schedule this step's metric copy before the optimizer queues its kernels."""
+        if self.args.include_num_input_tokens_seen != "all" or collective_device().type != "cuda":
+            return
+        if self._pending_step_work is not None:
+            return
+        totals = world_sum_tensor([self._unsummed_input_tokens, self._data_wait_seconds])
+        # Only the first two columns are world sums. Attention work belongs to this rank.
+        accum = getattr(self, "_local_attention_work_accum", None)
+        values = totals if accum is None else torch.cat((totals, accum.to(totals)))
+        self._pending_step_work = HostRead(values)
+        self._unsummed_input_tokens = 0
+        self._data_wait_seconds = 0.0
+        self._local_attention_work_accum = None
+
     def drain_step_work(self) -> tuple[float, int, float]:
         """COLLECTIVE in HF's ``"all"`` mode, once per optimizer step: ``(attention FLOPs, documents, data-wait
         seconds)``. The first two are rank-local, as each pipeline stage costs documents through its own layer slice;
         the wait is the mean over ranks."""
+        if self._pending_step_work is not None:
+            tokens, wait_sum, *work = self._pending_step_work.tolist()
+            self._pending_step_work = None
+            self.state.num_input_tokens_seen += int(tokens)
+            flops, documents = work or (0.0, 0)
+            return flops, int(documents), wait_sum / get_global_world_size()
         wait_sum = self._sum_input_tokens(self._data_wait_seconds)
         self._data_wait_seconds = 0.0
         data_wait = (
@@ -222,13 +247,13 @@ class TokenMetricsMixin:
         prev = getattr(self, "_local_unmasked_token_accum", None)
         self._local_unmasked_token_accum = local if prev is None else prev + local
 
-    def _drain_token_counts(self):
+    def _drain_token_counts(self, totals=None):
         """COLLECTIVE. One all-reduce read back once, and all three reset. The loss-token total stays unset until some
         rank contributes, so sequence-level trainers log nothing."""
-        accum = getattr(self, "_local_unmasked_token_accum", None)
-        input_tokens, output_tokens, flos = world_sums(
-            [self._unsummed_input_tokens, 0 if accum is None else accum, self.current_flos]
-        )
+        if totals is None:
+            accum = getattr(self, "_local_unmasked_token_accum", None)
+            totals = world_sums([self._unsummed_input_tokens, 0 if accum is None else accum, self.current_flos])
+        input_tokens, output_tokens, flos = totals
         self.state.num_input_tokens_seen += int(input_tokens)
         self.state.total_flos += flos
         self._unsummed_input_tokens = 0

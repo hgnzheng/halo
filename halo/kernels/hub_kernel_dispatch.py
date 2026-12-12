@@ -164,6 +164,12 @@ def ensure_device_aware_kernel_dispatch() -> None:
                     return torch_function(*args, **kwargs)
                 return dispatched(*args, **kwargs)
 
+            resolved_impl = (
+                inspect.getclosurevars(dispatched).nonlocals.get("implementation", dispatched)
+                if callable(dispatched)
+                else dispatched
+            )
+            device_aware._halo_resolved_impl = resolved_impl
             return device_aware
 
         return decorator

@@ -282,12 +282,13 @@ Hybrid sync, with one EP group:
 
 - **Non-EP parameters** reduce-scatter through FSDP2's `fully_shard` over the DP world; EP modules
   sit in `ignored_params`.
-- **Router and replicated parameters** (`register_post_accumulate_grad_hook`,
-  `halo/distributed/expert_parallel/moe_layer/grad_sync.py`): computed on the local batch before
-  all-to-all, then `all_reduce(SUM) / world_size`. The hooks skip sync while accelerate's
-  `GradientState.sync_gradients` is False (accumulation steps). Under reentrant checkpointing a hook
-  fires once per nested backward, which the average absorbs, being linear in the gradient; a layer
-  recomputed K times pays K all-reduces of its router and shared-expert gradients.
+- **Router and replicated parameters** use a bucketed sum before clipping or the optimizer step.
+  The replica list includes the shared expert and its gate. FSDP2 retains the decoder norms and
+  gated delta network. The flat EP8 path appends a presence flag per parameter to each sum.
+  Missing gradients contribute zero. A parameter unused on every rank keeps `grad=None`.
+  FP32 reduction combines BF16 and FP32 sources in one sum. Native mixed precision requires
+  separate sums. If either source group exceeds the bucket cap, the bounded sweep handles it.
+  Disabling bucketed synchronization restores the per-parameter backward hooks.
 - **Expert parameters**: the DeepEP backward already aggregates within the EP group, so their sync is a
   divide by `world_size / expert_tp_size`, with no collective. It runs once per optimizer step in the
   trainer's post-backward sweep (`_run_deferred_grad_sweep`, from the clip or, with clipping off,
@@ -488,7 +489,8 @@ node; the lazy path reads only each rank's expert slice and avoids full-bank sta
 
 Buffers must be real: a config-less rotary derives `inv_freq` from constructor arguments it never stores, which a
 meta build loses irrecoverably. The `from_pretrained(device_map="meta")` route strands the
-non-persistent ones on meta, so it builds a config-only twin and grafts them back.
+non-persistent ones on meta. When only rotary frequencies are missing, the loader rebuilds their
+Transformers rotary modules on CPU. Other layouts keep the config-only twin with meta parameters.
 
 An architecture that route cannot place is built from the config alone. A failure there raises
 rather than falling back, since `from_pretrained` inside a meta context still streams the whole

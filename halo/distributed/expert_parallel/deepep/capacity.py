@@ -34,6 +34,7 @@ class CapacityScope:
 
     def __init__(self):
         self.generation = 0
+        self.fixed_tokens = 0
         # Hooked forwards entered and not yet left, and whether one of them has ended inside another still open:
         # the outermost opens a scope, and so does each one that follows another inside it.
         self.open_forwards = 0

@@ -3,7 +3,9 @@ encoding through gigatoken's Rust encoder after verifying on a probe set that bo
 
 from __future__ import annotations
 
+import hashlib
 import logging
+from importlib.metadata import version
 from typing import TYPE_CHECKING, Any, Literal, get_args
 
 if TYPE_CHECKING:
@@ -141,3 +143,62 @@ def install_processor_backend(processor: Any, backend: str) -> Any:
         raise ValueError(f"tokenizer_backend={backend!r} requires a processor with a .tokenizer attribute.")
     processor.tokenizer = resolve_tokenizer_backend(tokenizer, backend)
     return processor
+
+
+def supports_bulk_text(tokenizer: PreTrainedTokenizer) -> bool:
+    """Only standard fast tokenizers with deterministic, unpadded BPE can bypass Python encoding."""
+    from tokenizers.models import BPE  # noqa: PLC0415
+    from transformers import PreTrainedTokenizerFast  # noqa: PLC0415
+
+    backend = getattr(tokenizer, "backend_tokenizer", None)
+    return (
+        type(tokenizer).__module__.startswith("transformers.")
+        and isinstance(tokenizer, PreTrainedTokenizerFast)
+        and isinstance(getattr(backend, "model", None), BPE)
+        and not backend.model.dropout
+        and not backend.padding
+        and not backend.truncation
+        and not backend.encode_special_tokens
+        and not tokenizer.split_special_tokens
+        and all(
+            name not in vars(tokenizer)
+            and getattr(type(tokenizer), name, None) is getattr(PreTrainedTokenizerFast, name, None)
+            for name in ("__call__", "_call_one", "_encode_plus", "_batch_encode_plus", "_convert_encoding")
+        )
+    )
+
+
+# Serialized HF backends checked against the complete raw-text corpus.
+# Never reuse the result across a tokenizer edit or native library upgrade.
+_BULK_BPE_MODELS = frozenset(
+    {
+        "bca34862f49c6a63155300a313b0d3f901ad1c16d619d19c2677ba963449085d",  # gemma
+        "7ca7bd18015536698dfdf8bc372502d1d9325071ecd18613b9dae533277d328e",  # meta
+        "41e00eccf531cffc2e562d38bdd879d41e5044ea279af5b73c6a32aabcc8fe04",  # qwen
+        "4d765ac5a92a75f240af39f9358a09a140216dce113e57754c91042ef8b9e4e8",  # qwen35
+        "75ee1c960924a2b63bd7999344c715ebb58fbb596ccea66e7bb7a21844e5bd00",  # inkling
+        "09cb931bc995f3c3241983c8f224d7a0ba02a985f529216f32ebc1866f8d6ae1",  # nemotron
+        "5d166cf76a735006c818d9bbd4e4052ec03011c243969a1b6d6697685bc77b70",  # gpt
+    }
+)
+
+
+def bulk_encoder(tokenizer: PreTrainedTokenizer):
+    """Build from live state, then check the actual native API with all added token boundaries."""
+    raw = tokenizer.backend_tokenizer.to_str()
+    if (
+        gigatoken is None
+        or version("gigatoken") != "0.9.0"
+        or version("tokenizers") != "0.23.1"
+        or version("transformers") != "5.24.1"
+        or hashlib.sha256(raw.encode()).hexdigest() not in _BULK_BPE_MODELS
+    ):
+        raise ValueError("No full-corpus parity check for this BPE backend")
+    encoder = gigatoken.Tokenizer.from_json(raw)
+    backend = tokenizer.backend_tokenizer
+    probes = [*_PROBE_TEXTS, "", "  a  b\r\n\t▁", "漢字🙂\x00", "e\u0301  é  👋🏽\r\n"]
+    probes.extend(f"a{t.content}b" for t in backend.get_added_tokens_decoder().values())
+    expected = [e.ids for e in backend.encode_batch_fast(probes, add_special_tokens=False)]
+    if encoder.encode_batch(probes, parallel=False).to_list() != expected:
+        raise ValueError("Native BPE failed identity check")
+    return encoder

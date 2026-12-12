@@ -8,6 +8,7 @@ from typing import Literal
 import torch.distributed as dist
 
 from halo.distributed.group_layout import CrossNodeLayout, NodeLocalLayout, ep_layout, etp_rank_lists, job_group_lists
+from halo.env import env_flag
 from halo.hardware import supports_grouped_mm
 from halo.models.moe.expert_lora_spec import ExpertLoraSpec
 from halo.runtime.collectives import build_groups
@@ -293,3 +294,15 @@ class EPConfig:
             f"EP rank={self.ep_rank}, NVLink domain={domain_id}, "
             f"group ranks={self._my_ep_group_ranks}"
         )
+
+
+def bucket_ep_replicated_sync_enabled(ep_config: EPConfig | None) -> bool:
+    """Defer single-group EP router & replicated-submodule DP averages from per-param synchronous backward hooks
+    into a single post-backward sweep before clipping or stepping."""
+    return (
+        ep_config is not None
+        and bool(getattr(ep_config, "uses_backward_grad_hooks", False))
+        and bool(getattr(ep_config, "has_grad_sync_peers", False))
+        and not bool(getattr(ep_config, "sweep_reduces_across_replicas", False))
+        and env_flag("HALO_OPT_BUCKET_EP_REPLICATED_SYNC", True)
+    )

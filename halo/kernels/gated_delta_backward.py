@@ -1,12 +1,21 @@
-"""The gated chunk backward of fla's delta rule (``chunk_bwd_dqkwg`` with a per-token gate) in torch, registered as an
-fla backend for exactly the calls fla refuses to run on its Triton kernel: SM90 under a Triton in [3.4.0, 3.7.1), whose
-Hopper codegen corrupts the kernel's ``dk`` and ``dg`` (fla #640). fla's TileLang backend, where it accepts the call,
-runs first; anywhere else fla's Triton kernel runs."""
+"""Hopper gated chunk backward backends: two-pass IEEE Triton and the torch reference."""
 
 import torch
+import triton
 from fla.backends import BaseBackend, register
 from fla.ops.common import chunk_o as fla_chunk_o
 from fla.ops.common.backends.tilelang import CommonTileLangBackend
+from fla.ops.utils import prepare_chunk_indices
+
+from halo.env import env_flag
+from halo.kernels.gated_delta_backward_triton import (
+    gated_bwd_dk_dg,
+    gated_bwd_dk_dg_bf16,
+    gated_bwd_dq_dw_scores,
+    gated_bwd_dq_dw_scores_bf16,
+)
+from halo.kernels.gdn_chunk import rectangular_backward, rectangular_layout
+from halo.runtime.device_caps import BF16_TARGETS, capability
 
 # Chunks per slice: bounds the fp32 transients (per value head, two [K, V] states and four [BT, K|V] tiles a chunk).
 _CHUNKS_PER_SLICE = 64
@@ -167,11 +176,181 @@ def _chunk_bwd_slice(flat, states, state_grads, rows, mask, group, scale, state_
     return result
 
 
+def chunk_bwd_dqkwg_triton(
+    q,
+    k,
+    v,
+    do,
+    h,
+    dh,
+    w=None,
+    g=None,
+    g_gamma=None,
+    dv=None,
+    scale=None,
+    state_v_first=False,
+    cu_seqlens=None,
+    chunk_size=64,
+    chunk_indices=None,
+):
+    """Two-pass IEEE fp32 backward with the reference's casts; unsupported precision uses torch.
+
+    Compiler errors propagate. HALO_TRITON_GATED_BWD=0 disables registry selection.
+    """
+    if g is None or g_gamma is not None:
+        raise ValueError("chunk_bwd_dqkwg_triton implements the per-token gate only: g set, g_gamma None")
+    tensors = (q, k, v, do, h, dh, w, g, dv)
+    if (
+        q.device.type != "cuda"
+        or any(t is not None and t.dtype == torch.float64 for t in tensors)
+        or chunk_size < 16
+        or chunk_size & (chunk_size - 1)
+    ):
+        return chunk_bwd_dqkwg_torch(
+            q,
+            k,
+            v,
+            do,
+            h,
+            dh,
+            w,
+            g,
+            g_gamma,
+            dv,
+            scale,
+            state_v_first,
+            cu_seqlens,
+            chunk_size,
+            chunk_indices,
+        )
+    if w is not None and dv is None:
+        raise ValueError("dw requires dv when w is supplied")
+    batch, length, heads, key_dim = k.shape
+    value_heads, value_dim = v.shape[2:]
+    if value_heads % heads:
+        raise ValueError("value head count must be divisible by query head count")
+    q, k, v, do, h, dh, g = (t.contiguous() for t in (q, k, v, do, h, dh, g))
+    dv = None if dv is None else dv.contiguous()
+    if cu_seqlens is not None:
+        if chunk_indices is None:
+            chunk_indices = prepare_chunk_indices(cu_seqlens, chunk_size)
+        cu_seqlens = cu_seqlens.to(device=q.device).contiguous()
+        chunk_indices = chunk_indices.to(device=q.device).contiguous()
+        chunks = chunk_indices.shape[0]
+    else:
+        chunks = batch * triton.cdiv(length, chunk_size)
+    if (
+        env_flag("HALO_OPT_HF_GDN_TILED")
+        and env_flag("HALO_TRITON_GATED_BWD_BF16", True)
+        and capability(q.device) in BF16_TARGETS
+    ):
+        args = (q, k, v, do, h, dh, w, g, dv, scale, state_v_first, cu_seqlens, chunk_size, chunk_indices)
+        if rectangular_layout(*args):
+            return rectangular_backward(*args)
+    # Every (token, value head) has exactly one writer on the rectangular grid.
+    # Keep zero initialization on packed layouts and for unfamiliar output shapes.
+    grad_shape = (batch, length, value_heads, key_dim)
+    direct = (
+        cu_seqlens is None and chunks > 0 and g.shape == grad_shape[:-1]
+        and (w is None or w.shape == grad_shape) and env_flag("HALO_OPT_GDN_DIRECT_WRITE", True)
+    )
+    dq = q.new_empty(grad_shape) if direct else q.new_zeros(grad_shape)
+    dk = k.new_empty(grad_shape) if direct else k.new_zeros(grad_shape)
+    dw = None if w is None else (w.new_empty(w.shape) if direct else w.new_zeros(w.shape))
+    gate_alloc = torch.empty_like if direct else torch.zeros_like
+    dg = gate_alloc(g, dtype=torch.promote_types(g.dtype, torch.float32))
+    if chunks:
+        use_bf16_mma = env_flag("HALO_TRITON_GATED_BWD_BF16", True) and q.dtype == torch.bfloat16
+        # A BF16 program keeps one rounded score tile regardless of grid size.
+        # The split implementation would allocate both scores and dGq for the whole grid.
+        fuse = (
+            env_flag("HALO_OPT_GDN_FUSED_BACKWARD", True)
+            and cu_seqlens is None
+            and (
+                use_bf16_mma
+                or chunks * value_heads * chunk_size**2 * 2
+                <= (8 if env_flag("HALO_OPT_GDN_FUSED_BACKWARD_2K") else 4) << 20
+            )
+            and (heads, value_heads, key_dim, value_dim, chunk_size) == (16, 32, 128, 128, 64)
+            and q.dtype == k.dtype == v.dtype == do.dtype == torch.bfloat16
+            and capability(q.device) in BF16_TARGETS
+        )
+        scores = None if fuse else k.new_empty(chunks, value_heads, chunk_size, chunk_size)
+        dgq = None if fuse else torch.empty_like(g, dtype=torch.float32)
+        grid = (chunks, value_heads)
+        k_dq = gated_bwd_dq_dw_scores_bf16 if use_bf16_mma else gated_bwd_dq_dw_scores
+        k_dk = gated_bwd_dk_dg_bf16 if use_bf16_mma else gated_bwd_dk_dg
+        # T only locates a chunk and masks its final rows. For whole chunks,
+        # row c * BT is independent of the sequence boundary. Share one binary.
+        whole = fuse and use_bf16_mma and length % chunk_size == 0
+        common = {
+            "T": chunk_size if whole else length,
+            "H": heads,
+            "HV": value_heads,
+            "K": key_dim,
+            "V": value_dim,
+            "BT": chunk_size,
+            "BK": 16 if use_bf16_mma else max(16, triton.next_power_of_2(key_dim)),
+            "VF": state_v_first,
+            "VARLEN": cu_seqlens is not None,
+            # num_warps=2 under BF16 prevents Hopper WGMMA (FLA #640) while using MMAv2 Tensor Cores.
+            "num_warps": 2 if use_bf16_mma else 4,
+            "num_stages": 1 if use_bf16_mma else 2,
+            "enable_fp_fusion": False,
+        }
+        with torch.autocast(q.device.type, enabled=False):
+            k_dq[grid](
+                q,
+                k,
+                v,
+                do,
+                h,
+                dv,
+                g,
+                cu_seqlens,
+                chunk_indices,
+                dq,
+                dw,
+                scores,
+                dgq,
+                SCALE=key_dim**-0.5 if scale is None else scale,
+                USE_DW=w is not None,
+                Dh=dh if fuse else None,
+                Dk=dk if fuse else None,
+                Dg=dg if fuse else None,
+                **common,
+            )
+            if not fuse:
+                k_dk[grid](q, k, v, h, dh, g, cu_seqlens, chunk_indices, scores, dgq, dk, dg, **common)
+    if value_heads != heads:
+        dq = dq.view(batch, length, heads, value_heads // heads, key_dim).sum(3)
+        dk = dk.view(batch, length, heads, value_heads // heads, key_dim).sum(3)
+    return dq, dk, dw, dg
+
+
+class TritonHopperGatedBackwardBackend(BaseBackend):
+    """IEEE fp32 two-pass backend for gated calls refused by FLA on Hopper."""
+
+    backend_type = "halo_triton_hopper"
+    priority = CommonTileLangBackend.priority + 1
+
+    def chunk_bwd_dqkwg_verifier(self, q, k, v, do, h, dh, w=None, g=None, g_gamma=None, **kwargs):
+        if not env_flag("HALO_TRITON_GATED_BWD", True):
+            return False, "HALO_TRITON_GATED_BWD is disabled"
+        if g is None or g_gamma is not None or not uses_torch_gated_backward():
+            return False, "only gated calls refused by FLA on Hopper are covered"
+        if q.device.type != "cuda" or any(t.dtype == torch.float64 for t in (q, k, v, do, h, dh, g)):
+            return False, "IEEE fp32 Triton path requires CUDA inputs of at most fp32 precision"
+        return True, None
+
+    chunk_bwd_dqkwg = staticmethod(chunk_bwd_dqkwg_triton)
+
+
 class TorchGatedBackwardBackend(BaseBackend):
     """fla backend for ``chunk_bwd_dqkwg``: the torch implementation, after fla's TileLang backend in priority."""
 
     backend_type = "halo_torch"
-    priority = CommonTileLangBackend.priority + 1
+    priority = CommonTileLangBackend.priority + 2
 
     def chunk_bwd_dqkwg_verifier(self, q, k, v, do, h, dh, w=None, g=None, g_gamma=None, **kwargs):
         """Accepts the gated calls fla refuses, by fla's flags (device 0); a call with ``g_gamma`` too stays fla's."""
@@ -186,4 +365,5 @@ class TorchGatedBackwardBackend(BaseBackend):
 
 def register_torch_gated_backward() -> None:
     """Idempotent: fla's ``common`` registry keys a backend by its type."""
+    register("common")(TritonHopperGatedBackwardBackend)
     register("common")(TorchGatedBackwardBackend)

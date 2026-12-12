@@ -5,8 +5,9 @@ import logging
 import torch
 import torch.distributed as dist
 
-from halo.callbacks.moe_metrics import MoELoadMetricsBase, compute_moe_load_metrics
+from halo.callbacks.moe_metrics import MoELoadMetricsBase, stage_moe_load_metrics
 from halo.distributed.parallelism_config import ParallelismConfig
+from halo.env import env_flag
 from halo.models.introspection.config_access import (
     config_model_types,
     get_config_field,
@@ -318,14 +319,29 @@ def configure_moe_balancing(
     return mode
 
 
-def _expert_load_counter(router) -> torch.Tensor:
+def _expert_load_counter(router, biases: torch.Tensor) -> torch.Tensor:
     """Lazily created as fp32 zeros of the bias's width and device."""
     counter = router.expert_load_counter
     if counter is None:
-        biases = router.balancing_biases
         counter = torch.zeros(biases.numel(), dtype=torch.float32, device=biases.device)
         router.expert_load_counter = counter
     return counter
+
+
+def _can_batch_router_updates(biases: list[torch.Tensor], counters: list[torch.Tensor], update: torch.Tensor) -> bool:
+    for tensors, reference in ((biases, update), (counters, counters[0])):
+        for tensor in tensors:
+            if (
+                type(tensor) is not torch.Tensor
+                or tensor.layout != torch.strided
+                or tensor.device != reference.device
+                or tensor.dtype != reference.dtype
+                or not tensor.is_contiguous()
+            ):
+                return False
+    # A shared storage can make the order of per-router adds and zeroing observable.
+    storage_keys = {(tensor.device, tensor.untyped_storage().data_ptr()) for tensor in (*biases, *counters)}
+    return len(storage_keys) == len(biases) + len(counters)
 
 
 class BalancingBiasCallback(MoELoadMetricsBase):
@@ -344,12 +360,15 @@ class BalancingBiasCallback(MoELoadMetricsBase):
             raise ValueError(f"update_rate must be > 0, got {update_rate}")
         super().__init__(exclude_last_slot=exclude_last_slot, log_every_n_steps=log_every_n_steps, top_k=top_k)
         self.update_rate = float(update_rate)
+        self._router_model = None
+        self._routers: tuple[torch.nn.Module, ...] = ()
 
     def on_train_begin(self, args, state, control, **kwargs):
         model = kwargs.get("model")
         if model is None:
             return
-        routers = list(iter_balancing_routers(model))
+        self._router_model = None
+        routers = self._routers_for_model(model)
         if not routers:
             if is_global_main_process():
                 logger.warning(
@@ -386,20 +405,23 @@ class BalancingBiasCallback(MoELoadMetricsBase):
         model = kwargs.get("model")
         if model is None:
             return
-        routers = list(iter_balancing_routers(model))
+        batched = env_flag("HALO_OPT_BATCHED_BALANCING_BIAS", default=True)
+        routers = self._routers_for_model(model) if batched else tuple(iter_balancing_routers(model))
         if not routers:
             return
 
-        device = routers[0].balancing_biases.device
-        widths = {r.balancing_biases.numel() for r in routers}
+        biases = [router.balancing_biases for router in routers]
+        device = biases[0].device
+        widths = {bias.numel() for bias in biases}
         if len(widths) > 1:
             raise ValueError(
                 f"BalancingBiasCallback requires one expert-slot width across routers, got "
                 f"{sorted(widths)}. The per-slot bias update and its all-reduce assume a single width."
             )
-        counters = torch.stack([_expert_load_counter(r).to(device) for r in routers], dim=0)
+        counters_list = [_expert_load_counter(router, bias) for router, bias in zip(routers, biases, strict=True)]
+        counters = torch.stack([counter.to(device) for counter in counters_list], dim=0)
         # This rank's own counts, before the reduce: the run totals reduce once, when read.
-        self._count_step(state.global_step, counters.unbind(0))
+        self._count_step(state.global_step, counters if batched else counters.unbind(0))
         if get_global_world_size() > 1:
             dist.all_reduce(counters, op=dist.ReduceOp.SUM, group=self.reduce_group)
 
@@ -413,19 +435,25 @@ class BalancingBiasCallback(MoELoadMetricsBase):
 
         # The summary ends in a host sync only on_log consumes, so it runs on logged steps only (a rank-uniform gate).
         if self._first_log or state.global_step % self.log_every_n_steps == 0:
-            self._pending = compute_moe_load_metrics(counters, exclude_last_slot=self.exclude_last_slot)
+            summary = stage_moe_load_metrics(counters, exclude_last_slot=self.exclude_last_slot)
+            self._pending = summary.metrics() if self._first_log else summary
 
         real_counts = counters[:, :-1] if self.exclude_last_slot else counters
         mean_real = real_counts.mean(dim=-1, keepdim=True)
         update = self.update_rate * torch.sign(mean_real - real_counts)
-        # strict: a router list that changed under the callback would leave the tail on a frozen bias.
-        for router, upd in zip(routers, update, strict=True):
+        routed_biases = [bias[:-1] for bias in biases] if self.exclude_last_slot else biases
+        if batched and _can_batch_router_updates(biases, counters_list, update):
+            torch._foreach_add_(routed_biases, list(update.unbind(0)))
             if self.exclude_last_slot:
-                router.balancing_biases[:-1].add_(upd)
-                router.balancing_biases[-1] = _DISCARD_SLOT_BIAS
-            else:
-                router.balancing_biases.add_(upd)
-            router.expert_load_counter.zero_()
+                for bias in biases:
+                    bias[-1] = _DISCARD_SLOT_BIAS
+            torch._foreach_zero_(counters_list)
+        else:
+            for bias, routed_bias, counter, upd in zip(biases, routed_biases, counters_list, update, strict=True):
+                routed_bias.add_(upd)
+                if self.exclude_last_slot:
+                    bias[-1] = _DISCARD_SLOT_BIAS
+                counter.zero_()
 
         if self._first_log:
             if is_global_main_process():
@@ -436,3 +464,13 @@ class BalancingBiasCallback(MoELoadMetricsBase):
                     f"metrics: {self._pending}"
                 )
             self._first_log = False
+
+    def on_train_end(self, args, state, control, **kwargs):
+        self._router_model = None
+        self._routers = ()
+
+    def _routers_for_model(self, model) -> tuple[torch.nn.Module, ...]:
+        if model is not self._router_model:
+            self._routers = tuple(iter_balancing_routers(model))
+            self._router_model = model
+        return self._routers

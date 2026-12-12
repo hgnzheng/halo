@@ -96,7 +96,9 @@ def receive(case: Case, device, seed: int = 0) -> Receive:
 def sort_with_grad(sort, case: Case, inputs: Receive) -> tuple[list[torch.Tensor], torch.Tensor]:
     """``sort``'s five outputs on ``inputs`` and the gate-weight gradient ``inputs.upstream`` gives."""
     leaf = inputs.weights.clone().requires_grad_(True)
-    outputs = sort(inputs.experts, leaf, case.local_experts, inputs.counts)
+    plan = sort(inputs.experts, case.local_experts, inputs.counts)
+    weights = leaf.reshape(-1)[plan.sorted_slots] if sort is _argsort_routing else plan.permute_weights(leaf)
+    outputs = (plan.token_indices, weights, plan.expert_ids, plan.offsets, plan.inv_map)
     (grad,) = torch.autograd.grad(outputs[1], leaf, inputs.upstream)
     return [t.detach() for t in outputs], grad
 
@@ -180,7 +182,7 @@ def control_findings() -> list[str]:
     for name, sort, experts, local_experts, counts in refused:
         message = NONLOCAL_EXPERT_ID_MESSAGE if counts is None else RECEIVE_COUNTS_DISAGREE
         try:
-            sort(experts, torch.zeros(experts.shape), local_experts, counts)
+            sort(experts, local_experts, counts)
             findings.append(f"{name} was not refused")
         except RuntimeError as exc:
             if message not in str(exc):
@@ -227,7 +229,7 @@ def launch_key_findings(shapes: tuple[tuple[int, int], ...] = LAUNCH_SHAPES) -> 
     findings = []
     with (
         recorded_launch_keys(kernels) as launches,
-        mock.patch.object(moe_route_sort, "sort_routing_by_expert", _counting_sort),
+        mock.patch.object(moe_route_sort, "build_routing_sort_plan", _counting_sort),
     ):
         for top_k, local_experts in shapes:
             launches.clear()
@@ -235,7 +237,7 @@ def launch_key_findings(shapes: tuple[tuple[int, int], ...] = LAUNCH_SHAPES) -> 
             warm = {name: key for name, _, key in launches}
             for rows, n_valid, inputs in swept_receives(top_k, local_experts):
                 launches.clear()
-                _counting_sort(inputs.experts, inputs.weights, local_experts, inputs.counts)
+                _counting_sort(inputs.experts, local_experts, inputs.counts)
                 for name, names, key in launches:
                     moved = moved_arguments(names, key, warm[name])
                     if moved:
@@ -252,13 +254,14 @@ def backward_kernel_findings(shapes: tuple[tuple[int, int], ...] = LAUNCH_SHAPES
     if not isinstance(moe_route_sort._place_kernel, InterpretedFunction):
         raise RuntimeError("backward_kernel_findings runs the kernels under TRITON_INTERPRET=1")
     findings = []
-    with mock.patch.object(moe_route_sort, "sort_routing_by_expert", _counting_sort):
+    with mock.patch.object(moe_route_sort, "build_routing_sort_plan", _counting_sort):
         for top_k, local_experts in shapes:
             with KernelLaunches() as warm:
                 warm_route_sort_kernels(top_k, local_experts, torch.device("cpu"))
             for rows, n_valid, inputs in swept_receives(top_k, local_experts):
                 leaf = inputs.weights.clone().requires_grad_(True)
-                sorted_weights = _counting_sort(inputs.experts, leaf, local_experts, inputs.counts)[1]
+                plan = _counting_sort(inputs.experts, local_experts, inputs.counts)
+                sorted_weights = plan.permute_weights(leaf)
                 with KernelLaunches() as backward:
                     torch.autograd.grad(sorted_weights, leaf, inputs.upstream)
                 findings += [

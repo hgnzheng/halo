@@ -10,6 +10,7 @@ import torch
 import torch.distributed as dist
 
 from halo.runtime.collectives import collective_device
+from halo.runtime.host_read import HostRead
 from halo.runtime.ranks import is_multi_rank_run
 
 Count = torch.Tensor | float | int
@@ -102,6 +103,10 @@ def _column(values: Sequence[Count], device: torch.device) -> torch.Tensor:
 def _compensated_sum(rows: torch.Tensor) -> torch.Tensor:
     """Each column summed with Neumaier's compensation, bit for bit what Python's float ``sum`` returns: its
     compensation is added only when nonzero and finite."""
+    # A one-step log has no roundoff to compensate. Add Python sum's
+    # initial zero to preserve the sign convention for negative zero.
+    if rows.size(0) == 1:
+        return rows[0] + 0.0
     total, compensation = torch.zeros_like(rows[0]), torch.zeros_like(rows[0])
     for row in rows:
         stepped = total + row
@@ -232,7 +237,7 @@ def _all_reduce_columns(
             dist.all_reduce(columns[:summed], group=group)
         if maxes:
             dist.all_reduce(columns[summed:], op=dist.ReduceOp.MAX, group=group)
-    reduced = columns.tolist()
+    reduced = HostRead(columns).tolist() if columns.is_cuda else columns.tolist()
     return reduced[: len(header)], reduced[len(header) : summed], reduced[summed:]
 
 
@@ -305,14 +310,18 @@ def _world_states(
     return world, tuple(sorted({**dict(layout), **dict(union)}.items()))
 
 
-def world_sums(values: Sequence[Count]) -> list[float]:
-    """COLLECTIVE. One all-reduce read back once; every rank sends the same count, zeros with nothing to report. For a
-    counter kept across steps, read where TRL's ``log`` would report one rank's."""
+def world_sum_tensor(values: Sequence[Count]) -> torch.Tensor:
+    """Sum matching columns across ranks and leave the result on the collective device."""
     local = _column(values, _home_device(values) or collective_device())
     if is_multi_rank_run():
         local = local.to(collective_device())
         dist.all_reduce(local)
-    return local.tolist()
+    return local
+
+
+def world_sums(values: Sequence[Count]) -> list[float]:
+    local = world_sum_tensor(values)
+    return HostRead(local).tolist() if local.is_cuda else local.tolist()
 
 
 class WorldMetrics:

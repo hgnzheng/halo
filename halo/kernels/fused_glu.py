@@ -276,6 +276,20 @@ class _FusedGLU(torch.autograd.Function):
         return dgate.view(ctx.shape), dup.view(ctx.shape), None
 
 
+def packed_glu_forward(rows: torch.Tensor, combine: GluCombine) -> torch.Tensor:
+    """Apply the fused GLU to a two-dimensional packed gate/up projection."""
+    width = rows.shape[-1] // 2
+    return _glu_forward(rows[:, :width], rows[:, width:], combine)
+
+
+def packed_glu_backward(rows: torch.Tensor, grad_out: torch.Tensor, combine: GluCombine) -> torch.Tensor:
+    """Return the gradient of a two-dimensional packed gate/up projection."""
+    width = rows.shape[-1] // 2
+    grad = torch.empty(rows.shape, device=rows.device, dtype=rows.dtype)
+    _glu_backward(rows[:, :width], rows[:, width:], grad_out, grad[:, :width], grad[:, width:], combine)
+    return grad
+
+
 class _FusedPackedGLU(torch.autograd.Function):
     """Over a ``[..., 2M]`` ``[gate | up]`` output, read in place with the gradient written as one buffer, so no
     ``.contiguous()`` copies of the halves and no ``cat`` behind ``chunk``."""
@@ -287,16 +301,13 @@ class _FusedPackedGLU(torch.autograd.Function):
         width = shape[-1] // 2
         ctx.save_for_backward(rows2d)
         ctx.combine, ctx.shape = combine, shape
-        out = _glu_forward(rows2d[:, :width], rows2d[:, width:], combine)
+        out = packed_glu_forward(rows2d, combine)
         return out.view(*shape[:-1], width)
 
     @staticmethod
     def backward(ctx, grad_out: torch.Tensor):
         (rows2d,) = ctx.saved_tensors
-        width = rows2d.shape[-1] // 2
-        grad = torch.empty(rows2d.shape, device=rows2d.device, dtype=rows2d.dtype)
-        _glu_backward(rows2d[:, :width], rows2d[:, width:], grad_out, grad[:, :width], grad[:, width:], ctx.combine)
-        return grad.view(ctx.shape), None
+        return packed_glu_backward(rows2d, grad_out, ctx.combine).view(ctx.shape), None
 
 
 def fused_glu_enabled() -> bool:

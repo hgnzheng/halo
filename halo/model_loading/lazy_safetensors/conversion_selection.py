@@ -9,7 +9,6 @@ import copy
 import torch.nn as nn
 from transformers.conversion_mapping import get_checkpoint_conversion_mapping
 from transformers.core_model_loading import PrefixChange, WeightConverter
-from transformers.integrations.bitsandbytes import Bnb4bitDeserialize
 
 from halo.model_loading.checkpoint_keys import build_key_plan, resolve_model_conversions
 from halo.model_loading.dtype import is_packed_4bit_parameter
@@ -80,18 +79,21 @@ def family_key_mapping(
     if replay_loaded:
         # transformers records the broad Bnb4bitDeserialize template (target "weight"), which also matches
         # ordinary norms and embeddings as an identity; packed Params4bit are never masters, so it is skipped.
-        conversions = [
-            entry
-            for entry in getattr(model, "_weight_conversions", None) or ()
-            if not (
-                isinstance(entry, WeightConverter)
-                and entry.target_patterns == ["weight"]
-                and "weight" in entry.source_patterns
-                and len(entry.operations) == 1
-                and type(entry.operations[0]) is Bnb4bitDeserialize
-                and any(is_packed_4bit_parameter(param) for param in model.parameters())
-            )
-        ]
+        conversions = getattr(model, "_weight_conversions", None) or ()
+        if conversions and any(is_packed_4bit_parameter(param) for param in model.parameters()):
+            from transformers.integrations.bitsandbytes import Bnb4bitDeserialize  # noqa: PLC0415
+
+            conversions = [
+                entry
+                for entry in conversions
+                if not (
+                    isinstance(entry, WeightConverter)
+                    and entry.target_patterns == ["weight"]
+                    and "weight" in entry.source_patterns
+                    and len(entry.operations) == 1
+                    and type(entry.operations[0]) is Bnb4bitDeserialize
+                )
+            ]
     else:
         conversions = _registry_conversions(model)
     if native_mxfp4:

@@ -8,7 +8,8 @@ import itertools
 import logging
 import os
 from abc import ABC, abstractmethod
-from functools import lru_cache
+from functools import cache, lru_cache
+from inspect import Parameter, signature
 from types import ModuleType
 from typing import TYPE_CHECKING, Self, get_args
 
@@ -32,6 +33,7 @@ from halo.distributed.expert_parallel.deepep.settings import (
     DEEPEP_NUM_SMS,
     EP_CAPACITY_DEDUP,
 )
+from halo.env import env_flag
 from halo.log import warn_once
 from halo.runtime.consensus import rank_consensus
 from halo.runtime.ranks import get_local_world_size, has_process_group, is_global_main_process
@@ -228,6 +230,8 @@ def _configure_deepep_env(spans_domains: bool) -> None:
 class DeepEPBackend(ABC):
     """A dispatcher's transport: its claim on an arena and the four dispatch/combine ops."""
 
+    supports_two_chunk_dispatch = False
+
     def __init__(self, dispatcher: DeepEPDispatcher):
         self._d = dispatcher
         self._arena: _Arena | None = None
@@ -235,6 +239,10 @@ class DeepEPBackend(ABC):
     @property
     def buffer(self):
         return self._arena.buffer if self._arena is not None else None
+
+    @property
+    def supports_async_dispatch_backward(self) -> bool:
+        return False
 
     @abstractmethod
     def ensure(self, num_tokens: int, num_topk: int, *, deterministic: bool) -> None:
@@ -248,6 +256,10 @@ class DeepEPBackend(ABC):
     @abstractmethod
     def dispatch_backward(self, grad_recv_x, grad_recv_topk_weights, handle):
         """A dispatch's backward, a combine → ``(grad_x, grad_topk_weights)``."""
+
+    def dispatch_backward_async(self, grad_recv_x, grad_recv_topk_weights, handle):
+        """A dispatch's backward with a completion event, for backends that support it."""
+        raise NotImplementedError(f"{type(self).__name__} does not support asynchronous reverse combine")
 
     @abstractmethod
     def combine_forward(self, x, topk_weights, handle):
@@ -309,6 +321,12 @@ class _ElasticBackend(DeepEPBackend):
     def _resolve_capacity(self, num_tokens: int, num_topk: int) -> int:
         """The arena capacity this forward needs: the first MoE layer all-reduces it, the rest reuse it."""
         d = self._d
+        if capacity_scope.fixed_tokens:
+            # Training dimensions were agreed across ranks before model load.
+            # Reserve the full bound even when a final batch is shorter.
+            if num_tokens > capacity_scope.fixed_tokens:
+                raise RuntimeError("Training dispatch exceeded its agreed token bound")
+            return ep_dispatch_capacity(capacity_scope.fixed_tokens)
         gid = id(d.dispatch_group)
         cached = capacity_scope.lookup(gid, num_topk) if EP_CAPACITY_DEDUP else None
         if cached is not None:
@@ -409,6 +427,18 @@ class _ElasticBackend(DeepEPBackend):
         return t[..., : self._d.hidden_dim]
 
 
+@cache
+def _supports_legacy_async_op(buffer_cls: type, operation: str) -> bool:
+    try:
+        parameters = signature(getattr(buffer_cls, operation)).parameters
+    except (AttributeError, TypeError, ValueError):
+        return False
+    return callable(getattr(buffer_cls, "capture", None)) and all(
+        name in parameters and parameters[name].kind in (Parameter.POSITIONAL_OR_KEYWORD, Parameter.KEYWORD_ONLY)
+        for name in ("previous_event", "async_finish")
+    )
+
+
 class _LegacyBackend(DeepEPBackend):
     """DeepEP V1 ``Buffer`` (CUDA IPC over NVLink), intranode only: a token-count-independent chunked
     pipeline with no NVLink spin barrier, built once, no hidden padding."""
@@ -458,6 +488,8 @@ class _LegacyBackend(DeepEPBackend):
                     f"(DeepEP V1 splits SMs into send/recv channel pairs)."
                 )
             buffer_cls.set_num_sms(DEEPEP_NUM_SMS)
+        elif d.ep_size == 8 and env_flag("HALO_OPT_INTRANODE_LEGACY_EP", True) and getattr(d, "legacy_sms", 0):
+            buffer_cls.set_num_sms(d.legacy_sms)
         for cfg in (buffer_cls.get_dispatch_config(d.ep_size), buffer_cls.get_combine_config(d.ep_size)):
             num_nvl_bytes = max(num_nvl_bytes, cfg.get_nvl_buffer_size_hint(hidden_bytes, d.ep_size))
         # The byte size is the whole shape: it already folds in hidden, ep_size and the SM pin.
@@ -469,11 +501,30 @@ class _LegacyBackend(DeepEPBackend):
                 f"(token-count-independent buffer)"
             )
 
+    @property
+    def supports_two_chunk_dispatch(self) -> bool:
+        return _supports_legacy_async_op(deep_ep().Buffer, "dispatch")
+
     def dispatch_forward(self, x, topk_idx, topk_weights):
+        received, _ = self._dispatch(x, topk_idx, topk_weights, asynchronous=False)
+        return received
+
+    def dispatch_forward_async(self, x, topk_idx, topk_weights):
+        """The returned event orders the first read of the receive on the compute stream."""
+        return self._dispatch(x, topk_idx, topk_weights, asynchronous=True)
+
+    def combine_backward_async(self, hidden, handle):
+        """COLLECTIVE over EP. Dispatch over a cached layout and return a communication-stream event."""
+        tokens, _, _, _, _, done = self.buffer.dispatch(
+            hidden, handle=handle, previous_event=self.buffer.capture(), async_finish=True
+        )
+        return tokens, done
+
+    def _dispatch(self, x, topk_idx, topk_weights, *, asynchronous):
         n_per_rank, n_per_rdma, n_per_expert, is_in_rank, _ = self.buffer.get_dispatch_layout(
             topk_idx, self._d.num_experts
         )
-        recv_x, recv_topk_idx, recv_topk_weights, recv_counts, handle, _ = self.buffer.dispatch(
+        recv_x, recv_topk_idx, recv_topk_weights, recv_counts, handle, done = self.buffer.dispatch(
             x,
             topk_idx=topk_idx,
             topk_weights=topk_weights,
@@ -481,12 +532,30 @@ class _LegacyBackend(DeepEPBackend):
             num_tokens_per_rdma_rank=n_per_rdma,
             is_token_in_rank=is_in_rank,
             num_tokens_per_expert=n_per_expert,
+            **({"expert_alignment": 128} if isinstance(x, tuple) else {}),
+            **({"previous_event": self.buffer.capture(), "async_finish": True} if asynchronous else {}),
         )
-        return recv_x, recv_topk_idx, recv_topk_weights, handle, tuple(recv_counts)
+        return (recv_x, recv_topk_idx, recv_topk_weights, handle, tuple(recv_counts)), done
 
     def dispatch_backward(self, grad_recv_x, grad_recv_topk_weights, handle):
         grad_x, grad_w, _ = self.buffer.combine(grad_recv_x, handle=handle, topk_weights=grad_recv_topk_weights)
         return grad_x, grad_w
+
+    @property
+    def supports_async_dispatch_backward(self) -> bool:
+        return self.buffer is not None and _supports_legacy_async_op(type(self.buffer), "combine")
+
+    def dispatch_backward_async(self, grad_recv_x, grad_recv_topk_weights, handle):
+        """COLLECTIVE over the EP group. Return gradients and their DeepEP completion event."""
+        buffer = self.buffer
+        # DeepEP records the inputs, handle tensors and outputs on the communication stream.
+        return buffer.combine(
+            grad_recv_x,
+            handle=handle,
+            topk_weights=grad_recv_topk_weights,
+            previous_event=buffer.capture(),
+            async_finish=True,
+        )
 
     def combine_forward(self, x, topk_weights, handle):
         combined_x, _, _ = self.buffer.combine(x, handle=handle, topk_weights=topk_weights)
@@ -502,6 +571,15 @@ def build_ep_backend(dispatcher: DeepEPDispatcher, backend: str) -> DeepEPBacken
     if backend not in get_args(EPBufferBackend):
         expected = ", ".join(repr(name) for name in sorted(get_args(EPBufferBackend)))
         raise ValueError(f"Unknown ep_buffer_backend={backend!r}; expected one of {expected}.")
+    if (
+        backend == "auto"
+        and env_flag("HALO_OPT_INTRANODE_LEGACY_EP", True)
+        and torch.cuda.is_available()
+        and not dispatcher.spans_domains
+        and dispatcher.ep_size == 8
+        and get_local_world_size() >= 8
+    ):
+        return _LegacyBackend(dispatcher)
     if backend != "legacy":
         return _ElasticBackend(dispatcher)
     reject_legacy_backend_topology(

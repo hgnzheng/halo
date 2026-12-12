@@ -74,6 +74,10 @@ TOOL_DRIVER_ROOTS = (
 
 # An uninitialized buffer here becomes numbers the operator acts on, with no other symptom.
 INFERENCE_TOOL_LOADERS = (
+    # The Qwen step profiler imports the SFT trainer and its three terminal loaders.
+    ("halo/model_loading/parallel/frozen_models.py", "load_frozen_auxiliary_model"),
+    ("halo/model_loading/parallel/whole_model.py", "load_whole_model"),
+    ("halo/model_loading/parallel/whole_model.py", "resolve_trainer_model"),
     ("halo/entrypoints/reward_scoring.py", "load_reward_model"),
     ("halo/data/deduplication.py", "compute_embeddings"),
     ("halo/checkpoint/tools/bf16_conversion.py", "_load_verified"),

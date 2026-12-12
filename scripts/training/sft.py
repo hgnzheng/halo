@@ -2,10 +2,12 @@
 """Distributed SFT (text or VLM): the model class follows the checkpoint, the data path the run."""
 
 import logging
+from contextlib import ExitStack
 
 from trl import SFTConfig
 
 from halo.callbacks.generate_examples import GenerateExamplesCallback
+from halo.callbacks.gradient_checkpointing_plan import activate_fixed_length_ep_plan
 from halo.callbacks.mtp import MtpAcceptanceGate
 from halo.callbacks.token_mix_checkpoint import TokenMixCheckpointCallback
 from halo.config_validation import reject_non_default_args
@@ -54,6 +56,7 @@ from halo.entrypoints.model_setup import (
     log_model_info,
     plan_row_attention,
 )
+from halo.entrypoints.qwen35_execution import configure_qwen35_execution
 from halo.entrypoints.script import (
     configure_balancing_and_build_callbacks,
     distributed_trainer_kwargs,
@@ -292,6 +295,11 @@ def _prepare_vlm_data(
 
 
 def main():
+    with ExitStack() as run:
+        _train(run)
+
+
+def _train(run):
     args, sft_config, model_config, dist_args = parse_script_args(
         SFTScriptArguments, SFTConfig, ModelArguments, ParallelismArguments
     )
@@ -426,11 +434,19 @@ def main():
             model_config, sft_config, packing=_packs_rows(sft_config, metadata), **rows_plan
         ).attn_default
 
+    configure_qwen35_execution(
+        run,
+        checkpoint_config,
+        parallelism_config,
+        sft_config,
+        full_text=metadata is not None and not (is_vlm or token_run or args.tree_packing or model_config.use_peft),
+    )
     policy = load_policy_model(
         context,
         sft_config,
         model_config,
         args,
+        pretokenized_text=metadata is not None and not is_vlm and args.force_chat_template,
         vlm_run=is_vlm,
         attn_default=attn_default,
         init_from_scratch=dist_args.init_from_scratch,
@@ -511,6 +527,9 @@ def main():
         generate_callback=generate_callback,
         packed_rows=_packs_rows(sft_config, metadata),
         multimodal_rows=is_vlm,
+        fixed_length_rows=activate_fixed_length_ep_plan(
+            args, sft_config, model, parallelism_config, train_dataset, metadata, is_vlm
+        ),
     )
     if token_run:
         callbacks.append(TokenMixCheckpointCallback(token_mix.fingerprint()))

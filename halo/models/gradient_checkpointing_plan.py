@@ -3,16 +3,20 @@ step. Policies replay the same forward, so losses and gradients match full check
 
 from __future__ import annotations
 
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
+from functools import wraps
 from typing import Any
 
 import torch
 from transformers.modeling_layers import GradientCheckpointingLayer
 
+from halo.env import env_flag, env_str
+from halo.models.gradient_checkpointing import in_backward_pass
 from halo.models.introspection.module_tree import backbone_with_layers, decoder_layers
 from halo.models.introspection.unwrapping import base_transformers_model
 
-RUN_PLAN_VERSION = 1
+RUN_PLAN_VERSION = 2
 CHECKPOINTING_OFF = 0
 # Device share a prediction may fill. Dropless EP routing moves the hot rank's receive count from step to
 # step, so an EP group plans with more headroom than its measured step showed.
@@ -55,6 +59,7 @@ class PlanContext:
     ep_group_size: int
     looped_layers: bool
     fingerprint: dict[str, Any] = field(default_factory=dict)
+    fixed_length_rows: bool = False
 
 
 @dataclass(frozen=True)
@@ -63,6 +68,8 @@ class GradientCheckpointingPlan:
     fingerprint: dict[str, Any]
     finished: bool = False
     version: int = RUN_PLAN_VERSION
+    unchecked_tail: int = 0
+    gate_byte_caps: list[int] = field(default_factory=list)
 
 
 def refusal_reasons(ctx: PlanContext) -> list[str]:
@@ -93,7 +100,7 @@ def refusal_reasons(ctx: PlanContext) -> list[str]:
         reasons.append(
             "auto_find_batch_size answers an OOM by halving the batch mid-run, under a plan measured for the full one"
         )
-    if not ctx.packed_rows:
+    if not (ctx.packed_rows or ctx.fixed_length_rows):
         reasons.append(
             "the collator does not pack the rows, so micro-batches vary in token count and the measured step need "
             "not be the largest (SFT packs them under packing: true or from a corpus pre-processed packed)"
@@ -147,6 +154,45 @@ def candidate_policies(num_layers: int) -> list[int]:
     return [*policies, 1]
 
 
+def ep_activation_fraction() -> float:
+    fraction = float(env_str("HALO_OPT_HF_EP_BUDGET_FRACTION", "0.85"))
+    if not 0 < fraction <= 1:
+        raise ValueError("HALO_OPT_HF_EP_BUDGET_FRACTION must be in (0, 1]")
+    return fraction
+
+
+def ep_activation_budget(step, total_device_bytes, resident, fraction):
+    """Budget measured in allocated bytes. Reserve headroom on the space left after
+    the persistent model and optimizer state. Discount fragmentation on the whole device."""
+    usable = (total_device_bytes - max(0, step.non_torch_bytes)) * step.peak // max(1, step.reserved_peak, step.peak)
+    resident = min(resident, usable)
+    return resident + int(fraction * (usable - resident))
+
+
+def ep_policies(num_layers):
+    """Strided policies, then progressively shorter unchecked suffixes down to one layer."""
+    strides = [(stride, 0) for stride in candidate_policies(num_layers)]
+    half = num_layers - checkpointed_layer_count(num_layers, 2)
+    return strides[:-1] + [(1, tail) for tail in range(half - 1, 0, -1)] + strides[-1:]
+
+
+def ep_policy_peaks(step, costs, replay_end, policies=None):
+    """Price the unchecked prefix still live at each layer's backward. Preserve the
+    unsampled backward high-water increment as a workspace allowance at every depth."""
+    workspace = max(0, step.backward_peak - max(replay_end))
+    predictions = []
+    for stride, tail in (policies or [(s, 0) for s in candidate_policies(len(costs))]):
+        saved = 0
+        peak = step.peak
+        for index, (cost, baseline) in enumerate(zip(costs, replay_end, strict=True)):
+            # This layer's own saved tensors are already in its measured end allocation.
+            peak = max(peak, baseline + saved + workspace)
+            if stride == 0 or index % stride or index >= len(costs) - tail:
+                saved += max(0, cost - step.layer_input_bytes)
+        predictions.append(max(peak, step.head_phase_peak + saved))
+    return predictions
+
+
 def plan_budget_bytes(step: StepMemory, total_device_bytes: int, ep_group_size: int) -> int:
     """The budget fraction net of the memory outside the allocator, scaled by the measured allocated-to-reserved ratio,
     since the device holds what the allocator reserves, fragmentation included."""
@@ -177,8 +223,16 @@ def recompute_floor_index(
 ) -> int:
     """One step more recompute than a plan the previous run ended before finishing on (an OOM, a crash or a
     preemption), so a plan never replays into the same OOM. 0 without a record for these inputs or a finished run."""
-    if record is None or record.finished or fingerprint_mismatches(record.fingerprint, fingerprint):
+    if record is None or record.finished:
         return 0
+    old_fingerprint = dict(record.fingerprint)
+    if record.version == 1 and "ep_tail_planning" in fingerprint:
+        old_fingerprint.setdefault("ep_tail_planning", fingerprint["ep_tail_planning"])
+    if fingerprint_mismatches(old_fingerprint, fingerprint):
+        return 0
+    if fingerprint.get("ep_tail_planning"):
+        policies = ep_policies(num_layers)
+        return min(policies.index((record.every_n_layers, record.unchecked_tail)) + 1, len(policies) - 1)
     policies = candidate_policies(num_layers)
     if record.every_n_layers not in policies:
         raise ValueError(
@@ -196,7 +250,40 @@ def plan_layers(model: torch.nn.Module) -> list[GradientCheckpointingLayer]:
     return layers if all(isinstance(layer, GradientCheckpointingLayer) for layer in layers) else []
 
 
-def apply_checkpointing_policy(model: torch.nn.Module, every_n_layers: int) -> int:
+@contextmanager
+def count_decoder_visits(model):
+    """Count one microbatch. Module entry sees the original call, including layers with checkpointing off.
+    On replay Transformers may call the checkpointed function directly, bypassing module hooks."""
+    visits = [0, 0]
+
+    def original(layer, args):
+        if not in_backward_pass():
+            visits[0] += 1
+
+    def observe(checkpoint):
+        @wraps(checkpoint)
+        def measured(function, *args, **kwargs):
+            def body(*inputs, **named):
+                if in_backward_pass():
+                    visits[1] += 1
+                return function(*inputs, **named)
+
+            return checkpoint(body, *args, **kwargs)
+
+        return measured
+
+    with ExitStack() as restore:
+        for layer in plan_layers(model):
+            handle = layer.register_forward_pre_hook(original)
+            restore.callback(handle.remove)
+            checkpoint = getattr(layer, "_gradient_checkpointing_func", None)
+            if checkpoint is not None:
+                restore.callback(setattr, layer, "_gradient_checkpointing_func", checkpoint)
+                layer._gradient_checkpointing_func = observe(checkpoint)
+        yield visits
+
+
+def apply_checkpointing_policy(model: torch.nn.Module, every_n_layers: int, unchecked_tail: int = 0, *, direct_experts=False) -> int:
     """Only the flags move, as ``gradient_checkpointing_disable``/``enable`` would replace the installed scoped
     checkpoint function. Returns the count checkpointed."""
     layers = plan_layers(model)
@@ -205,5 +292,14 @@ def apply_checkpointing_policy(model: torch.nn.Module, every_n_layers: int) -> i
             f"{type(model).__name__} has no text decoder GradientCheckpointingLayer to set a policy on."
         )
     for index, layer in enumerate(layers):
-        layer.gradient_checkpointing = every_n_layers != CHECKPOINTING_OFF and index % every_n_layers == 0
+        layer.gradient_checkpointing = (
+            index < len(layers) - unchecked_tail
+            and every_n_layers != CHECKPOINTING_OFF
+            and index % every_n_layers == 0
+        )
+        layer._halo_unchecked_graph = every_n_layers == CHECKPOINTING_OFF or (
+            direct_experts and not layer.gradient_checkpointing and env_flag("HALO_OPT_HF_LAYER_STATES")
+        )
+        if (mlp := getattr(layer, "mlp", None)) is not None:
+            mlp._halo_unchecked_expert = direct_experts and not layer.gradient_checkpointing
     return sum(layer.gradient_checkpointing for layer in layers)

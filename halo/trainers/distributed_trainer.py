@@ -17,11 +17,15 @@ from halo.distributed.expert_parallel.moe_layer.expert_lora import (
     model_has_expert_lora,
 )
 from halo.distributed.fsdp import reshard_fsdp2_modules
+from halo.distributed.numa_affinity import finish_rank_thread_placement, log_rank_placement
 from halo.distributed.parallelism_rules import (
     reject_cross_domain_determinism,
     reject_custom_parallelism_under_accelerate,
 )
 from halo.distributed.rank_uniform_env import agree_rank_uniform_env
+from halo.env import env_flag
+from halo.kernels.logprobs import LABEL_IGNORE_INDEX
+from halo.kernels.qwen35_replay_graph import segment_graphs
 from halo.model_loading.liger.dispatch import (
     sanitize_liger_config,
     trl_reapplication_config,
@@ -39,6 +43,7 @@ from halo.model_loading.parallel.peft_setup import (
 )
 from halo.models.attention.sdpa_flex_sliding import reject_full_determinism_after_warmup
 from halo.models.families.qwen4_exp.forwards import verify_qwen4_exp_patched
+from halo.models.gradient_checkpointing_plan import count_decoder_visits
 from halo.models.introspection.config_access import (
     ROUTER_AUX_FIELDS,
     SPECIAL_TOKEN_ID_FIELDS,
@@ -54,7 +59,7 @@ from halo.optimizers.registry import (
     NAMED_OPTIMIZER_BUILDERS,
     optim_name,
 )
-from halo.runtime.collectives import barrier
+from halo.runtime.collectives import barrier, collective_device
 from halo.runtime.filesystem import verify_output_filesystem_sharing
 from halo.runtime.ranks import (
     get_global_rank,
@@ -86,6 +91,7 @@ from halo.trainers.loop.dataloaders import DataParallelLoaderMixin
 from halo.trainers.loop.evaluation import EvaluationMixin
 from halo.trainers.loop.step_guard import NonFiniteStepGuardMixin
 from halo.trainers.metrics.token_metrics import TokenMetricsMixin
+from halo.trainers.metrics.world_metrics import world_sum_tensor
 from halo.trainers.parallelism.adapter_rules import (
     reject_expert_lora_peft_conflicts,
     reject_lora_under_tp,
@@ -600,7 +606,7 @@ class DistributedTrainerMixin(
         )
         warn_unparallelized_reference(self.parallelism_config, self.REFERENCE_ALTERNATIVES)
 
-    def log(self, logs: dict[str, float], start_time: float | None = None):
+    def log(self, logs: dict[str, float], start_time: float | None = None, *, token_totals=None):
         """COLLECTIVE. After the first step, add the parallelism fields and the world-summed token and FLOPs counts
         (:meth:`_drain_token_counts`). TRL's attended-token counter logs as ``num_attended_tokens_seen``, beside
         ``num_input_tokens_seen`` (padding included) and ``num_unmasked_output_tokens_seen`` (loss tokens)."""
@@ -610,15 +616,68 @@ class DistributedTrainerMixin(
                     mode_metrics["num_attended_tokens_seen"] = mode_metrics.pop("num_tokens")
         if hasattr(self, "state") and self.state.global_step != 0:
             logs.update(_parallelism_log_fields(self.parallelism_config, self._ep_config, bool(self._ep_layers())))
-            self._drain_token_counts()
+            self._drain_token_counts(token_totals)
             total_output_tokens = getattr(self, "_cumulative_unmasked_output_tokens", None)
             if total_output_tokens is not None:
                 logs["num_unmasked_output_tokens_seen"] = total_output_tokens
         super().log(logs, start_time)
 
+    _device_step_work = None
+    _pending_empty = None
+
+    def stage_step_work(self):
+        """Hold the reduced CUDA metrics until the efficiency callback records the step boundary."""
+        if not env_flag("HALO_OPT_HF_DEFER_METRICS") or collective_device().type != "cuda":
+            return super().stage_step_work()
+        if (self.args.include_num_input_tokens_seen != "all" or self._pending_step_work is not None
+                or self._device_step_work is not None):
+            return
+        totals = world_sum_tensor([self._unsummed_input_tokens, self._data_wait_seconds])
+        accum = getattr(self, "_local_attention_work_accum", None)
+        self._device_step_work = (totals if accum is None else torch.cat((totals, accum.to(totals)))).detach()
+        self._unsummed_input_tokens = 0
+        self._data_wait_seconds = 0.0
+        self._local_attention_work_accum = None
+
+    def _warn_once_on_empty_labels(self, inputs):
+        labels = inputs.get("labels")
+        if not env_flag("HALO_OPT_HF_DEFER_METRICS") or labels is None or not labels.is_cuda:
+            return super()._warn_once_on_empty_labels(inputs)
+        if self._warned_empty_labels or self.state.global_step:
+            return
+        masked = labels == LABEL_IGNORE_INDEX
+        for attr in ("pad_token_id", "eos_token_id"):
+            value = getattr(getattr(self, "processing_class", None), attr, None)
+            if value is not None:
+                masked.logical_or_(labels == value)
+        empty = masked.all()
+        if self._pending_empty is not None:
+            empty = empty | self._pending_empty[0]
+        self._pending_empty = empty, labels.shape
+
+    def _drain_token_counts(self, totals=None):
+        if getattr(self, "_pending_empty", None) is not None:
+            empty, shape = self._pending_empty
+            self._pending_empty = None
+            if empty:
+                self._warned_empty_labels = True
+                if is_global_main_process():
+                    logger.warning("Batch contains no training signal. All labels are -100, pad or eos. Shape %s", shape)
+        return TokenMetricsMixin._drain_token_counts(self, totals)
+
     def training_step(self, model, inputs, num_items_in_batch=None):
         """Arm FSDP2's per-window toggles and complete its post-backward after the inherited step. COLLECTIVE once a
         step's last backward is done, which frees the DeepEP buffers its grows retired."""
+        finish_rank_thread_placement()
+        segments = env_flag("HALO_OPT_HF_SEGMENTS")
+        if segments:
+            # When the caller passed no positions, Transformers generates a
+            # simple arange. Never inspect a CUDA position tensor on the host.
+            positions = inputs.get("position_ids")
+            segment_graphs.single_document = positions is None or (
+                positions.device.type == "cpu" and positions.ndim == 2
+                and torch.equal(positions, torch.arange(positions.size(1)).expand_as(positions))
+            )
         self._accumulate_unmasked_output_tokens(self._extract_output_token_count(inputs))
         self._accumulate_attention_flops(inputs)
         if self._pp_runner is not None:
@@ -630,7 +689,19 @@ class DistributedTrainerMixin(
         # HF sets sync_gradients before every training_step, so this is the window's last microbatch.
         self._set_window_end(self.accelerator.sync_gradients)
         try:
-            loss = super().training_step(model, inputs, num_items_in_batch)
+            step = super().training_step
+            if (
+                not getattr(self, "_reported_qwen_startup", False)
+                and getattr(getattr(self, "state", None), "global_step", None) == 0
+                and is_global_main_process()
+                and getattr(getattr(self.model, "config", None), "model_type", None) in ("qwen3_5_moe", "qwen3_5_moe_text")
+            ):
+                with count_decoder_visits(self.model) as visits:
+                    loss = step(model, inputs, num_items_in_batch)
+                log_rank_placement(self.model, visits)
+                self._reported_qwen_startup = True
+            else:
+                loss = step(model, inputs, num_items_in_batch)
         except torch.OutOfMemoryError as e:
             # The peers die on launch failures in whatever kernel is on-stream (DeepEP combine, cuBLAS; Xid 43),
             # which read like a compute bug, so the rank that ran out of memory says so, whichever rank it is.
@@ -640,7 +711,14 @@ class DistributedTrainerMixin(
                 f"context tearing down; diagnose this OOM, not those. {e}"
             )
             raise
+        finally:
+            if segments:
+                segment_graphs.single_document = False
         self._finish_fsdp2_backward(model)
+        if segments and not segment_graphs.sealed:
+            # Variable-length jobs can run without the checkpoint plan callback.
+            segment_graphs.steps += 1
+            segment_graphs.sealed = segment_graphs.steps >= 2
         if self.accelerator.sync_gradients:
             free_retired_ep_buffers()
         return loss

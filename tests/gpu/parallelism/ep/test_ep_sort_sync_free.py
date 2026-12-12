@@ -22,7 +22,7 @@ from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase, nam
 from halo.distributed.expert_parallel.parallelize import apply_ep_layers
 from halo.kernels import moe_route_sort
 from halo.kernels.moe_permute import MoEExpertBiasGather, MoEGatherPermute, warm_permute_kernels
-from halo.kernels.moe_route_sort import sort_routing_by_expert, warm_route_sort_kernels
+from halo.kernels.moe_route_sort import build_routing_sort_plan, sort_routing_by_expert, warm_route_sort_kernels
 from tests.common.ep_reference import (
     GroupedSortLayer,
     dispatched_receive_counts,
@@ -151,8 +151,7 @@ def run(ctx):
     sorted_tokens, offs, sorted_token_idx, sorted_weights, sorted_expert_ids, _ = got
     mismatched = grouped_sort_mismatches(got, nonzero_grouped_sort(stub, tokens, experts, weights))
     log(f"[ep1] sort ran sync-free: {sorted_tokens.shape[0]} rows, offs={offs.tolist()}; mismatched={mismatched}")
-    # Every slot sizes it, so the counting sort serves ep_size 1 too, whose kernels compile on no size.
-    checks["ep1_runs_the_counting_sort"] = type(sorted_weights.grad_fn).__name__ == "_CountingSortBackward"
+    checks["ep1_permuted_weights"] = type(sorted_weights.grad_fn).__name__ == "_PermuteRoutingWeightsBackward"
     checks["ep1_sort_equals_torch_construction_bitwise"] = not mismatched
 
     # A sync-free histogram that miscounts is worse than a sync.
@@ -171,7 +170,7 @@ def run(ctx):
     log(f"[ep4] sort ran sync-free: {got[2].numel()} of {experts.numel()} slots local; mismatched={mismatched}")
     checks["ep4_padding_present"] = bool((experts < 0).any())
     checks["ep4_sort_equals_nonzero_sort_bitwise"] = not mismatched
-    checks["ep4_runs_the_counting_sort"] = type(got[3].grad_fn).__name__ == "_CountingSortBackward"
+    checks["ep4_permuted_weights"] = type(got[3].grad_fn).__name__ == "_PermuteRoutingWeightsBackward"
 
     checks["ep4_nonzero_sort_trips_the_detector"] = trips_the_detector(
         lambda: nonzero_grouped_sort(stub, tokens, experts, weights)
@@ -214,7 +213,7 @@ def check_counting_sort(device) -> dict[str, bool]:
         requests = pinned_host_requests()
         try:
             with cuda_syncs_are_errors():
-                got = sort_with_grad(sort_routing_by_expert, case, inputs)
+                got = sort_with_grad(build_routing_sort_plan, case, inputs)
             torch.cuda.synchronize()
         except RuntimeError as exc:
             log(f"[counting sort] {case.name} raised {exc}")

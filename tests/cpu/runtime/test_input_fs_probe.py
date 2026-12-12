@@ -109,16 +109,21 @@ class _RecordingParser:
         return ["parsed"]
 
 
-def test_a_training_script_probes_its_caches_after_the_group_starts_and_before_any_hub_read(monkeypatch):
+@pytest.mark.parametrize("bind_numa", [False, True])
+def test_a_training_script_probes_its_caches_after_the_group_starts_and_before_any_hub_read(monkeypatch, bind_numa):
     """A follower reads only the cache its main rank fills, so the declaration is verified first."""
     events: list = []
+    monkeypatch.setenv("HALO_OPT_NUMA_AFFINITY", str(int(bind_numa)))
+    monkeypatch.setenv("LOCAL_RANK", "3")
+    monkeypatch.setattr(script, "bind_rank_to_gpu_numa", lambda rank: events.append(("bind", rank)))
     monkeypatch.setattr(script, "init_distributed", lambda: events.append("group"))
     monkeypatch.setattr(script, "verify_input_filesystem_sharing", lambda caches: events.append(sorted(caches)))
     monkeypatch.setattr(script, "HaloArgumentParser", lambda types: _RecordingParser(types, events))
     monkeypatch.setattr(script, "install_log_tee", lambda output_dir: None)
 
     assert script.parse_script_args(object) == "parsed"
-    assert events == ["group", ["HF_DATASETS_CACHE", "HF_HUB_CACHE"], "parse"]
+    expected = [("bind", 3)] if bind_numa else []
+    assert events == [*expected, "group", ["HF_DATASETS_CACHE", "HF_HUB_CACHE"], "parse"]
 
 
 def test_a_single_node_job_is_not_probed(tmp_path, monkeypatch):

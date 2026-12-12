@@ -238,24 +238,36 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
 
     def log(self, logs: dict[str, float], start_time: float | None = None):
         """Fold the deferred loss-metric sums into ``_metrics`` before the base trainer averages them."""
-        self._drain_loss_metrics()
-        super().log(logs, start_time)
+        totals = self._drain_loss_metrics(include_counts=bool(getattr(getattr(self, "state", None), "global_step", 0)))
+        super().log(logs, start_time, token_totals=totals)
 
-    def _drain_loss_metrics(self):
+    def _drain_loss_metrics(self, *, include_counts=False):
         """COLLECTIVE outside PP. A window with no loss forward anywhere emits nothing rather than a 0.0 accuracy. PP
         records nothing here, so it skips the flush, as does a subclass with :attr:`RECORDS_LOSS_METRICS` off."""
         if self._pp_runner is not None or not self.RECORDS_LOSS_METRICS:
             return
         mode = "train" if self.model.training else "eval"
-        world = self._loss_metrics[mode].flush()
+        metrics = self._loss_metrics[mode]
+        # These counters use the same world SUM as SFT loss statistics.
+        # Keep data-parallel de-duplication in the trainer's token drain.
+        if include_counts:
+            accum = getattr(self, "_local_unmasked_token_accum", None)
+            metrics.sum("_sft_inputs", self._unsummed_input_tokens)
+            metrics.sum("_sft_outputs", 0 if accum is None else accum)
+            metrics.sum("_sft_flos", self.current_flos)
+        world = metrics.flush()
+        totals = None
+        if include_counts:
+            totals = world.pop("_sft_inputs"), world.pop("_sft_outputs"), world.pop("_sft_flos")
         if not world:
-            return
+            return totals
         # Every rank records its whole batch, which the ranks of a TP/ETP/CP group share.
         attended = int(world.pop("attended_tokens")) // self.parallelism_config.non_dp_replication_factor
         self._total_train_tokens += attended
         self._metrics[mode]["num_attended_tokens_seen"] = [self._total_train_tokens]
         for key, value in world.items():
             self._metrics[mode][key].append(value)
+        return totals
 
     @cached_property
     def _forward_accepts_skip_logits(self) -> bool:

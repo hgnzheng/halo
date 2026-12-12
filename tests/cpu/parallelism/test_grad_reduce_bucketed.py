@@ -86,6 +86,38 @@ def test_multi_tensor_chunk_is_flattened_and_scattered_back(one_rank_group):
     torch.testing.assert_close(torch.cat([g.reshape(-1) for g in grads]), pending.flat)
 
 
+@pytest.mark.parametrize("enabled", ["0", "1"])
+def test_scatter_writeback_preserves_strided_storage_and_empty_grads(monkeypatch, enabled):
+    monkeypatch.setenv("HALO_OPT_FOREACH_GRAD_COPY", enabled)
+    calls = []
+    foreach_copy = torch._foreach_copy_
+
+    def track_copy(grads, views):
+        calls.append(len(grads))
+        return foreach_copy(grads, views)
+
+    class Work:
+        def wait(self):
+            return True
+
+    def reduce(buffer, *, op, group, async_op):
+        assert op is dist.ReduceOp.SUM and group is None and async_op
+        buffer.mul_(2)
+        return Work()
+
+    monkeypatch.setattr(torch, "_foreach_copy_", track_copy)
+    monkeypatch.setattr(dist, "all_reduce", reduce)
+    base = torch.arange(15, dtype=torch.bfloat16).view(3, 5)
+    grads = [base.t(), torch.empty(0, dtype=base.dtype), torch.full((2, 3), 6, dtype=base.dtype)]
+    pointers = [g.data_ptr() for g in grads]
+    expected = [g.float().mul(2).div(3).to(g.dtype) for g in grads]
+    reduce_grads_bucketed(grads, divisor=3, fp32=True)
+    assert calls == ([3] if enabled == "1" else [])
+    assert [g.data_ptr() for g in grads] == pointers
+    for grad, want in zip(grads, expected, strict=True):
+        torch.testing.assert_close(grad, want, rtol=0, atol=0)
+
+
 def test_non_contiguous_lone_grad_still_takes_the_flat_path(one_rank_group):
     base = torch.randn(8, 8, dtype=torch.bfloat16)
     grad = base.t()  # A non-contiguous view cannot be reduced in place through a flat view.

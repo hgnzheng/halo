@@ -9,15 +9,17 @@ import torch.distributed as dist
 import torch.nn as nn
 from torch.distributed.tensor import DTensor
 
+from halo.distributed.expert_parallel.config import bucket_ep_replicated_sync_enabled
 from halo.distributed.fsdp import (
     complete_fsdp2_post_backward,
     fsdp2_modules,
     fsdp2_param_groups,
     reject_unfinished_fsdp2_backward,
 )
-from halo.distributed.grad_reduce import agree_grad_presence, reduce_grads_bucketed
+from halo.distributed.grad_reduce import agree_grad_presence, build_replica_grad_buckets, reduce_grads_bucketed
 from halo.distributed.mesh import MeshDim, mesh_dim_names, tp_group
 from halo.distributed.tensor_parallel.plain_params import hand_sliced_suffixes, per_head_norm_param_names
+from halo.env import env_flag
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.parallelism.ep_layers import require_ep_config
 from halo.trainers.parallelism.grad_clipping import is_clipping_enabled
@@ -156,6 +158,77 @@ class GradientSyncMixin:
         grads = [p.grad for p in agree_grad_presence(params)]
         reduce_grads_bucketed(grads, op=dist.ReduceOp.AVG, fp32=self.parallelism_config.fp32_grad_reduce)
 
+    def _sync_bucketed_ep_replicated_grads(self, ep_cfg) -> None:
+        """Bucketed DP-average of single-group EP router and replicated submodule gradients when per-param backward
+        hooks were deferred by :func:`bucket_ep_replicated_sync_enabled`."""
+        if not bucket_ep_replicated_sync_enabled(ep_cfg):
+            return
+        ep_layers_fn = getattr(self, "_ep_layers", None)
+        if ep_layers_fn is None:
+            return
+        cache = getattr(self, "_ep_replicated_params_cache", None)
+        model_id = id(self._top_level_model())
+        if cache is None or cache[0] != model_id:
+            seen: set[int] = set()
+            params: list[nn.Parameter] = []
+            for layer in ep_layers_fn():
+                for _name, p in layer._dp_averaged_named_params():
+                    if p.requires_grad and id(p) not in seen:
+                        seen.add(id(p))
+                        params.append(p)
+            buckets = ()
+            if (
+                env_flag("HALO_OPT_HF_FLAT_REPLICA_GRADS")
+                and env_flag("HALO_OPT_FOREACH_GRAD_COPY", True)
+                and ep_cfg.ep_size == ep_cfg.stage_world_size == 8
+            ):
+                buckets = build_replica_grad_buckets(params, fp32=ep_cfg.fp32_grad_reduce)
+            cache = (model_id, params, buckets)
+            self._ep_replicated_params_cache = cache
+        params = cache[1]
+        if not params:
+            return
+        group = ep_cfg.dp_scope_group
+        if cache[2]:
+            for bucket in cache[2]:
+                bucket.average(group, ep_cfg.stage_world_size)
+            return
+        present = agree_grad_presence(params, group)
+        grads = [p.grad for p in present if p.grad is not None]
+        if grads:
+            reduce_grads_bucketed(
+                grads,
+                op=dist.ReduceOp.SUM,
+                divisor=ep_cfg.stage_world_size,
+                group=group,
+                fp32=ep_cfg.fp32_grad_reduce,
+            )
+
+    def _try_defer_expert_grad_sweep(self, optimizer) -> int:
+        """When single-group expert division ``1 / divisor`` (power-of-two exact exponent shift in bf16) can be
+        folded into ``optimizer`` (``AdamWBF16``), claim the step without launching a separate full-pass ``div_``
+        sweep over expert grads and return ``divisor``; otherwise return ``1`` so the caller runs the sweep."""
+        ep_cfg = self._ep_config
+        if (
+            ep_cfg is None
+            or not ep_cfg.runs_post_backward_sweep
+            or ep_cfg.sweep_reduces_across_replicas
+            or optimizer is None
+            or not hasattr(optimizer, "defer_expert_grad_divisor")
+        ):
+            return 1
+        expert_divisor = ep_cfg.stage_world_size // ep_cfg.expert_tp_size
+        if expert_divisor <= 1 or (expert_divisor & (expert_divisor - 1)) != 0:
+            return 1
+        if not claim_optimizer_step(self, "_deferred_sweep_last_step"):
+            raise RuntimeError(
+                f"_run_deferred_grad_sweep ran twice at global_step={self.state.global_step}: the expert "
+                f"SUM/world_size leg is not idempotent — a second pass halves every expert gradient."
+            )
+        GradientSyncMixin._sync_bucketed_ep_replicated_grads(self, ep_cfg)
+        optimizer.defer_expert_grad_divisor(self._get_sharded_expert_param_ids(), expert_divisor)
+        return expert_divisor
+
     def _run_deferred_grad_sweep(self) -> None:
         """COLLECTIVE, once per optimizer step. Deferred because in-backward hooks would race the EP group's DeepEP
         combine, re-fire per microbatch (PP), or re-fire per nested backward of a reentrant recompute, which the expert
@@ -169,20 +242,35 @@ class GradientSyncMixin:
                 f"_run_deferred_grad_sweep ran twice at global_step={self.state.global_step}: the expert "
                 f"SUM/world_size leg is not idempotent — a second pass halves every expert gradient."
             )
-        expert_params, world_params, replica_params = self._classify_deferred_params(ep_cfg)
-        replica_group = ep_cfg.expert_replica_group  # None ⇔ one EP group per rank block (R==1)
         # ETP partners slice one expert and share a batch, so the DP divisor drops the ETP factor.
         expert_divisor = ep_cfg.stage_world_size // ep_cfg.expert_tp_size
-        fp32 = ep_cfg.fp32_grad_reduce
-
         if not ep_cfg.sweep_reduces_across_replicas:
+            GradientSyncMixin._sync_bucketed_ep_replicated_grads(self, ep_cfg)
             # One EP group, its router averaged by the in-backward hook: the combine already summed every rank's
             # tokens, so the experts take only the divide, with no collective. Per-tensor div_, whose CUDA kernel
             # multiplies by the reciprocal unlike _foreach_div_'s true divide, is the rounding single-group expert
-            # grads train with.
-            for grad in (param.grad for param in expert_params if param.grad is not None):
-                grad.div_(expert_divisor)
+            # grads train with. Skip full-model DTensor classification (which wraps every FSDP param.data).
+            expert_ids = self._get_sharded_expert_param_ids()
+            grads = [
+                param.grad
+                for param in self._top_level_model().parameters()
+                if param.requires_grad and id(param) in expert_ids and param.grad is not None
+            ]
+            if (
+                env_flag("HALO_OPT_FOREACH_EXPERT_DIV", False)
+                and expert_divisor > 0
+                and (expert_divisor & (expert_divisor - 1)) == 0
+            ):
+                if grads:
+                    torch._foreach_mul_(grads, 1.0 / expert_divisor)
+            else:
+                for grad in grads:
+                    grad.div_(expert_divisor)
             return
+
+        expert_params, world_params, replica_params = self._classify_deferred_params(ep_cfg)
+        replica_group = ep_cfg.expert_replica_group  # None ⇔ one EP group per rank block (R==1)
+        fp32 = ep_cfg.fp32_grad_reduce
 
         if replica_group is not None:
             expert_grads = [p.grad for p in agree_grad_presence(expert_params, replica_group)]
@@ -223,18 +311,26 @@ class GradientSyncMixin:
                 continue
             if id(param) in expert_ids:
                 expert_params.append(param)
-            elif id(param) in ep_ids or not isinstance(param.data, DTensor):
-                world_params.append(param)
-            elif ep_cfg.is_deferred_dp:
-                # Valid only when sharded over the EP group (1D mesh); any other mesh averages different slices.
-                mesh = param.data.device_mesh
-                if mesh.ndim != 1 or mesh.size() != ep_cfg.ep_group_size:
-                    raise RuntimeError(
-                        f"Deferred cross-replica DP sync expects FSDP sharding over the EP group "
-                        f"(1D mesh of {ep_cfg.ep_group_size}), got a {tuple(mesh.shape)} mesh for "
-                        f"'{name}'. This topology must not set is_deferred_dp."
+            else:
+                dtensor = (
+                    param
+                    if isinstance(param, DTensor)
+                    else (
+                        param.data if not isinstance(param, torch.Tensor) and isinstance(param.data, DTensor) else None
                     )
-                replica_params.append(param)
+                )
+                if id(param) in ep_ids or dtensor is None:
+                    world_params.append(param)
+                elif ep_cfg.is_deferred_dp:
+                    # Valid only when sharded over the EP group (1D mesh); any other mesh averages different slices.
+                    mesh = dtensor.device_mesh
+                    if mesh.ndim != 1 or mesh.size() != ep_cfg.ep_group_size:
+                        raise RuntimeError(
+                            f"Deferred cross-replica DP sync expects FSDP sharding over the EP group "
+                            f"(1D mesh of {ep_cfg.ep_group_size}), got a {tuple(mesh.shape)} mesh for "
+                            f"'{name}'. This topology must not set is_deferred_dp."
+                        )
+                    replica_params.append(param)
         return expert_params, world_params, replica_params
 
     def _non_expert_params(self, params) -> list[nn.Parameter]:

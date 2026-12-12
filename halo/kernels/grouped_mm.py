@@ -5,12 +5,31 @@ import torch
 import torch.nn.functional as F
 from torch.autograd import Function
 
+from halo.runtime.device_caps import capability
+
 # torch's grouped GEMM reads every operand's trailing stride as a multiple of this; a rank or width below it is refused
 # with a stride error at the first matmul, not at construction.
 GROUPED_MM_STRIDE_ALIGNMENT_BYTES = 16
 # torch's bf16 grouped GEMM (GroupMM.cu, SM 9.x and 10.x) takes a small CUTLASS tile where the rows per group (for the
 # weight gradient, the weight's input width) or the output width is at most this, else a large one: two per layout.
 GROUPED_MM_SMALL_TILE_DIM = 128
+
+
+def grouped_product(mat_a, mat_b, *, offs):
+    """Use dense BF16 products on SM120, outside the SM9x/10x grouped kernel contract."""
+    if mat_a.is_cuda and offs is not None and capability(mat_a.device) == (12, 0):
+        return segmented_product(mat_a, mat_b, offs)
+    return F.grouped_mm(mat_a, mat_b, offs=offs)
+
+
+def segmented_product(mat_a, mat_b, offs):
+    # The local fallback trades one count readback for dense cuBLAS coverage.
+    ends = offs.tolist()
+    spans = list(zip([0, *ends[:-1]], ends, strict=True))
+    with torch.autocast(mat_a.device.type, enabled=False):
+        if mat_b.ndim == 3:
+            return torch.cat([mat_a[a:b] @ bank for (a, b), bank in zip(spans, mat_b.unbind(), strict=True)])
+        return torch.stack([mat_a[:, a:b] @ mat_b[a:b] for a, b in spans])
 
 
 def grouped_mm_grads(mat_a, mat_b, grad_output, offs, needs_a: bool, needs_b: bool):
@@ -22,8 +41,8 @@ def grouped_mm_grads(mat_a, mat_b, grad_output, offs, needs_a: bool, needs_b: bo
             grad_output = torch.empty(grad_output.shape, dtype=grad_output.dtype, device=grad_output.device)
         else:
             grad_output = grad_output.contiguous()
-    grad_a = F.grouped_mm(grad_output, mat_b.transpose(-2, -1), offs=offs) if needs_a else None
-    grad_b = F.grouped_mm(mat_a.transpose(-2, -1), grad_output, offs=offs) if needs_b else None
+    grad_a = grouped_product(grad_output, mat_b.transpose(-2, -1), offs=offs) if needs_a else None
+    grad_b = grouped_product(mat_a.transpose(-2, -1), grad_output, offs=offs) if needs_b else None
     return grad_a, grad_b
 
 
@@ -36,7 +55,7 @@ class _GroupedMMFunction(Function):
         if offs is not None:
             offs = offs.to(torch.int32)
         ctx.save_for_backward(mat_a, mat_b, offs)
-        return F.grouped_mm(mat_a, mat_b, offs=offs)
+        return grouped_product(mat_a, mat_b, offs=offs)
 
     @staticmethod
     def backward(ctx, grad_output):

@@ -8,7 +8,7 @@ from typing import NamedTuple
 import torch
 import torch.distributed as dist
 
-from halo.env import env_positive_int
+from halo.env import env_flag, env_positive_int
 from halo.runtime.collectives import collective_device
 
 # Flat-buffer cap for bucketed reduction: bounds the transient cat allocation while keeping collectives few.
@@ -121,6 +121,16 @@ def _launch_flat_chunk(
     bucket cap) reduces in its own storage, since ``torch.cat`` would cost two full copies."""
     if len(bucket) == 1 and bucket[0].is_contiguous():
         flat, scatter = bucket[0].view(-1), False
+    elif (
+        fp32 and len(bucket) > 1 and bucket[0].dtype == torch.bfloat16
+        and env_flag("HALO_OPT_FOREACH_GRAD_COPY", True) and all(g.is_contiguous() for g in bucket)
+    ):
+        # Cast directly into the wire buffer and round once on scatter. Never
+        # materialize a second BF16 flat buffer for the replicated gradients.
+        sizes = [g.numel() for g in bucket]
+        flat = bucket[0].new_empty(sum(sizes), dtype=torch.float32)
+        torch._foreach_copy_(list(flat.split(sizes)), [g.view(-1) for g in bucket])
+        scatter = True
     else:
         flat, scatter = torch.cat([g.reshape(-1) for g in bucket]), True
     buf = flat.float() if fp32 and flat.dtype != torch.float32 else flat
@@ -132,6 +142,12 @@ def _finish_flat_chunk(pending: _PendingChunk, *, divisor: float | None) -> None
     pending.work.wait()
     _scale_and_write_back(pending.buf, pending.flat, divisor)
     if not pending.scatter:
+        return
+    if env_flag("HALO_OPT_FOREACH_GRAD_COPY", True):
+        flat_views = pending.flat.split([grad.numel() for grad in pending.bucket])
+        torch._foreach_copy_(
+            pending.bucket, [view.view_as(grad) for view, grad in zip(flat_views, pending.bucket, strict=True)]
+        )
         return
     offset = 0
     for g in pending.bucket:
@@ -179,3 +195,87 @@ def reduce_grads_bucketed(
                 _finish_flat_chunk(inflight.pop(0), divisor=divisor)
         for pending in inflight:
             _finish_flat_chunk(pending, divisor=divisor)
+
+
+class ReplicaGradBucket(NamedTuple):
+    """A fixed list of replicas sharing a reduction dtype. Only layout metadata survives the step."""
+
+    params: list[torch.nn.Parameter]
+    sizes: list[int]
+    dtype: torch.dtype
+    copy_groups: tuple[slice, ...]
+
+    @torch.no_grad()
+    def average(self, group, divisor):
+        """COLLECTIVE. Append presence bits to the SUM so globally unused parameters keep grad=None."""
+        grads = [p.grad for p in self.params]
+        full = all(g is not None for g in grads)
+        buf = self.params[0].new_empty(sum(self.sizes) + len(grads), dtype=self.dtype)
+        values, present = buf[: -len(grads)], buf[-len(grads) :]
+        views = values.split(self.sizes)
+        if full:
+            present.fill_(1)
+            shaped = [v.view_as(g) for v, g in zip(views, grads, strict=True)]
+            for span in self.copy_groups:
+                torch._foreach_copy_(shaped[span], grads[span])
+        else:
+            present.copy_(present.new_tensor([g is not None for g in grads]))
+            for v, g in zip(views, grads, strict=True):
+                if g is None:
+                    v.zero_()
+                else:
+                    v.view_as(g).copy_(g)
+
+        dist.all_reduce(buf, op=dist.ReduceOp.SUM, group=group)
+        values.div_(divisor)
+        if full:
+            for span in self.copy_groups:
+                torch._foreach_copy_(grads[span], shaped[span])
+            return
+        # Only a locally missing gradient needs a host decision. Never retain
+        # a view of the whole bucket in an optimizer or a parameter.
+        for p, v, count in zip(self.params, views, present.tolist(), strict=True):
+            if count:
+                if p.grad is None:
+                    p.grad = torch.empty_like(p, dtype=getattr(p, "grad_dtype", None) or p.dtype)
+                p.grad.copy_(v.view_as(p))
+
+
+def build_replica_grad_buckets(params, *, fp32):
+    """Bound each reduction by its wire size, including one presence count per replica."""
+    sources = defaultdict(list)
+    for p in params:
+        dtype = getattr(p, "grad_dtype", None) or p.dtype
+        if dtype not in (torch.float32, torch.bfloat16) or p.device != params[0].device:
+            return ()
+        sources[dtype].append(p)
+
+    buckets = []
+    chunk, sizes, spans = [], [], []
+    used = 0
+    for dtype, group in sources.items():
+        wire = torch.float32 if fp32 else dtype
+        capacity = BUCKET_MAX_BYTES // wire.itemsize
+        start = len(chunk)
+        for param in group:
+            size = param.numel() + 1
+            if size > capacity:
+                return ()
+            if used + size > capacity:
+                if len(chunk) > start:
+                    spans.append(slice(start, len(chunk)))
+                buckets.append(ReplicaGradBucket(chunk, sizes, wire, tuple(spans)))
+                chunk, sizes, spans = [], [], []
+                start = used = 0
+            chunk.append(param)
+            sizes.append(param.numel())
+            used += size
+        # Foreach copies must not mix source dtypes, even with the same wire dtype.
+        spans.append(slice(start, len(chunk)))
+        if not fp32:
+            buckets.append(ReplicaGradBucket(chunk, sizes, wire, tuple(spans)))
+            chunk, sizes, spans = [], [], []
+            used = 0
+    if chunk:
+        buckets.append(ReplicaGradBucket(chunk, sizes, torch.float32, tuple(spans)))
+    return tuple(buckets)

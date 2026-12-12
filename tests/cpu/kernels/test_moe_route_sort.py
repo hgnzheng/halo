@@ -9,7 +9,7 @@ from triton.backends.compiler import GPUTarget
 from triton.compiler import ASTSource
 
 from halo.kernels import moe_route_sort
-from halo.kernels.moe_route_sort import sort_routing_by_expert
+from halo.kernels.moe_route_sort import build_routing_sort_plan, sort_routing_by_expert
 from tests.common.repo import probe_findings
 from tests.common.route_sort_reference import CASES
 
@@ -88,10 +88,10 @@ def test_on_cuda_every_sort_is_the_counting_sort(monkeypatch, counts):
     """The torch construction's argsort picks kernels by slot count."""
     calls = []
     for name in ("_counting_sort", "_argsort_routing"):
-        monkeypatch.setattr(moe_route_sort, name, lambda *args, _name=name: calls.append((_name, args[3])))
-    experts, weights = torch.zeros(1, 2, dtype=torch.long), torch.rand(1, 2)
-    sort_routing_by_expert(experts.as_subclass(_ReportsCuda), weights, 2, counts)
-    sort_routing_by_expert(experts, weights, 2, counts)
+        monkeypatch.setattr(moe_route_sort, name, lambda *args, _name=name: calls.append((_name, args[2])))
+    experts = torch.zeros(1, 2, dtype=torch.long)
+    build_routing_sort_plan(experts.as_subclass(_ReportsCuda), 2, counts)
+    build_routing_sort_plan(experts, 2, counts)
     assert calls == [("_counting_sort", counts), ("_argsort_routing", counts)]
 
 
@@ -110,8 +110,12 @@ def test_the_kernels_compile_for_every_target(target, top_k, local_experts):
         (moe_route_sort._scan_kernel, {"E_PAD": e_pad, "CHUNK": max(1, moe_route_sort._SCAN_TILE // e_pad)}),
         (moe_route_sort._place_kernel, {**block, "LANE_BITS": moe_route_sort._LANE_BITS}),
     )
-    pointer_types = {"experts_ptr": "*i64", "weights_ptr": "*fp32", "sorted_token_ptr": "*i64"}
-    pointer_types |= {"sorted_weight_ptr": "*fp32", "sorted_expert_ptr": "*i64", "inv_map_ptr": "*i64"}
+    pointer_types = {
+        "experts_ptr": "*i64",
+        "sorted_token_ptr": "*i64",
+        "sorted_expert_ptr": "*i64",
+        "inv_map_ptr": "*i64",
+    }
     for kernel, constexprs in kernels:
         signature = {
             name: "constexpr"

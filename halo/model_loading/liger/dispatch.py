@@ -4,6 +4,7 @@ since upstream installs both process-wide."""
 
 from __future__ import annotations
 
+import importlib
 import inspect
 import logging
 from collections.abc import Callable
@@ -12,16 +13,20 @@ import torch
 from liger_kernel.transformers.auto_model import MODEL_TYPE_TO_APPLY_LIGER_FN
 from transformers import AutoConfig
 
+from halo.env import env_flag
 from halo.kernels.jit_cache import pin_liger_impls
 from halo.model_loading.liger.applier import LigerApplier, build_liger_appliers
 from halo.model_loading.liger.cross_entropy import patch_loss_utils_cross_entropy
 from halo.model_loading.liger.family_specs import LIGER_FAMILY_SPECS
+from halo.model_loading.liger.qwen3_5_flce import patch_qwen3_5_moe_multimodal_flce
 from halo.model_loading.liger.upstream_outputs import ensure_folded_output_classes
 from halo.models.attention.prefix_lm import has_prefix_lm_attention
+from halo.models.gated_delta_recompute import patch_qwen35_native_rmsnorm
 from halo.models.introspection.config_access import set_config_field_run_scoped, text_config
 from halo.models.introspection.model_classes import is_remote_code_class
 from halo.models.moe.config_fields import has_routed_experts
 from halo.models.moe.family_specs import wraps_experts
+from halo.models.qwen35_trunk_graph import install_trunk_graphs
 from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
@@ -241,6 +246,12 @@ def trl_reapplication_config(model_config, applied: dict) -> dict:
     reapplier = MODEL_TYPE_TO_APPLY_LIGER_FN.get(getattr(model_config, "model_type", None))
     reapplied_flags = set(inspect.signature(reapplier).parameters) - {"model"} if reapplier is not None else set()
     owned = {flag for flag in reapplied_flags if not toolkit.hands_upstream(flag)} | set(toolkit.spec.upstream_off)
+    # Upstream's instance patches override our scoped class methods during Trainer.train().
+    family = getattr(model_config, "model_type", None)
+    if family in ("qwen3_5_moe", "qwen3_5_moe_text") and env_flag("HALO_OPT_HF_QUACK_RMS"):
+        owned.add("rms_norm")
+    if family == "qwen3_5_moe" and env_flag("HALO_OPT_HF_QUACK_CE"):
+        owned.add("fused_linear_cross_entropy")
     return {**applied, **dict.fromkeys(sorted(owned), False)}
 
 
@@ -454,6 +465,28 @@ def apply_liger_kernel(
     requested = frozenset(key for key, value in (liger_kernel_config or {}).items() if value)
     _warn_remote_only_spec_on_native_config(model_type, fallback_type, model_config)
     applied_config = _run_resolved_applier(model_type, user_overrides, fallback_type, requested)
+    qwen_moe = model_type in ("qwen3_5_moe", "qwen3_5_moe_text")
+    if (
+        model_type == "qwen3_5_moe"
+        and applied_config is not None
+        and cp_size == 1
+        and pp_size == 1
+        and tp_size == 1
+        and user_overrides.get("fused_linear_cross_entropy") is not False
+        and not (liger_kernel_config or {}).get("cross_entropy")
+    ):
+        patch_qwen3_5_moe_multimodal_flce()
+    elif qwen_moe and env_flag("HALO_OPT_HF_QUACK_CE"):
+        raise ValueError("Quack CE requires the Qwen3.5 multimodal fused head and TP=CP=PP=1.")
+    rms_enabled = qwen_moe and applied_config is not None and applied_config.get("rms_norm")
+    if qwen_moe and env_flag("HALO_OPT_HF_QUACK_RMS") and not (
+        rms_enabled and env_flag("HALO_OPT_QWEN35_NATIVE_RMSNORM", True)
+    ):
+        raise ValueError("Quack RMSNorm requires rms_norm and HALO_OPT_QWEN35_NATIVE_RMSNORM.")
+    if rms_enabled:
+        patch_qwen35_native_rmsnorm()
+        if needs_ep_layers and cp_size == tp_size == pp_size == 1 and env_flag("HALO_OPT_QWEN35_TRUNK_GRAPHS", True):
+            install_trunk_graphs(importlib.import_module("transformers.models.qwen3_5_moe.modeling_qwen3_5_moe"))
     set_config_field_run_scoped(model_config, LIGER_APPLIED_CONFIG_ATTR, applied_config)
     return applied_config
 

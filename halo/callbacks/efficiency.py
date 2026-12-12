@@ -18,6 +18,7 @@ from halo.kernels.lowp.spec import LOWP_RECIPES
 from halo.model_loading.dtype import resolve_training_dtype
 from halo.models.attention.layout import AttentionLayout
 from halo.models.introspection.context_window import bounded_row_length
+from halo.runtime.host_read import HostRead
 from halo.runtime.ranks import get_global_world_size, is_global_main_process
 
 logger = logging.getLogger(__name__)
@@ -235,6 +236,7 @@ class EfficiencyCallback(transformers.TrainerCallback):
         self._run = _RunState(n_warmup_steps)
         # Read at the next step end or log, when their end mark has passed.
         self._pending_steps: list[_PendingStep] = []
+        self._device_steps = []
         self._parallelism_config = parallelism_config
         self._full_model_params = num_full_model_params
         self._report_mfu_diagnostics = report_mfu_diagnostics
@@ -273,8 +275,29 @@ class EfficiencyCallback(transformers.TrainerCallback):
         if torch.cuda.is_available():
             torch.cuda.reset_peak_memory_stats()
 
+    def on_pre_optimizer_step(self, args, state, control, **kwargs):
+        source = self._attention_source() if self._attention_source is not None else None
+        stage = getattr(source, "stage_step_work", None)
+        if stage is not None:
+            stage()
+
     def on_step_end(self, args, state, control, **kwargs):
         step_end = mark_boundary()
+        source = self._attention_source() if self._attention_source is not None else None
+        values = getattr(source, "_device_step_work", None)
+        if isinstance(values, torch.Tensor):
+            source._device_step_work = None
+            warm = self._is_warmup_step(state)
+            if not warm:
+                self._record_memory()
+            self._device_steps.append((state, self._run.step_start, step_end, warm, values))
+            self._run.step_start = step_end
+            if (control.should_log or control.should_save or control.should_evaluate or control.should_training_stop
+                    or state.global_step >= state.max_steps or len(self._device_steps) >= 32):
+                self._record_pending_steps()
+            return
+        if self._device_steps:
+            self._record_pending_steps()
         # Before the warmup gate, so a warmup step's work never leaks into the first measured one.
         work = self._drain_step_work()
         if not self._is_warmup_step(state):
@@ -407,6 +430,9 @@ class EfficiencyCallback(transformers.TrainerCallback):
         if source is None:
             return _StepWork(None, 0.0)
         flops, documents, data_wait = source.drain_step_work()
+        return self._step_work(flops, documents, data_wait)
+
+    def _step_work(self, flops, documents, data_wait):
         if documents <= 0 or self.flops_model is None:
             return _StepWork(None, data_wait)
         parallelism = self._parallelism_config
@@ -419,7 +445,21 @@ class EfficiencyCallback(transformers.TrainerCallback):
         ``global_start_step+1``."""
         return state.global_step <= self._run.global_start_step + self._run.n_warmup_steps
 
+    def on_train_end(self, args, state, control, **kwargs):
+        self._record_pending_steps()
+
     def _record_pending_steps(self) -> None:
+        if self._device_steps:
+            # Keep every original time mark. Pad only missing attention columns.
+            rows = [row if row.numel() == 4 else torch.nn.functional.pad(row, (0, 2)) for *_, row in self._device_steps]
+            totals = HostRead(torch.stack(rows)).tolist()
+            for (state, start, end, warm, _), (tokens, wait, flops, docs) in zip(self._device_steps, totals, strict=True):
+                state.num_input_tokens_seen += int(tokens)
+                if not warm:
+                    work = self._step_work(flops, docs, wait / get_global_world_size())
+                    self._pending_steps.append(_PendingStep(start, end, *self._step_tokens(state), *work))
+                self._run.step_start_tokens_seen = state.num_input_tokens_seen
+            self._device_steps.clear()
         for step in self._pending_steps:
             self._record_step(step)
         self._pending_steps.clear()

@@ -8,6 +8,7 @@ import json
 import logging
 from collections.abc import Sequence
 from functools import partial
+from typing import NamedTuple
 
 import torch
 import torch.distributed as dist
@@ -27,6 +28,7 @@ from halo.models.moe.balancing import resolve_expert_load_weights
 from halo.models.moe.router_logits import ROUTER_LOGITS_KEY, DeclaredRouter, declared_routers, router_logits_forced_off
 from halo.runtime.collectives import combine_across_ranks
 from halo.runtime.consensus import rank_max
+from halo.runtime.host_read import HostRead
 from halo.runtime.ranks import get_global_world_size, has_process_group, is_global_main_process
 
 logger = logging.getLogger(__name__)
@@ -35,10 +37,27 @@ logger = logging.getLogger(__name__)
 RUN_COUNTS_FORMAT = 1
 
 
-def compute_moe_load_metrics(
+class _LoadSummary(NamedTuple):
+    values: HostRead
+    layers: int
+
+    def metrics(self) -> dict[str, float]:
+        maximum, minimum, cv, dead, first, last = self.values.tolist()
+        return {
+            "moe/load_max": maximum,
+            "moe/load_min": minimum,
+            "moe/load_cv": cv,
+            "moe/dead_frac": dead,
+            "moe/load_max_first": first,
+            "moe/load_max_last": last,
+            "moe/num_layers": float(self.layers),
+        }
+
+
+def stage_moe_load_metrics(
     counts: torch.Tensor,
     exclude_last_slot: bool = False,
-) -> dict[str, float]:
+) -> _LoadSummary:
     """Summarize ``[num_layers, num_experts]`` token totals, already all-reduced if distributed; ``exclude_last_slot``
     drops a router's trailing discard slot (Zaya)."""
     if exclude_last_slot and counts.shape[-1] > 1:
@@ -57,8 +76,7 @@ def compute_moe_load_metrics(
     per_layer_cv = per_layer_std / per_layer_mean.clamp(min=1e-9)
     per_layer_dead = (counts == 0).float().mean(dim=-1)
 
-    # One device-to-host sync for all six scalars.
-    load_max, load_min, load_cv, dead_frac, load_max_first, load_max_last = torch.stack(
+    values = torch.stack(
         (
             per_layer_max.mean(),
             per_layer_min.mean(),
@@ -67,17 +85,12 @@ def compute_moe_load_metrics(
             per_layer_max[0],
             per_layer_max[-1],
         )
-    ).tolist()
+    )
+    return _LoadSummary(HostRead(values), counts.shape[0])
 
-    return {
-        "moe/load_max": load_max,
-        "moe/load_min": load_min,
-        "moe/load_cv": load_cv,
-        "moe/dead_frac": dead_frac,
-        "moe/load_max_first": load_max_first,
-        "moe/load_max_last": load_max_last,
-        "moe/num_layers": float(counts.shape[0]),
-    }
+
+def compute_moe_load_metrics(counts: torch.Tensor, exclude_last_slot: bool = False) -> dict[str, float]:
+    return stage_moe_load_metrics(counts, exclude_last_slot).metrics()
 
 
 def _extract_router_logits(output) -> tuple[torch.Tensor, ...] | None:
@@ -172,9 +185,9 @@ class MoELoadMetricsBase(TrainerCallback):
         self.top_k = top_k
         self.reduce_group: dist.ProcessGroup | None = None
         self._first_log = True
-        self._pending: dict[str, float] = {}
+        self._pending: dict[str, float] | _LoadSummary = {}
         # This rank's routed slots per layer since the first counted step, and the record a resume carried.
-        self._run_counts: list[torch.Tensor | None] = []
+        self._run_counts: list[torch.Tensor | None] | torch.Tensor = []
         self._first_counted_step: int | None = None
         self._resumed: dict | None = None
         # Each counted layer's calls per forward where a looped model calls one more than once, else None.
@@ -189,23 +202,34 @@ class MoELoadMetricsBase(TrainerCallback):
 
     def on_log(self, args, state, control, logs=None, **kwargs):
         if logs is not None and self._pending:
-            logs.update(self._pending)
+            logs.update(self._pending.metrics() if isinstance(self._pending, _LoadSummary) else self._pending)
             self._pending = {}
 
-    def _count_step(self, global_step: int, per_layer: Sequence[torch.Tensor | None]) -> None:
+    def _count_step(self, global_step: int, per_layer: Sequence[torch.Tensor | None] | torch.Tensor) -> None:
         """Add a step's counts into the running totals. Local and int64: a step adds no collective, and a long run's
         totals stay exact."""
         if self._first_counted_step is None:
             self._first_counted_step = int(global_step)
-        if len(self._run_counts) < len(per_layer):
-            self._run_counts.extend([None] * (len(per_layer) - len(self._run_counts)))
+        totals = self._run_counts
+        if isinstance(per_layer, torch.Tensor):
+            if len(totals) == 0:
+                self._run_counts = per_layer.detach().round().long()
+                return
+            if isinstance(totals, torch.Tensor) and totals.shape == per_layer.shape:
+                totals.add_(per_layer.detach().round().long())
+                return
+        if isinstance(totals, torch.Tensor):
+            totals = list(totals.unbind(0))
+            self._run_counts = totals
+        if len(totals) < len(per_layer):
+            totals.extend([None] * (len(per_layer) - len(totals)))
         for position, counts in enumerate(per_layer):
             if counts is None:
                 continue
             # Integer-valued: a tree-packed row's token weights are example counts.
             counts = counts.detach().round().to(torch.int64)
-            total = self._run_counts[position]
-            self._run_counts[position] = counts if total is None else total.add_(counts)
+            total = totals[position]
+            totals[position] = counts if total is None else total.add_(counts)
 
     def _leads_reduce_group(self) -> bool:
         if not has_process_group():
@@ -291,9 +315,11 @@ class MoEMetricsCallback(MoELoadMetricsBase):
         if model is None:
             return
         cfg = getattr(model, "config", None)
+        self._wiring_declined = False
         if cfg is None:
             if is_global_main_process():
                 logger.warning("MoEMetricsCallback: model has no config; skipping wiring.")
+            self._wiring_declined = True
             return
         if router_logits_forced_off(cfg):
             # Re-enabling here would undo the balancing strategy's decision to leave it off.
@@ -303,6 +329,7 @@ class MoEMetricsCallback(MoELoadMetricsBase):
                     "strategy for this model; skipping wiring (no moe/* metrics from this callback). "
                     "Use moe_balancing=bias_update for load metrics via BalancingBiasCallback."
                 )
+            self._wiring_declined = True
             return
         if not get_config_field(cfg, "output_router_logits", False):
             if not self.enable_router_logits:
@@ -314,6 +341,7 @@ class MoEMetricsCallback(MoELoadMetricsBase):
                         "loss into the total loss). Set output_router_logits=true in model_init_kwargs "
                         "to opt in, or moe_balancing=aux_loss/bias_update for balancing plus metrics."
                     )
+                self._wiring_declined = True
                 return
             set_config_field_run_scoped(cfg, "output_router_logits", True)
 
@@ -340,6 +368,8 @@ class MoEMetricsCallback(MoELoadMetricsBase):
 
     @torch.no_grad()
     def on_step_end(self, args, state, control, **kwargs):
+        if getattr(self, "_wiring_declined", False):
+            return
         counters = self._counters
         self._count_step(state.global_step, counters)
         # The gate reads rank-uniform trainer state, so no rank can skip the collective below.

@@ -74,8 +74,8 @@ from tests.common.adamw_bf16_reference import first_step_eager_mismatches
 print({_FIRST_STEP_MARKER!r} + "|".join(first_step_eager_mismatches()))
 """
 _TARGETS = tuple(GPUTarget("cuda", arch, 32) for arch in (90, 100, 103))
-# Hopper, the two Blackwell capabilities the multi-tensor launch is gated to, and two Blackwell ones outside it.
-_CAPABILITIES = ((9, 0), (10, 0), (10, 3), (11, 0), (12, 0))
+# Ampere (outside), Hopper and Blackwell capabilities the multi-tensor launch is gated to, and two outside it.
+_CAPABILITIES = ((8, 0), (9, 0), (10, 0), (10, 3), (11, 0), (12, 0))
 _LAYOUT_DEF = re.compile(r"^(#\w+) = (#ttg\.\w+<.*>)$", re.M)
 _TENSOR_OP = re.compile(r"^\s*(?:(%[\w.]+) = )?(\w+\.\w+)\b(.*)$")
 _SSA_NAME = re.compile(r"%[\w.]+")
@@ -342,9 +342,9 @@ def test_fused_update_carries_its_param_step_scalars_and_seed():
 
 
 @pytest.mark.parametrize("major_minor", _CAPABILITIES, ids=lambda c: f"sm{c[0]}{c[1]}")
-def test_only_sm100_and_sm103_launch_many_tensors_at_once(capability, major_minor):
+def test_only_sm90_sm100_and_sm103_launch_many_tensors_at_once(capability, major_minor):
     capability(major_minor)
-    expected = _MAX_TENSORS_PER_LAUNCH if major_minor in {(10, 0), (10, 3)} else 1
+    expected = _MAX_TENSORS_PER_LAUNCH if major_minor in {(9, 0), (10, 0), (10, 3), (12, 0)} else 1
     assert _tensors_per_launch(torch.device("cuda", 0)) == expected
 
 
@@ -352,10 +352,11 @@ def test_only_sm100_and_sm103_launch_many_tensors_at_once(capability, major_mino
     ("parameter", "major_minor", "named_step"),
     [
         (_CudaParameter, (10, 3), f"(SR, fused Triton step, up to {_MAX_TENSORS_PER_LAUNCH} per launch)"),
-        (_CudaParameter, (9, 0), "(SR, fused Triton step, up to 1 per launch)"),
+        (_CudaParameter, (9, 0), f"(SR, fused Triton step, up to {_MAX_TENSORS_PER_LAUNCH} per launch)"),
+        (_CudaParameter, (8, 0), "(SR, fused Triton step, up to 1 per launch)"),
         (nn.Parameter, (10, 3), "(SR, eager step)"),
     ],
-    ids=["sm103", "sm90", "off_cuda"],
+    ids=["sm103", "sm90", "sm80", "off_cuda"],
 )
 def test_the_build_line_names_the_step_the_bf16_params_take(capability, caplog, parameter, major_minor, named_step):
     """The launch width moves step time between GPUs."""
@@ -371,7 +372,42 @@ def test_the_build_line_names_the_step_the_bf16_params_take(capability, caplog, 
     assert named_step in line, line
 
 
-@pytest.mark.parametrize("major_minor", [(10, 0), (9, 0)], ids=["sm100", "sm90"])
+def test_ep8_step_partitions_scales_and_dtypes(monkeypatch, capability):
+    """Each expert gets clip/8, each already-averaged replica gets clip, and unused weights stay untouched."""
+    capability((9, 0))
+    banks = [_CudaParameter(torch.zeros(32)) for _ in range(80)]
+    routers = [_CudaParameter(torch.zeros(32)) for _ in range(40)]
+    replicas = [_CudaParameter(torch.zeros(32, dtype=torch.bfloat16)) for _ in range(160)]
+    unused = _CudaParameter(torch.zeros(32))
+    params = banks + routers + replicas
+    opt = AdamWBF16([(f"w{i}", p) for i, p in enumerate([*params, unused])])
+    expert_ids = set(map(id, banks))
+    launches = []
+
+    def launch(updates, index, hp, programs, scale, skip, table_size):
+        assert table_size == 256 and len({u.group_key for u in updates}) == 1
+        assert all(u.tensors[1].data_ptr() == u.param.grad.data_ptr() for u in updates)
+        launches.append(([id(u.param) for u in updates], scale.item()))
+
+    monkeypatch.setattr(adamw_bf16, "_launch_fused", launch)
+    monkeypatch.setattr(torch.Tensor, "pin_memory", lambda self: self)
+    for step in (1, 2):
+        launches.clear()
+        for p in params:
+            if id(p) in expert_ids:
+                p.grad_dtype = torch.bfloat16
+            p.grad = torch.full_like(p, step, dtype=getattr(p, "grad_dtype", None) or p.dtype)
+        opt.defer_grad_scale(torch.tensor(0.5))
+        opt.defer_expert_grad_divisor(expert_ids, 8)
+        opt.step()
+        assert launches == [
+            (list(map(id, group)), scale) for group, scale in ((banks, 0.0625), (routers, 0.5), (replicas, 0.5))
+        ]
+        assert all(opt.state[p]["step"] == step for p in [*params, unused])
+        assert unused.grad is None and unused._version == 0
+
+
+@pytest.mark.parametrize("major_minor", [(10, 0), (9, 0), (8, 0)], ids=["sm100", "sm90", "sm80"])
 def test_step_launches_full_chunks_from_each_steps_tensors(monkeypatch, capability, major_minor):
     """Grads reallocated between steps (an FSDP2 reshard) are addressed where they now live."""
     capability(major_minor)
@@ -407,13 +443,13 @@ def test_step_launches_full_chunks_from_each_steps_tensors(monkeypatch, capabili
 
         aligned = [id(p) for p, n in zip(params, sizes, strict=True) if n == 32]
         odd = [id(p) for p, n in zip(params, sizes, strict=True) if n == 33]
-        if major_minor == (10, 0):
+        if major_minor in {(9, 0), (10, 0)}:
             cap = _MAX_TENSORS_PER_LAUNCH
             expected = [aligned[:cap], aligned[cap : 2 * cap], odd]
         else:
             expected = [[id(p)] for p, n in zip(params, sizes, strict=True) if n]
         assert [[id(update.param) for update in updates] for updates, _, _, _ in launches] == expected, step
-        width = _MAX_TENSORS_PER_LAUNCH if major_minor == (10, 0) else 1
+        width = _MAX_TENSORS_PER_LAUNCH if major_minor in {(9, 0), (10, 0)} else 1
         assert {table_size for *_, table_size in launches} == {width}, "every launch searches the device's full table"
         assert all(
             launched is None if scale is None else torch.equal(launched, scale) for _, _, launched, _ in launches
@@ -524,7 +560,17 @@ def test_compiled_kernel_matches_a_lone_tensor_launch(grad_dtype, has_scale, div
         "grad_scale_ptr": scale_ptr,
         "skip_ptr": "*i1",
         **dict.fromkeys(
-            ("HAS_GRAD_SCALE", "HAS_SKIP", *specialization, "TABLE_SIZE", "BLOCKS_PER_PROGRAM", "BLOCK_SIZE"),
+            (
+                "HAS_GRAD_SCALE",
+                "HAS_SKIP",
+                *specialization,
+                "TABLE_SIZE",
+                "BLOCKS_PER_PROGRAM",
+                "BLOCK_SIZE",
+                "IS_FP32",
+                "STREAM_FP32",
+                "WRITE_SHADOW",
+            ),
             "constexpr",
         ),
     }
@@ -541,6 +587,9 @@ def test_compiled_kernel_matches_a_lone_tensor_launch(grad_dtype, has_scale, div
             else 1,
             "BLOCKS_PER_PROGRAM": _BLOCKS_PER_PROGRAM,
             "BLOCK_SIZE": SR_BLOCK_SIZE,
+            "IS_FP32": False,
+            "STREAM_FP32": False,
+            "WRITE_SHADOW": False,
             **specialization,
         },
         (*(f"{role}_base" for role in roles), "index_table", "hparam_table", "grad_scale_ptr"),

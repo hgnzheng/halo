@@ -96,7 +96,7 @@ def test_the_locked_fla_kernels_pass_the_install_checks():
 
 
 def test_the_knob_installs_the_launch_and_off_leaves_fla_alone(fake_l2norm, monkeypatch):
-    monkeypatch.delenv(L2NORM_KNOB, raising=False)
+    monkeypatch.setenv(L2NORM_KNOB, "0")
     apply_fla_launch_options()
     assert fake_l2norm.l2norm_fwd_kernel.keys == ["D", "NB"]
     monkeypatch.setenv(L2NORM_KNOB, "1")
@@ -144,7 +144,7 @@ def l2norm_launches(monkeypatch):
         launches.append(("bwd", x.shape[-1], x.dtype))
 
     monkeypatch.setattr(fla_launch, "fla_l2norm", types.SimpleNamespace(l2norm_fwd=forward, l2norm_bwd=backward))
-    monkeypatch.setattr(torch, "randn", lambda *shape, device, dtype: torch.zeros(shape, dtype=dtype))
+    monkeypatch.setattr(torch, "full", lambda shape, fill_value, device, dtype: torch.zeros(shape, dtype=dtype))
     return launches
 
 
@@ -152,8 +152,8 @@ def _mixers(*widths, device_type="cuda"):
     return torch.nn.ModuleList(_GatedDeltaRule(width, device_type) for width in widths)
 
 
-def test_warming_without_the_knob_launches_nothing(l2norm_launches, monkeypatch):
-    monkeypatch.delenv(L2NORM_KNOB, raising=False)
+def test_warming_with_the_knob_off_launches_nothing(l2norm_launches, monkeypatch):
+    monkeypatch.setenv(L2NORM_KNOB, "0")
     fla_launch.warm_fla_l2norm(_mixers(128))
     assert l2norm_launches == []
 
@@ -183,6 +183,13 @@ def test_finalizing_warms_the_norm_of_the_models_own_layers(monkeypatch):
     model = torch.nn.Linear(2, 2)
     finalize_loaded_model(model)
     assert warmed == [model]
+
+
+def test_fixed_nb_defaults_on_with_explicit_opt_out(monkeypatch):
+    monkeypatch.delenv(L2NORM_KNOB, raising=False)
+    assert fla_launch.uses_fla_l2norm_fixed_nb()
+    monkeypatch.setenv(L2NORM_KNOB, "0")
+    assert not fla_launch.uses_fla_l2norm_fixed_nb()
 
 
 if __name__ == "__main__":

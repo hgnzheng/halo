@@ -19,8 +19,13 @@ from halo.distributed.expert_parallel.deepep.backends import (
     free_all_ep_buffers,
 )
 from halo.distributed.expert_parallel.deepep.capacity import capacity_scope
+from halo.distributed.expert_parallel.deepep.collective_ep import CollectiveEP
+from halo.distributed.expert_parallel.deepep.two_chunk import TwoChunkLayout
+from halo.kernels.fp8_expert import fp8_wire_operand
 from halo.models.gradient_checkpointing import active_recompute_scope, in_backward_pass
 from halo.runtime.collectives import barrier
+from halo.runtime.consensus import rank_max
+from halo.runtime.device_caps import device_caps
 from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
@@ -50,7 +55,7 @@ def _release_uninitialized_memory_fill() -> None:
 
 def _dispatch_backward(ctx, grad_recv_x: torch.Tensor, grad_recv_topk_weights) -> tuple[torch.Tensor, torch.Tensor]:
     """The gradient of a dispatch: a combine over the layout cached on ``ctx.handle``."""
-    grad_x, grad_topk_weights = ctx.dispatcher.backend.dispatch_backward(
+    grad_x, grad_topk_weights = ctx.dispatcher.dispatch_backward(
         grad_recv_x.contiguous(), grad_recv_topk_weights, ctx.handle
     )
     if grad_x.dtype != ctx.input_dtype:
@@ -60,10 +65,15 @@ def _dispatch_backward(ctx, grad_recv_x: torch.Tensor, grad_recv_topk_weights) -
 
 def _combine_backward(ctx, grad_combined_x: torch.Tensor) -> torch.Tensor:
     """The gradient of a combine: a dispatch over the layout cached on ``ctx.handle``."""
-    grad_x = ctx.dispatcher.backend.combine_backward(grad_combined_x.contiguous(), ctx.handle)
+    grad_x = ctx.dispatcher.combine_backward(grad_combined_x.contiguous(), ctx.handle)
     if grad_x.dtype != ctx.input_dtype:
         grad_x = grad_x.to(ctx.input_dtype)
     return grad_x
+
+
+def _wire_inputs(x, topk_idx, topk_weights, backend):
+    index_type = torch.long if isinstance(backend, CollectiveEP) else deep_ep().topk_idx_t
+    return x.contiguous(), topk_idx.to(index_type).contiguous(), topk_weights.float().contiguous()
 
 
 class DeepEPDispatchFunction(torch.autograd.Function):
@@ -71,12 +81,8 @@ class DeepEPDispatchFunction(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, x: torch.Tensor, topk_idx: torch.Tensor, topk_weights: torch.Tensor, dispatcher):
-        x = x.contiguous()
-        topk_idx = topk_idx.contiguous().to(deep_ep().topk_idx_t)
-        # DeepEP asserts contiguous float32 top-k weights.
-        topk_weights = topk_weights.to(dtype=torch.float32).contiguous()
         recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts = dispatcher.backend.dispatch_forward(
-            x, topk_idx, topk_weights
+            *_wire_inputs(x, topk_idx, topk_weights, dispatcher.backend)
         )
         ctx.dispatcher = dispatcher
         ctx.handle = handle
@@ -168,6 +174,15 @@ class DeepEPDispatcher:
             if is_global_main_process():
                 logger.info(f"DeepEPDispatcher (noop): all experts local, ep_size={self.ep_size}")
             return
+        caps = device_caps()
+        if caps.portable and not self.spans_domains:
+            # A single peer veto changes transport for the whole dispatch group.
+            native = caps.native_ep and deep_ep_available()
+            veto, neg_sms = rank_max([int(not native), -caps.legacy_sms(num_experts)], self.dispatch_group)
+            self.legacy_sms = -neg_sms
+            if veto:
+                self.backend = CollectiveEP(self)
+                return
         if not deep_ep_available():
             raise ImportError(
                 "DeepEP is required for Expert Parallelism but is not installed. "
@@ -219,6 +234,84 @@ class DeepEPDispatcher:
             )
         return recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts
 
+    @torch.no_grad()
+    def dispatch_fp8(self, x, ids, weights, *, owner):
+        """COLLECTIVE over EP on the original forward. The expert block owns both adjoints."""
+        scope = active_recompute_scope()
+        if scope is None and owner.training and in_backward_pass():
+            raise RuntimeError("FP8 dispatch inside backward requires scoped checkpointing")
+        slot = scope.slot(owner, "fp8_dispatch") if scope is not None else None
+        if slot is not None and scope.is_recompute:
+            return slot["receive"]
+        self._ensure_buffer(x.shape[0], ids.shape[1])
+        x, ids, weights = _wire_inputs(x, ids, weights, self.backend)
+        if not self.backend.supports_async_dispatch_backward:
+            raise RuntimeError("Native FP8 dispatch requires a DeepEP Buffer with asynchronous combine")
+        operand = fp8_wire_operand(x)
+        received, done = self.backend.dispatch_forward_async(operand, ids, weights)
+        done.current_stream_wait()
+        if slot is not None:
+            slot["receive"] = received
+        return received
+
+    def exchange_two_chunks(self, x, ids, weights, compute):
+        """COLLECTIVE. Run both expert calls beside the opposite exchange on the native communication stream."""
+        self._ensure_buffer(x.shape[0], ids.shape[1])
+        halves = zip(*(t.tensor_split(2) for t in _wire_inputs(x, ids, weights, self.backend)), strict=True)
+        first, second = halves
+
+        # Keep both native calls even for a tiny uneven batch. A dummy send has no routes.
+        def nonempty(chunk):
+            hidden, indices, gates = chunk
+            if hidden.size(0):
+                return chunk
+            return (
+                hidden.new_zeros((1, hidden.size(1))),
+                indices.new_full((1, indices.size(1)), -1),
+                gates.new_zeros((1, gates.size(1))),
+            )
+
+        one = self.backend.dispatch_forward(*nonempty(first))
+        two, done = self.backend.dispatch_forward_async(*nonempty(second))
+        try:
+            out_one = compute(one)
+        finally:
+            done.current_stream_wait()
+        if self.backend.supports_async_dispatch_backward:
+            # Reverse dispatch and forward combine are the same native operation.
+            # Both exchanges share one DeepEP arena. Finish dispatch B before
+            # starting combine A, then run B's GEMMs on the compute stream.
+            y1, _, combined = self.backend.dispatch_backward_async(out_one, one[2], one[3])
+            try:
+                out_two = compute(two)
+            finally:
+                combined.current_stream_wait()
+        else:
+            out_two = compute(two)
+            y1 = self.backend.combine_forward(out_one, one[2], one[3])
+        del out_one
+        y2 = self.backend.combine_forward(out_two, two[2], two[3])
+        sends = first[0].size(0), second[0].size(0)
+        return torch.cat((y1[: sends[0]], y2[: sends[1]])), (one, two), sends
+
+    def dispatch_two_chunks(self, x, ids, weights, compute, *, owner):
+        """COLLECTIVE. Save the original receives and both handles for replay."""
+        output, chunks, sends = self.exchange_two_chunks(x, ids, weights, compute)
+        active_recompute_scope().slot(owner, "two_chunk_receive").update(chunks=chunks, sends=sends)
+        return output
+
+    def take_two_chunks(self, owner):
+        slot = active_recompute_scope().slot(owner, "two_chunk_receive")
+        return slot.pop("chunks"), slot.pop("sends")
+
+    def replay_two_chunks(self, x, ids, weights, *, owner, overlap):
+        received = TwoChunkLayout.merge(*self.take_two_chunks(owner), self.ep_config.dispatch_ep_rank)
+        if overlap:
+            return received
+        recv_x, recv_ids, recv_weights, layout, counts = received
+        replay = ReplayDispatchFunction.apply(x, ids, weights, self, recv_x, recv_ids, recv_weights, layout)
+        return (*replay, counts)
+
     def _ensure_buffer(self, num_tokens: int, num_topk: int) -> None:
         """COLLECTIVE over the EP group."""
         _release_uninitialized_memory_fill()
@@ -243,6 +336,37 @@ class DeepEPDispatcher:
         combined = DeepEPCombineFunction.apply(x, topk_weights, handle, self)
         slot["combined"] = combined.detach()
         return combined
+
+    def get_recomputed_dispatch(self, *, owner: nn.Module):
+        """The fused expert backward returns gradients to hidden and routing weights itself."""
+        scope = active_recompute_scope()
+        if self._noop or scope is None or not scope.is_recompute:
+            raise RuntimeError("A cached DeepEP dispatch requires checkpoint recompute on an active dispatcher")
+        slot = scope.slot(owner, "dispatch")
+        return slot["recv_x"], slot["recv_topk_idx"], slot["recv_topk_weights"], slot["handle"], slot["recv_counts"]
+
+    def get_recomputed_combine(self, *, owner: nn.Module) -> torch.Tensor:
+        """Replay the cached combine for a block that owns both reverse collectives."""
+        scope = active_recompute_scope()
+        if self._noop or scope is None or not scope.is_recompute:
+            raise RuntimeError("A cached DeepEP combine requires checkpoint recompute on an active dispatcher")
+        return scope.slot(owner, "combine")["combined"]
+
+    def combine_backward(self, grad, handle):
+        if isinstance(handle, TwoChunkLayout):
+            return handle.reverse_dispatch(self.backend, grad)
+        return self.backend.combine_backward(grad, handle)
+
+    def dispatch_backward(self, grad, grad_weights, handle):
+        if isinstance(handle, TwoChunkLayout):
+            return handle.reverse_combine(self.backend, grad, grad_weights, asynchronous=False)
+        return self.backend.dispatch_backward(grad, grad_weights, handle)
+
+    def dispatch_backward_async(self, grad_recv_x, grad_recv_topk_weights, handle):
+        """COLLECTIVE over the EP group. Return the reverse dispatch gradients and their completion event."""
+        if isinstance(handle, TwoChunkLayout):
+            return handle.reverse_combine(self.backend, grad_recv_x, grad_recv_topk_weights, asynchronous=True)
+        return self.backend.dispatch_backward_async(grad_recv_x.contiguous(), grad_recv_topk_weights, handle)
 
     def destroy(self, *, free_buffer: bool = True) -> None:
         """Drop this layer's claim (idempotent). With ``free_buffer``, COLLECTIVE over the EP group: freed once no

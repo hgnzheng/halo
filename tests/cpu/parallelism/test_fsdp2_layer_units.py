@@ -38,7 +38,7 @@ from halo.models.gradient_checkpointing import enable_scoped_gradient_checkpoint
 from tests.common.checkpoint_io import load_context, safetensors_state_dict, save_context, shard_store_context
 from tests.common.gloo import run_gloo_ranks
 from tests.common.parallelism import make_parallelism_config
-from tests.common.tiny_models import TINY_DENSE_FAMILIES, TINY_MOE_FAMILIES, tiny_family_model
+from tests.common.tiny_models import TINY_DENSE_FAMILIES, TINY_MOE_FAMILIES, TINY_MOE_VLM_FAMILIES, tiny_family_model
 
 WORLD = 2
 MESH_4 = (2, 2)
@@ -624,6 +624,21 @@ def test_the_unit_hooks_internals_exist(single_rank_mesh):
     assert isinstance(group.is_unsharded, bool) and isinstance(group._training_state, TrainingState)
     state._pre_forward_hook_handle.remove()
     assert all(not module._forward_pre_hooks and not module._forward_hooks for module in layers)
+
+
+@pytest.mark.parametrize("family,expected", [("qwen3_5_moe", 2), ("qwen3_5_moe_text", 2), ("gemma4", 6)])
+@pytest.mark.parametrize("reshard", [False, True])
+def test_large_multimodal_unit_size(single_rank_mesh, monkeypatch, family, expected, reshard):
+    monkeypatch.setenv("HALO_OPT_FSDP2_UNIT_COALESCING", "1")
+    model = tiny_family_model(
+        {**TINY_MOE_FAMILIES, **TINY_MOE_VLM_FAMILIES}[family],
+        overrides={"num_hidden_layers": 12, "layer_types": ["full_attention"] * 12},
+    )
+    apply_fsdp2_per_layer(model, single_rank_mesh, MixedPrecisionPolicy(), reshard, IdentityParamSet())
+    layers = fsdp.decoder_layers(fsdp.backbone_with_layers(model))
+    states = [layer._get_fsdp_state() for layer in layers]
+    sizes = [sum(state is unit for state in states) for unit in dict.fromkeys(states)]
+    assert sizes == [1 if reshard else expected] * (12 // (1 if reshard else expected))
 
 
 if __name__ == "__main__":

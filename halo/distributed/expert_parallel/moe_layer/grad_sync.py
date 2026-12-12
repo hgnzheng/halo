@@ -10,7 +10,7 @@ import torch
 import torch.distributed as dist
 from accelerate.state import GradientState
 
-from halo.distributed.expert_parallel.config import EPConfig
+from halo.distributed.expert_parallel.config import EPConfig, bucket_ep_replicated_sync_enabled
 from halo.distributed.grad_reduce import reduce_grad
 
 
@@ -59,6 +59,8 @@ class EPGradSyncMixin:
         # FSDP reduce-scatters fully replicated experts (ep_group_size==1, not pure ETP), and the deferred
         # sweep owns every cross-replica topology and PP rank block: a hook would double-sync or race it.
         if not (self.ep_config.uses_backward_grad_hooks and self.ep_config.has_grad_sync_peers):
+            return 0
+        if bucket_ep_replicated_sync_enabled(self.ep_config):
             return 0
         dp_hook = build_dp_average_grad_hook(self.ep_config)
         trainable = [param for _, param in self._dp_averaged_named_params() if param.requires_grad]

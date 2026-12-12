@@ -14,6 +14,11 @@ from halo.model_loading.buffer_repair import apply_buffer_repairs, is_lightning_
 from halo.model_loading.external_tables import attach_external_tables
 from halo.model_loading.lazy_safetensors.conversion import dequantizes_loop_experts
 from halo.models.attention.layout import has_gated_delta_net_layers
+from halo.models.gated_delta_recompute import (
+    patch_gdn_recompute_handoff,
+    patch_qwen35_gdn_fused_gate,
+    warm_gated_delta_norms,
+)
 from halo.models.introspection.config_access import text_config
 from halo.models.introspection.module_tree import backbone_with_layers, decoder_layers, embedding_module
 from halo.models.kernel_warmups import warm_registered_kernels
@@ -86,8 +91,8 @@ def _warn_on_torch_gated_backward(model: nn.Module) -> None:
             "FLA_DISABLE_BACKEND_DISPATCH=1 bypasses the torch kernel Halo registers in its place, so the first "
             "backward of a linear-attention layer raises: unset it to train."
             if fla_backends._DISPATCH_DISABLED
-            else "the linear-attention layers' backward runs that kernel in torch, unless fla's TileLang backend "
-            "accepts the call."
+            else "the linear-attention layers' backward runs that kernel in torch with HALO_TRITON_GATED_BWD=0; "
+            "otherwise Halo selects its two-pass IEEE Triton backend. TileLang retains first priority."
         )
         warn_once(
             logger,
@@ -134,7 +139,10 @@ def finalize_loaded_model(
     _retie_shared_weights(model)
     _warn_on_idle_mtp_tail(model)
     apply_fla_launch_options()
+    patch_gdn_recompute_handoff()
+    patch_qwen35_gdn_fused_gate()
     _warn_on_torch_gated_backward(model)
     attach_external_tables(model, weights_dir, checkpoint_name)
     warm_registered_kernels(model)
     warm_fla_l2norm(model)
+    warm_gated_delta_norms(model)
