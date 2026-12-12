@@ -305,13 +305,15 @@ def _world_states(
     return world, tuple(sorted({**dict(layout), **dict(union)}.items()))
 
 
-def world_sums(values: Sequence[Count]) -> list[float]:
+def world_sums(values: Sequence[Count], *, local_tail: Sequence[Count] = ()) -> list[float]:
     """COLLECTIVE. One all-reduce read back once; every rank sends the same count, zeros with nothing to report. For a
-    counter kept across steps, read where TRL's ``log`` would report one rank's."""
-    local = _column(values, _home_device(values) or collective_device())
+    counter kept across steps, read where TRL's ``log`` would report one rank's. The tail is read on this
+    rank only. Ranks without a tail still participate in the same prefix reduction."""
+    packed = (*values, *local_tail) if local_tail else values
+    local = _column(packed, _home_device(packed) or collective_device())
     if is_multi_rank_run():
         local = local.to(collective_device())
-        dist.all_reduce(local)
+        dist.all_reduce(local[: len(values)] if local_tail else local)
     return local.tolist()
 
 

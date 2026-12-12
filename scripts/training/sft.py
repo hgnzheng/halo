@@ -431,6 +431,7 @@ def main():
         sft_config,
         model_config,
         args,
+        pretokenized_text=metadata is not None and not is_vlm and args.force_chat_template,
         vlm_run=is_vlm,
         attn_default=attn_default,
         init_from_scratch=dist_args.init_from_scratch,
@@ -518,6 +519,20 @@ def main():
         # The baseline: a resume scores the head it restored too, and the gate reads the log's first reading.
         sft_config.eval_on_start = True
         callbacks.append(MtpAcceptanceGate(args.mtp_min_acceptance_gain))
+
+    if (
+        getattr(model.config, "model_type", None) == "muse_glimmer"
+        and not is_vlm
+        and not model_config.use_peft
+        and not args.tree_packing
+        and args.gradient_checkpointing_plan != "auto"
+        and args.mtp_head_request is None
+    ):
+        from halo.callbacks.muse_memory import MuseMemoryCallback  # noqa: PLC0415
+        from halo.distributed.tensor_parallel.muse_glimmer.sft import install  # noqa: PLC0415
+
+        if install(model, sft_config, parallelism_config):
+            callbacks.append(MuseMemoryCallback())
 
     disable_trl_dataset_prep(sft_config)
 

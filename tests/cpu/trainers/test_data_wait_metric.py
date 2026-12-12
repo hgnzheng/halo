@@ -13,7 +13,7 @@ from torch.utils.data import DataLoader
 from halo.callbacks import efficiency
 from halo.callbacks.efficiency import EfficiencyCallback
 from halo.trainers.loop.step_guard import NonFiniteStepGuardMixin
-from halo.trainers.metrics import token_metrics
+from halo.trainers.metrics import token_metrics, world_metrics
 from halo.trainers.metrics.token_metrics import TokenMetricsMixin
 from tests.common.parallelism import make_parallelism_config
 
@@ -99,6 +99,41 @@ def test_the_callback_logs_the_step_and_running_mean_wait():
     logs = {}
     callback.on_log(None, types.SimpleNamespace(global_step=5), None, logs)
     assert logs["step_data_wait_seconds"] == 1.5 and logs["avg_data_wait_seconds"] == 1.0
+
+
+def test_only_the_token_and_wait_prefix_is_reduced(monkeypatch):
+    shapes = []
+
+    def reduce(tensor):
+        shapes.append(tensor.shape)
+        tensor.mul_(2)
+
+    monkeypatch.setattr(world_metrics, "is_multi_rank_run", lambda: True)
+    monkeypatch.setattr(world_metrics, "collective_device", lambda: torch.device("cpu"))
+    monkeypatch.setattr(world_metrics.dist, "all_reduce", reduce)
+    monkeypatch.setattr(token_metrics, "get_global_world_size", lambda: 2)
+    host = _Host()
+    host.args.include_num_input_tokens_seen = "all"
+    host.state = types.SimpleNamespace(num_input_tokens_seen=0)
+    for step in range(1, 26):
+        host._tr_loss.fill_(step)
+        host.get_batch_samples(iter([None]), 1, "cpu")
+        if step == 1:
+            saved = host._tr_loss_before_step
+        host._tr_loss.zero_()
+        assert saved is host._tr_loss_before_step and saved.item() == step
+        host._verdict_norm = torch.tensor(step * 0.125)
+        host._unread_verdict = (step, types.SimpleNamespace(settle_step=lambda **kwargs: None))
+        host._unsummed_input_tokens = torch.tensor(step)
+        host._data_wait_seconds = 0.25
+        host._local_attention_work_accum = torch.tensor([2.0**36 + step, step], dtype=torch.float64)
+        assert host.drain_step_work() == (2.0**36 + step, step, 0.25)
+        assert host._local_attention_work_accum is None
+        with monkeypatch.context() as patch:
+            patch.setattr(torch.Tensor, "__float__", lambda self: pytest.fail("read the norm twice"))
+            assert host._settle_device_verdict() == step * 0.125
+        assert host.state.num_input_tokens_seen == step * (step + 1)
+    assert shapes == [(2,)] * 25
 
 
 if __name__ == "__main__":

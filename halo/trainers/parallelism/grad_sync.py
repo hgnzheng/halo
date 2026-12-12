@@ -259,10 +259,12 @@ class GradientSyncMixin:
         for p in params:
             if not p.requires_grad or id(p) in sharded_plain_ids:
                 continue
+            # A DTensor parameter carries its own mesh. Reading .data dispatches a distributed detach twice
+            # for every shard before the first gradient-presence collective.
             if (
                 id(p) not in per_head_norm_ids
-                and isinstance(p.data, DTensor)
-                and MeshDim.TP in mesh_dim_names(p.data.device_mesh)
+                and isinstance(p, DTensor)
+                and MeshDim.TP in mesh_dim_names(p.device_mesh)
             ):
                 # Plan-sharded: the TP forward's collectives leave each rank's gradient complete for its shard. A
                 # DTensor without a tp dim is FSDP's dp shard of a TP-replicated param, whose reduce-scatter runs per
@@ -271,6 +273,19 @@ class GradientSyncMixin:
             candidates.append(p)
         replicated_grads = []
         per_head_norm_grads = []
+        if getattr(getattr(self, "model", None), "_halo_muse_text_sft", False):
+            # No image inputs on this route. Avoid copying a presence bitmap
+            # back to the host for the unused vision groups on every step.
+            def vision_ids():
+                m = self.model.model
+                return {
+                    id(p)
+                    for tree in (m.vision_tower, m.vision_adapter, m.vision_projection)
+                    for p in tree.parameters()
+                }
+
+            inactive = self._memoized_param_ids("muse_vision", vision_ids)
+            candidates = [p for p in candidates if id(p) not in inactive]
         for p in agree_grad_presence(candidates, group):
             # TP siblings hold the same dp shard of the same replica, so reducing local shards is the exact sync.
             local = p.grad.to_local() if isinstance(p.grad, DTensor) else p.grad

@@ -13,6 +13,7 @@ from torch.distributed.tensor import DTensor
 
 from halo.distributed.mesh import MeshDim, dp_group, mesh_dim_names, tp_group
 from halo.hardware import current_device
+from halo.kernels.cuda_nvrtc.adam import bucket_norms
 from halo.trainers.parallelism.ep_layers import require_ep_config
 
 
@@ -37,7 +38,8 @@ def trainable_clip_params(parameters) -> list[nn.Parameter]:
 def is_clipping_enabled(max_norm) -> bool:
     """``max_grad_norm <= 0`` or unset disables clipping (HF's convention), where scaling by ``0 / norm`` would zero
     every gradient. transformers' infinite threshold at ``<= 0`` clips nothing either, so it skips the pass."""
-    return bool(max_norm) and 0 < max_norm < math.inf
+    # Tensor thresholds are masked by clip_coefficient on the gradient device.
+    return isinstance(max_norm, torch.Tensor) or (bool(max_norm) and 0 < max_norm < math.inf)
 
 
 def local_grad_shards(params) -> list[torch.Tensor]:
@@ -54,10 +56,30 @@ def local_grad_norm_sq(shards: list[torch.Tensor], *, device) -> torch.Tensor:
     return torch.linalg.vector_norm(torch.stack(norms)).pow(2).to(device)
 
 
+def local_bucket_norms(buckets, device):
+    """One multi-tensor norm pass. Keep the original per-mesh FP32 summation order."""
+    shards = [shard for bucket in buckets.values() for shard in bucket]
+    if not shards or len({(s.device, s.dtype) for s in shards}) > 1:
+        return {k: local_grad_norm_sq(v, device=device) for k, v in buckets.items()}
+    norms = torch.stack(torch._foreach_norm(shards, dtype=torch.float32))
+    sections = norms.split([len(bucket) for bucket in buckets.values()])
+    # Empty sums must not alias: different process groups update them in place.
+    return {
+        k: torch.linalg.vector_norm(section).pow(2).to(device)
+        if section.numel()
+        else norms.new_zeros((), device=device)
+        for k, section in zip(buckets, sections, strict=True)
+    }
+
+
 def clip_coefficient(max_norm: float | torch.Tensor, total_norm: torch.Tensor) -> torch.Tensor:
     """``min(1, max_norm / total_norm)``, device-resident. ``nan_to_num`` before the clamp leaves gradients untouched
     on a NaN norm; the epsilon guards an all-zero step, as torch's own clip does."""
-    return torch.nan_to_num(max_norm / (total_norm + 1e-6), nan=1.0).clamp(max=1.0)
+    ratio = max_norm / (total_norm + 1e-6)
+    if isinstance(max_norm, torch.Tensor):
+        # A tensor threshold must never pass through bool() or float(), even when clipping is disabled.
+        ratio = torch.where((max_norm > 0) & (max_norm < math.inf), ratio, 1.0)
+    return ratio.nan_to_num_(nan=1.0).clamp_max_(1.0)
 
 
 def scale_shards_to_max_norm_(
@@ -108,7 +130,9 @@ class GradientClippingMixin:
         """TP mixes DTensor params with plain replicated ones, which accelerate's ``torch._foreach_norm`` refuses
         together. Replicated grads are TP-averaged first, else the weights and the norm diverge across the TP group."""
         self.accelerator.clip_grad_norm_ = self._global_norm_clip(
-            "Tensor-parallel", self._sync_tp_replicated_grads, defer_to_optimizer=False
+            "Tensor-parallel",
+            self._sync_tp_replicated_grads,
+            defer_to_optimizer=getattr(self.model, "_halo_muse_text_sft", False),
         )
 
     def _install_qlora_clip(self) -> None:
@@ -139,12 +163,49 @@ class GradientClippingMixin:
                 return global_norm
             deferred = self._grad_scale_deferring_optimizer(params) if defer_to_optimizer else None
             if deferred is not None:
-                deferred.defer_grad_scale(clip_coefficient(float(max_norm), global_norm))
+                if getattr(deferred, "_cuda_hashes", None) is not None and type(max_norm) in (int, float):
+                    deferred.defer_grad_norm(global_norm, max_norm)
+                else:
+                    deferred.defer_grad_scale(clip_coefficient(max_norm, global_norm))
             else:
-                scale_shards_to_max_norm_(local_grad_shards(params), float(max_norm), global_norm)
+                scale_shards_to_max_norm_(local_grad_shards(params), max_norm, global_norm)
             return global_norm
 
         return clip_grad_norm_
+
+    def _packed_ep_norm(self, params: list[nn.Parameter]) -> torch.Tensor | None:
+        """COLLECTIVE. Reduce two independent FP32 sums together only if both shard groups tile the same ranks."""
+        config = self._ep_config
+        if (
+            config is None
+            or self._device_mesh is not None
+            or not self._fsdp_wrapped
+            or self._pp_chain_group is not None
+            or config.expert_tp_size != 1
+            or config.dispatch_ep_group is None
+            or not dist.is_initialized()
+        ):
+            return None
+        # Select the group from parameters. A rank with no local gradients must still enter the reduction.
+        experts = self._get_sharded_expert_param_ids()
+        sharded = next(
+            (p for p in self._top_level_model().parameters() if isinstance(p, DTensor) and id(p) not in experts),
+            None,
+        )
+        if sharded is None:
+            return None
+        group = self._fsdp_shard_group(sharded.device_mesh)
+        dispatch = config.dispatch_ep_group
+        if group is not dispatch and dist.get_process_group_ranks(group) != dist.get_process_group_ranks(dispatch):
+            return None
+
+        device = current_device()
+        buckets = self._bucket_grad_shards(params)
+        pair = torch.stack([local_grad_norm_sq(buckets[key], device=device) for key in ("fsdp_full", "expert")])
+        # Keep replicas outside the collective and retain the original order of the two additions.
+        replicas = local_grad_norm_sq(buckets["other"], device=device)
+        dist.all_reduce(pair, op=dist.ReduceOp.SUM, group=group)
+        return (replicas + pair[0] + pair[1]).sqrt()
 
     def _grad_scale_deferring_optimizer(self, params: list):
         """Only an optimizer exposing ``defer_grad_scale`` (AdamWBF16) whose parameters with gradients are exactly the
@@ -161,11 +222,17 @@ class GradientClippingMixin:
     def _compute_global_grad_norm(self, params: list[nn.Parameter]) -> torch.Tensor:
         """COLLECTIVE. Each bucket reduces over the group that tiles its shards once. Every reduce is gated on config,
         never on which grads exist; under PP each is stage-scoped and the chain sum adds the disjoint stages."""
+        # A deferred expert divisor has its own norm correction and fused reduction.
+        if self._ep_config is not None and not hasattr(self, "_try_defer_expert_grad_sweep"):
+            packed = self._packed_ep_norm(params)
+            if packed is not None:
+                return packed
         device = current_device()
-        norm_sq = {
-            name: local_grad_norm_sq(shards, device=device)
-            for name, shards in self._bucket_grad_shards(params).items()
-        }
+        buckets = self._bucket_grad_shards(params)
+        if getattr(getattr(self, "model", None), "_halo_muse_text_sft", False):
+            norm_sq = bucket_norms(buckets) or local_bucket_norms(buckets, device)
+        else:
+            norm_sq = {name: local_grad_norm_sq(shards, device=device) for name, shards in buckets.items()}
         total_norm_sq = norm_sq["other"]
         if self._device_mesh is not None:
             total_norm_sq = total_norm_sq + self._reduce_shard_norm_buckets(
@@ -202,14 +269,13 @@ class GradientClippingMixin:
         return total_norm_sq.sqrt()
 
     def _bucket_grad_shards(self, params: list[nn.Parameter]) -> dict[str, list[torch.Tensor]]:
-        """Every bucket is declared so an empty one still joins its reduce: ``expert`` (EP/ETP-distributed shards),
-        ``fsdp_full`` (EP-only / EP+CP FSDP2, no device mesh), the TP buckets, ``other`` (replicated)."""
+        """Declare buckets by topology so even an empty shard joins its group's reduction."""
         expert_ids = self._get_sharded_expert_param_ids()
         # Plain tensors the TP plan sharded by hand (GptOss sinks): disjoint slices, not replicas.
         tp_sharded_plain_ids = self._tp_sharded_plain_param_ids()
-        shards: dict[str, list[torch.Tensor]] = {
-            name: [] for name in ("expert", "fsdp_full", "tp1d", "tp2d", "dp", "other")
-        }
+        # An unused bucket would launch a scalar zero-fill even when no rank needs that mesh.
+        names = ("fsdp_full",) if self._device_mesh is None else ("tp1d", "tp2d", "dp")
+        shards: dict[str, list[torch.Tensor]] = {name: [] for name in ("expert", *names, "other")}
         for param in params:
             grad = param.grad
             if grad is None:
@@ -244,6 +310,18 @@ class GradientClippingMixin:
     ) -> torch.Tensor:
         """COLLECTIVE. Each bucket summed over the ranks that tile it, and their total: ``tp1d`` over TP, ``dp`` over
         DP, ``tp2d`` over the ``(dp, tp)`` plane, which is the pipeline stage since other stages hold other layers."""
+        if getattr(getattr(self, "model", None), "_halo_muse_text_sft", False):
+            # These three scalars have independent mesh reductions. Keep the
+            # original summation order and join before the first consumer.
+            works = []
+            if (group := tp_group(self._device_mesh)) is not None:
+                works.append(dist.all_reduce(tp1d_sq, group=group, async_op=True))
+            if (group := dp_group(self._device_mesh)) is not None:
+                works.append(dist.all_reduce(tp2d_sq, group=self._pp_stage_group, async_op=True))
+                works.append(dist.all_reduce(dp_sq, group=group, async_op=True))
+            for work in works:
+                work.wait()
+            return tp1d_sq + tp2d_sq + dp_sq
         if (group := tp_group(self._device_mesh)) is not None:
             dist.all_reduce(tp1d_sq, op=dist.ReduceOp.SUM, group=group)
         if (group := dp_group(self._device_mesh)) is not None:

@@ -336,7 +336,10 @@ class DataParallelLoaderMixin:
             use_seedable_sampler=self.accelerator.use_seedable_sampler,
             # Without it the seedable sampler falls back to the ambient torch seed (data_seed no-op).
             data_seed=self.accelerator.dataloader_config.data_seed,
-            non_blocking=self.accelerator.non_blocking,
+            # The text collator produces fresh CPU tensors and no host writer
+            # mutates them after yield. Queue the whole batch on the consumer stream.
+            non_blocking=self.accelerator.non_blocking
+            or getattr(getattr(self, "model", None), "_halo_muse_text_sft", False),
             use_stateful_dataloader=self.accelerator.use_stateful_dataloader,
         )
         prepared._is_accelerate_prepared = True

@@ -323,6 +323,30 @@ def _agree_grad_presence_before_reducing(module: nn.Module) -> None:
     group.post_backward = agreeing_post_backward
 
 
+def _configure_muse_prefetch(model, embed_backbone, layers, units, splits):
+    # Prime the short pipeline from the embedding and the first unit. Each
+    # later group already has its immediate successor gathering on the FSDP stream.
+    short = getattr(model, "_muse_prefetch_two", False)
+    if short and units:
+        embed_backbone.set_modules_to_forward_prefetch([layers[units[0][0]]])
+    paired = getattr(model, "_muse_graph_length", 0) and all(
+        len(unit) == 2 and not any(splits[i] for i in unit) for unit in units
+    )
+    if getattr(model, "_muse_residency", False) and not any(splits):
+        # Only the local text decoder has no DTensor operations in its backward.
+        # Leave the root, embedding, towers and global TP full-shard guard alone.
+        model._muse_fsdp_units = tuple(tuple(unit) for unit in units)
+    ahead = 2 if short else 1
+    for j, unit in enumerate(units):
+        if paired:
+            for i in unit:
+                layers[i]._muse_segment = j
+        first = j + ahead if j else 1
+        following = [layers[u[0]] for u in units[first : j + ahead + 1]]
+        if following:
+            layers[unit[0]].set_modules_to_forward_prefetch(following)
+
+
 def apply_fsdp2_per_layer(
     model: nn.Module,
     dp_mesh: DeviceMesh,
@@ -362,11 +386,18 @@ def apply_fsdp2_per_layer(
             **({"ignored_params": scoped} if scoped else {}),
         )
 
+    # With text-only inputs these three subtrees never run. Independent lazy groups
+    # keep their DP shards resident without gathering their TP slices into the text backbone.
+    muse_text = getattr(model, "_halo_muse_text_sft", False)
+    if muse_text:
+        for tower in (model.model.vision_tower, model.model.vision_adapter, model.model.vision_projection):
+            _shard(tower, reserved=root_reserved)
+
     layers = decoder_layers(underlying_model)
     if layers is None:
         _reject_unreachable_decoder_layers(model)
 
-    sharded = 0
+    sharded = 3 if muse_text else 0
     split_off: list[str] = []
     if layers is not None:
         head = find_mtp_head(model)
@@ -393,6 +424,8 @@ def apply_fsdp2_per_layer(
                     _unshard_with_layer(layers[index], splits[index])
             sharded += 1 + sum(len(splits[index]) for index in unit)
         _shard(embed_backbone, reserved=root_reserved)
+        if muse_text:
+            _configure_muse_prefetch(model, embed_backbone, layers, units, splits)
         sharded += 1
         if split_off and is_global_main_process():
             logger.info(
@@ -405,7 +438,7 @@ def apply_fsdp2_per_layer(
         _shard(model, reserved=IdentityParamSet())
         sharded += 1
 
-    if config_declares_multimodality(getattr(model, "config", None)):
+    if not muse_text and config_declares_multimodality(getattr(model, "config", None)):
         for module in {embed_backbone, model}:
             _agree_grad_presence_before_reducing(module)
     return sharded

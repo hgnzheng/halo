@@ -3,7 +3,7 @@ metrics, folded across the world once per log."""
 
 import inspect
 import logging
-from functools import cached_property
+from functools import cached_property, partial
 from typing import ClassVar
 
 import datasets
@@ -76,7 +76,11 @@ def _record_loss_metrics(
     """No collective and no host read. ``cp_shard`` is ``(cp_rank, cp_size)`` when the forward covers its chunk alone;
     a non-final rank's last position then predicts the next chunk's first token, as in the loss."""
     logits = getattr(outputs, "logits", None)
-    if labels is not None and logits is not None:
+    if (tiled := getattr(outputs, "_halo_token_metrics", None)) is not None:
+        correct, entropy, tokens = tiled
+        metrics.fraction("mean_token_accuracy", correct, tokens)
+        metrics.fraction("entropy", entropy, tokens)
+    elif labels is not None and logits is not None:
         if cp_shard is not None:
             shift_logits, shift_labels = cp_shift_against_full_labels(logits, labels, *cp_shard)
         else:
@@ -149,9 +153,19 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
 
         self._loss_metrics = {"train": WorldMetrics(), "eval": WorldMetrics()}
 
+    def _loader_collate_fn(self, collator):
+        collator = super()._loader_collate_fn(collator)
+        if getattr(getattr(self, "model", None), "_halo_muse_text_sft", False):
+            from halo.distributed.tensor_parallel.muse_glimmer.loss import collate_with_rows  # noqa: PLC0415
+
+            return partial(collate_with_rows, collator)
+        return collator
+
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
         """Under CP, the wrapper's loss on this rank's chunk. Metrics are recorded for the once-per-log flush, where
         TRL gathers and reads them per micro-batch."""
+        target_rows = inputs.pop("_muse_target_rows", None)
+        unpadded = inputs.pop("_muse_unpadded", False)
         self._warn_once_on_empty_labels(inputs)
         prediction_loss_only = inputs.pop("_prediction_loss_only", None)
         inputs["use_cache"] = False
@@ -165,6 +179,20 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
             # No num_items_in_batch: per-token loss scaling is wrong under CP.
             loss, outputs = Trainer.compute_loss(self, model, inputs, return_outputs=True)
         else:
+            if (
+                getattr(model, "_halo_muse_text_sft", False)
+                and model.training
+                and not return_outputs
+                and labels is not None
+                and self.label_smoother is None
+                and self.compute_loss_func is None
+                and not self.LOSS_READS_LOGITS
+                and "shift_labels" not in inputs
+                and "logits_to_keep" not in inputs
+            ):
+                inputs["_halo_tiled_sft"] = True
+                inputs["_muse_unpadded"] = unpadded
+                inputs["_muse_target_rows"] = target_rows
             self._add_trl_forward_inputs(inputs, prediction_loss_only)
             tree_plan = inputs.get(TREE_ATTENTION_KEY)
             with expert_load_token_weights(None if tree_plan is None else tree_plan["leaf_count"]):

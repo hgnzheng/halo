@@ -142,9 +142,12 @@ class TokenMetricsMixin:
         if input_ids is None:
             return None
         attention_mask = inputs.get("attention_mask")
-        valid = attention_mask.bool() if attention_mask is not None else torch.ones_like(input_ids, dtype=torch.bool)
         position_ids = inputs.get("position_ids")
-        if position_ids is None or position_ids.shape != input_ids.shape:
+        dense = position_ids is None or position_ids.shape != input_ids.shape
+        if dense and attention_mask is None and input_ids.ndim == 2:
+            return input_ids.new_full((input_ids.size(0),), input_ids.size(1), dtype=torch.long)
+        valid = attention_mask.bool() if attention_mask is not None else torch.ones_like(input_ids, dtype=torch.bool)
+        if dense:
             return valid.sum(dim=1)
         # A document starts where the positions reset and at every row's first valid token, so rows
         # never merge; a running count of starts over the flattened batch numbers the documents.
@@ -189,12 +192,29 @@ class TokenMetricsMixin:
         """COLLECTIVE in HF's ``"all"`` mode, once per optimizer step: ``(attention FLOPs, documents, data-wait
         seconds)``. The first two are rank-local, as each pipeline stage costs documents through its own layer slice;
         the wait is the mean over ranks."""
+        accum = getattr(self, "_local_attention_work_accum", None)
+        if accum is not None and self.args.include_num_input_tokens_seen == "all":
+            tail = accum.unbind()
+            # Read a same-step norm with the rank-local attention statistics.
+            # The asynchronous pinned copy, when present, has its own event.
+            norm = getattr(self, "_verdict_norm", None)
+            if norm is not None and self._unread_verdict is not None and self._verdict_copied is None:
+                tail = (*tail, norm)
+            tokens, wait, flops, documents, *verdict = world_sums(
+                [self._unsummed_input_tokens, self._data_wait_seconds], local_tail=tail
+            )
+            if verdict:
+                self._step_norm = (norm, verdict[0])
+            self.state.num_input_tokens_seen += int(tokens)
+            self._unsummed_input_tokens = 0
+            self._data_wait_seconds = 0.0
+            self._local_attention_work_accum = None
+            return flops, int(documents), wait / get_global_world_size()
         wait_sum = self._sum_input_tokens(self._data_wait_seconds)
         self._data_wait_seconds = 0.0
         data_wait = (
             wait_sum / get_global_world_size() if self.args.include_num_input_tokens_seen == "all" else wait_sum
         )
-        accum = getattr(self, "_local_attention_work_accum", None)
         if accum is None:
             return 0.0, 0, data_wait
         self._local_attention_work_accum = None

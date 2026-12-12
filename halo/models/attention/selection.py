@@ -102,9 +102,16 @@ def _flash_build_imports(attn_impl: str) -> bool:
     return True
 
 
+def _sm120_deterministic() -> bool:
+    # FlashAttention-4 rejects deterministic backward on SM120 for every head width.
+    return (
+        flash_attention_deterministic() and torch.cuda.is_available() and torch.cuda.get_device_capability() == (12, 0)
+    )
+
+
 def preferred_flash_impl(*, allow_fa4: bool = True) -> str:
-    """By GPU architecture alone; whether its build imports is each caller's own probe."""
-    if allow_fa4 and is_blackwell_gpu():
+    """Choose by device and backward mode. The caller checks the installed build."""
+    if allow_fa4 and is_blackwell_gpu() and not _sm120_deterministic():
         return "flash_attention_4"
     if is_hopper_gpu():
         return "flash_attention_3"
@@ -447,7 +454,11 @@ def resolve_attn_implementation(
     # FA2 takes head_dim 256 with a softcap and a window, where SDPA would drop the softcap, so the dedicated kernel's
     # refusal runs ahead of the deterministic-backward fallback, which would hand such a model SDPA.
     runs_fa4 = attn_implementation == "flash_attention_4" and declares_flash_attention(model_config)
-    if runs_fa4 and (refused := fa4_dedicated_kernel_refusal(model_config)):
+    if runs_fa4 and _sm120_deterministic():
+        attn_implementation = flash_attention_2_in_place_of_fa4(
+            "FlashAttention-4 has no deterministic backward on SM120"
+        )
+    elif runs_fa4 and (refused := fa4_dedicated_kernel_refusal(model_config)):
         attn_implementation = flash_attention_2_in_place_of_fa4(
             f"FlashAttention-4 trains head_dim-{FA4_DEDICATED_HEAD_DIM} attention on a dedicated backward kernel: "
             f"{refused}"

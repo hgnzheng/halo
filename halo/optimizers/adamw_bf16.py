@@ -15,6 +15,7 @@ import triton
 import triton.language as tl
 from torch import Tensor
 
+from halo.kernels.cuda_nvrtc.adam import name_hashes, resolve_scale, try_step
 from halo.optimizers.param_groups import decay_groups
 from halo.optimizers.step_skip import DeviceStepSkipMixin, write_unless_skipped
 from halo.optimizers.stochastic_rounding import (
@@ -57,6 +58,7 @@ _ROW_ONE_MINUS_BETA1 = tl.constexpr(6)
 _ROW_ONE_MINUS_BETA2 = tl.constexpr(7)
 # Each program binary-searches its launch's first-program row, one probe per halving: 8 probes at this cap.
 _MAX_TENSORS_PER_LAUNCH = 256
+_MUSE_TENSORS_PER_LAUNCH = 1024
 # B200 and B300, where the multi-tensor launch is measured. Elsewhere each launch steps one tensor at TABLE_SIZE 1,
 # which compiles to a lone tensor's per-element code.
 _MULTI_TENSOR_LAUNCH_CAPABILITIES = frozenset({(10, 0), (10, 3)})
@@ -246,13 +248,17 @@ def _specialization(divisible: Iterable[tuple[bool, ...]]) -> dict[str, bool]:
     return dict(zip(_DIVISIBILITY_FLAGS, distinct.pop(), strict=True))
 
 
-def _fused_update(p: Tensor, name: str, state: dict, group: dict) -> _FusedUpdate:
+def _fused_update(p: Tensor, name: str, state: dict, group: dict, scalars=None) -> _FusedUpdate:
     tensors = (to_local(p), to_local(p.grad), to_local(state["exp_avg"]), to_local(state["exp_avg_sq"]))
     step = state["step"]
     # The kernel derives both noise streams from the first seed.
     seed = sr_seed_pair(_SR_KEY, step, sr_param_index(name))[0]
-    beta1, beta2 = group["betas"]
-    hparams = (*_step_hparams(group, step), 1.0 - beta1, 1.0 - beta2)
+    hparams = scalars.get(step) if scalars is not None else None
+    if hparams is None:
+        beta1, beta2 = group["betas"]
+        hparams = (*_step_hparams(group, step), 1.0 - beta1, 1.0 - beta2)
+        if scalars is not None:
+            scalars[step] = hparams
     return _FusedUpdate(p, tensors, hparams, seed, _divisibility(tensors))
 
 
@@ -334,10 +340,22 @@ def _fused_adam_bf16_step(updates: Sequence[_FusedUpdate], grad_scale: Tensor | 
     """Step non-empty ``updates``, at most :func:`_tensors_per_launch` sharing a group key, in one kernel launch."""
     index, hparams, num_programs = _launch_tables(updates)
     device = updates[0].tensors[0].device
-    # A pageable copy would synchronize the stream at the step's head.
-    index = index.pin_memory().to(device, non_blocking=True)
-    hparams = hparams.pin_memory().to(device, non_blocking=True)
-    _launch_fused(updates, index, hparams, num_programs, grad_scale, skip, _tensors_per_launch(device))
+    width = _tensors_per_launch(device)
+    if len(updates) > width:
+        # The Muse path batches the integer offsets and scalar hyperparameters in one DMA.
+        # An aligned view of the same device buffer restores the two tables for the stock SR kernel.
+        boundary = hparams.numel() * hparams.element_size()
+        packed = torch.empty(boundary + index.numel() * index.element_size(), dtype=torch.uint8, pin_memory=True)
+        packed[:boundary].view(hparams.dtype).view_as(hparams).copy_(hparams)
+        packed[boundary:].view(index.dtype).view_as(index).copy_(index)
+        data = packed.to(device, non_blocking=True)
+        hparams = data[:boundary].view(hparams.dtype).view_as(hparams)
+        index = data[boundary:].view(index.dtype).view_as(index)
+        width = triton.next_power_of_2(len(updates))
+    else:
+        index = index.pin_memory().to(device, non_blocking=True)
+        hparams = hparams.pin_memory().to(device, non_blocking=True)
+    _launch_fused(updates, index, hparams, num_programs, grad_scale, skip, width)
 
 
 def _scaled_grad(grad: Tensor, grad_scale: Tensor | None) -> Tensor:
@@ -388,7 +406,7 @@ def _eager_adam_bf16_step(
 
 class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
     """bf16 params take the fused Triton step (eager with ``use_triton=False`` or off CUDA), many per launch on
-    sm_100/103 and one elsewhere; fp32 params (``fp32_router`` / ``fp32_experts``) take plain AdamW."""
+    sm_100/103 and the Muse TP2 path, one elsewhere; fp32 params (``fp32_router`` / ``fp32_experts``) take plain AdamW."""
 
     def __init__(
         self,
@@ -410,8 +428,45 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
 
         super().__init__(params, {"lr": lr, "betas": betas, "eps": eps, "weight_decay": weight_decay})
         require_param_names(self.param_groups, type(self).__name__)
+        self._muse_packed = False
         self._use_triton = use_triton
-        self._grad_scale: Tensor | None = None
+        self._grad_scale: Tensor | tuple[Tensor, float] | None = None
+        self._cuda_hashes = (
+            name_hashes(self.param_groups, sr_param_index)
+            if use_triton
+            else None
+        )
+
+    def _take_step_skip(self, param_groups: list[dict]) -> Tensor | None:
+        """A skipped kernel preserves both moments. Only newly allocated state needs a snapshot."""
+        flag, self._armed_skip = self._armed_skip, None
+        self._state_before_step = [] if flag is not None else None
+        return flag
+
+    def settle_step(self, skipped: bool) -> None:
+        # Both launch paths increment every counter, including parameters without a gradient.
+        if skipped and self._state_before_step is not None:
+            for group in self.param_groups:
+                for param in group["params"]:
+                    self.state[param]["step"] -= 1
+        super().settle_step(skipped)
+
+    def state_dict(self):
+        """Include the zero moments of dormant text-training parameters in the usual checkpoint format."""
+        packed = super().state_dict()
+        if self._muse_packed:
+            for live, saved in zip(self.param_groups, packed["param_groups"], strict=True):
+                for p, index in zip(live["params"], saved["params"], strict=True):
+                    state = packed["state"].get(index)
+                    if state and "exp_avg" not in state:
+                        packed["state"][index] = dict(
+                            state, exp_avg=torch.zeros_like(p), exp_avg_sq=torch.zeros_like(p)
+                        )
+        return packed
+
+    def defer_grad_norm(self, norm: Tensor, limit: float) -> None:
+        """Compute the coefficient inside Adam after the global reduction."""
+        self._grad_scale = (norm.detach(), float(limit))
 
     def defer_grad_scale(self, scale: Tensor) -> None:
         """Multiply every gradient by ``scale`` (a device fp32 scalar) once, inside the next :meth:`step`. Each is
@@ -433,17 +488,30 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
 
         grad_scale, self._grad_scale = self._grad_scale, None
         skip = self._take_step_skip(self.param_groups)
+        if self._cuda_hashes is not None and try_step(self, _step_hparams, _SR_KEY, grad_scale, skip, set(), 1):
+            return loss
+        grad_scale = resolve_scale(grad_scale)
         # A full launch goes out at once, so the GPU starts on it while the host builds the rest.
         pending: dict[tuple, list[_FusedUpdate]] = defaultdict(list)
         fused_params = []
         for group in self.param_groups:
             # They carry the group's hyperparameters, so they live per group (and dtype).
+            # Only scalars are shared. Fresh gradients and name-keyed seeds stay per parameter.
+            scalars = {} if self._muse_packed else None
             flagged_operands: dict[torch.dtype, tuple[Tensor, ...]] = {}
             for p, name in zip(group["params"], group["param_names"], strict=True):
                 # A param with no grad counts too, so replicas whose grad presence differs agree on its seed's step.
-                state = self.state[p]
+                state = self.state.get(p)
                 if not state:
+                    if self._state_before_step is not None:
+                        self._state_before_step.append((p, None if state is None else {}))
+                    state = self.state[p]
                     state["step"] = 0
+                # On text batches the vision weights never receive a gradient. Keep their
+                # rounding counters current without allocating two dormant moment tensors.
+                if "exp_avg" not in state and (p.grad is not None or not self._muse_packed):
+                    if state["step"] and self._state_before_step is not None:
+                        self._state_before_step.append((p, dict(state)))
                     state["exp_avg"] = torch.zeros_like(p)
                     state["exp_avg_sq"] = torch.zeros_like(p)
                 state["step"] += 1
@@ -452,12 +520,17 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
 
                 if p.dtype == torch.bfloat16 and self._use_triton and p.is_cuda:
                     fused_params.append(p)
-                    update = _fused_update(p, name, state, group)
+                    update = _fused_update(p, name, state, group, scalars)
                     if not update.tensors[0].numel():
                         continue
                     launch = pending[update.group_key]
                     launch.append(update)
-                    if len(launch) == _tensors_per_launch(update.tensors[0].device):
+                    width = (
+                        _MUSE_TENSORS_PER_LAUNCH
+                        if self._muse_packed
+                        else _tensors_per_launch(update.tensors[0].device)
+                    )
+                    if len(launch) == width:
                         _fused_adam_bf16_step(launch, grad_scale, skip)
                         launch.clear()
                     continue
@@ -520,6 +593,7 @@ def adamw_bf16_optimizer_from_args(model: torch.nn.Module, args: Any, decay_para
         eps=args.adam_epsilon,
         weight_decay=args.weight_decay,
     )
+    optimizer._muse_packed = getattr(model, "_halo_muse_text_sft", False)
     if is_global_main_process():
         bf16_params = [p for g in grouped for p in g["params"] if p.dtype == torch.bfloat16]
         bf16_count = sum(p.numel() for p in bf16_params)
@@ -528,7 +602,7 @@ def adamw_bf16_optimizer_from_args(model: torch.nn.Module, args: Any, decay_para
         bf16_step = (
             "eager step"
             if launch_device is None
-            else f"fused Triton step, up to {_tensors_per_launch(launch_device)} per launch"
+            else f"fused Triton step, up to {_MUSE_TENSORS_PER_LAUNCH if optimizer._muse_packed else _tensors_per_launch(launch_device)} per launch"
         )
         logger.info(
             f"✓ AdamWBF16 optimizer: {bf16_count / 1e6:.1f}M bf16 params (SR, {bf16_step}), "

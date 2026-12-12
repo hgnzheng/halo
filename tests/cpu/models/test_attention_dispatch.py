@@ -200,6 +200,29 @@ def test_the_preferred_flash_backend_follows_the_architecture(capability, allow_
         assert attention_mod.preferred_flash_impl(allow_fa4=allow_fa4) == preferred
 
 
+@pytest.mark.parametrize("sm", [90, 100, 103, 120])
+def test_portable_attention_defaults(monkeypatch, sm):
+    monkeypatch.setattr(hardware.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(hardware.torch.cuda, "get_device_capability", lambda: divmod(sm, 10))
+    monkeypatch.delenv("FLASH_ATTENTION_DETERMINISTIC", raising=False)
+    expected = "flash_attention_3" if sm == 90 else "flash_attention_4"
+    assert attention_mod.preferred_flash_impl() == expected
+    monkeypatch.setenv("FLASH_ATTENTION_DETERMINISTIC", "1")
+    assert attention_mod.preferred_flash_impl() == ("flash_attention_2" if sm == 120 else expected)
+
+
+def test_explicit_fa4_uses_fa2_for_deterministic_sm120(monkeypatch):
+    monkeypatch.setattr(hardware.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(hardware.torch.cuda, "get_device_capability", lambda: (12, 0))
+    monkeypatch.setattr(attention_mod, "is_flash_attn_2_available", lambda: True)
+    monkeypatch.setenv("FLASH_ATTENTION_DETERMINISTIC", "1")
+    config = Qwen3Config(hidden_size=512, num_attention_heads=4, num_key_value_heads=2)
+    selected = attention_mod.resolve_attn_implementation(
+        config, "flash_attention_4", torch.bfloat16, sinks_policy=SinksPolicy.NEUTRALIZED
+    )
+    assert selected == "flash_attention_2"
+
+
 @pytest.mark.parametrize(
     ("hopper", "fa4_trains", "label"), [(True, True, "flash_attention_3"), (False, False, "flash_attention_2")]
 )

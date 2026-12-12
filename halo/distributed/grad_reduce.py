@@ -133,11 +133,10 @@ def _finish_flat_chunk(pending: _PendingChunk, *, divisor: float | None) -> None
     _scale_and_write_back(pending.buf, pending.flat, divisor)
     if not pending.scatter:
         return
-    offset = 0
-    for g in pending.bucket:
-        n = g.numel()
-        g.copy_(pending.flat[offset : offset + n].view_as(g))
-        offset += n
+    # A single foreach dispatch writes the reduced slices back to the
+    # original gradient storage, including the small replicated norm weights.
+    pieces = pending.flat.split([g.numel() for g in pending.bucket])
+    torch._foreach_copy_(pending.bucket, [v.view_as(g) for v, g in zip(pieces, pending.bucket, strict=True)])
 
 
 def reduce_grads_bucketed(
