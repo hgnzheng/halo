@@ -2,6 +2,7 @@
 """Distributed SFT (text or VLM): the model class follows the checkpoint, the data path the run."""
 
 import logging
+from contextlib import nullcontext
 
 from trl import SFTConfig
 
@@ -62,6 +63,7 @@ from halo.entrypoints.script import (
     run_trainer,
     with_distributed_teardown,
 )
+from halo.kernels import inkling_mini
 from halo.model_loading.dtype import resolve_quantization_config, resolve_training_dtype
 from halo.model_loading.parallel.loader import resolve_policy_attn_implementation
 from halo.model_loading.parallel.model_source import probe_checkpoint
@@ -364,6 +366,7 @@ def main():
         dist_args,
         script_prefix=f"sft{'-vlm' if is_vlm_checkpoint and not args.text_only_model else ''}",
         trainer_cls=DistributedSFTTrainer,
+        checkpoint_config=checkpoint_config,
         supports_init_from_scratch=True,
     )
     parallelism_config = context.parallelism_config
@@ -534,7 +537,13 @@ def main():
         callbacks=callbacks,
         **distributed_trainer_kwargs(args, parallelism_config, dataset_presharded=dataset_presharded),
     )
-    run_trainer(trainer, context, method_name="SFT", extra_start_log=[f"modality: {'vlm' if is_vlm else 'text'}"])
+    scope = nullcontext()
+    if inkling_mini.options.fp8_moe:
+        from halo.callbacks.inkling_fp8_moe import fp8_training  # noqa: PLC0415 - SM90 Triton kernels
+
+        scope = fp8_training(trainer)
+    with scope:
+        run_trainer(trainer, context, method_name="SFT", extra_start_log=[f"modality: {'vlm' if is_vlm else 'text'}"])
 
 
 if __name__ == "__main__":

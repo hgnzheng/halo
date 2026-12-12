@@ -29,6 +29,7 @@ from halo.optimizers.adamw_bf16 import (
     _SR_KEY,
     AdamWBF16,
     _adam_bf16_sr_kernel,
+    _device_capability,
     _divisibility,
     _fused_update,
     _FusedUpdate,
@@ -124,9 +125,9 @@ class _CudaParameter(nn.Parameter):
 
 @pytest.fixture
 def capability(monkeypatch):
-    _tensors_per_launch.cache_clear()
+    _device_capability.cache_clear()
     yield lambda major_minor: monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: major_minor)
-    _tensors_per_launch.cache_clear()
+    _device_capability.cache_clear()
 
 
 def _compiled_asm(

@@ -15,6 +15,8 @@ import triton
 import triton.language as tl
 from torch import Tensor
 
+from halo.kernels import inkling_mini
+from halo.kernels.inkling_triton_kernels_v5 import pack_adam_tables
 from halo.optimizers.param_groups import decay_groups
 from halo.optimizers.step_skip import DeviceStepSkipMixin, write_unless_skipped
 from halo.optimizers.stochastic_rounding import (
@@ -324,14 +326,128 @@ def _launch_fused(
 
 
 @functools.cache
+def _device_capability(device):
+    return torch.cuda.get_device_capability(device)
+
+
 def _tensors_per_launch(device: torch.device) -> int:
-    if torch.cuda.get_device_capability(device) in _MULTI_TENSOR_LAUNCH_CAPABILITIES:
+    capability = _device_capability(device)
+    if capability == (9, 0) and inkling_mini.options.batch_adam:
+        return _MAX_TENSORS_PER_LAUNCH
+    if capability in _MULTI_TENSOR_LAUNCH_CAPABILITIES:
         return _MAX_TENSORS_PER_LAUNCH
     return 1
 
 
+def compatible_anchor(update):
+    param, grad, *_ = update.tensors
+    return (
+        param.dtype == grad.dtype and param.data_ptr() % _DIVISIBILITY.value == grad.data_ptr() % _DIVISIBILITY.value
+    )
+
+
+def step_tables(updates):
+    index, hparams, programs = _launch_tables(updates)
+    param, grad, moment, variance = updates[0].tensors
+    # Grad buffers may be freed by zero_grad(set_to_none=True). All updates are BF16.
+    # Relocate the grad offsets onto the first parameter, which stays live between steps.
+    index[_ROW_GRAD.value] += (grad.data_ptr() - param.data_ptr()) // param.element_size()
+    host, split = pack_adam_tables(index, hparams, pin=False)
+    anchors = (param, param, moment, variance)
+    return host, split, programs, anchors
+
+
+class OptimizerGraph:
+    def __init__(self):
+        self.signature = self.graph = None
+        self.disabled = False
+
+    def run(self, groups, scale, skip):
+        device = groups[0][0].tensors[0].device
+        if (
+            self.disabled
+            or torch.cuda.is_current_stream_capturing()
+            or any(not compatible_anchor(group[0]) for group in groups)
+        ):
+            return False
+        entries = [step_tables(group) for group in groups]
+        stream = torch.cuda.current_stream(device)
+        signature = (
+            stream,
+            scale is not None,
+            skip is not None,
+            tuple(
+                (len(group), group[0].group_key, split, programs, tuple(t.data_ptr() for t in anchors))
+                for group, (_, split, programs, anchors) in zip(groups, entries, strict=True)
+            ),
+        )
+        # Delay capture until the same launch geometry has run once through the normal optimizer.
+        if signature != self.signature:
+            self.signature, self.graph = signature, None
+            return False
+        if self.graph is None:
+            self.data = [torch.empty_like(host, device=device) for host, *_ in entries]
+            self.scale = torch.empty_like(scale) if scale is not None else None
+            self.skip = torch.empty_like(skip) if skip is not None else None
+            self.anchors = [anchors for *_, anchors in entries]
+            graph = torch.cuda.CUDAGraph()
+            try:
+                with torch.cuda.graph(graph):
+                    for group, data, (_, split, programs, anchors) in zip(groups, self.data, entries, strict=True):
+                        bindings = [group[0]._replace(tensors=anchors), *group[1:]]
+                        _launch_fused(
+                            bindings,
+                            data[:split].view(torch.int64),
+                            data[split:].view(torch.float32),
+                            programs,
+                            self.scale,
+                            self.skip,
+                            triton.next_power_of_2(len(group)),
+                        )
+            except (RuntimeError, torch.OutOfMemoryError) as exc:
+                # No update was executed during recording. Run this step once in the ordinary path.
+                logger.warning("Inkling optimizer graph capture unavailable: %s", exc)
+                self.disabled = True
+                return False
+            self.graph = graph
+            logger.info("Inkling Wave 13 captured %d AdamW groups", len(groups))
+        for data, (host, *_) in zip(self.data, entries, strict=True):
+            data.copy_(host.pin_memory(), non_blocking=True)
+        if scale is not None:
+            self.scale.copy_(scale)
+        if skip is not None:
+            self.skip.copy_(skip)
+        self.graph.replay()
+        return True
+
+
+@functools.lru_cache(None)
+def _report_adam_group(count):
+    logger.info("Wave 5 AdamW grouped tensors=%d", count)
+
+
+def multi_tensor_adamw(updates, grad_scale, skip):
+    """One stochastic-rounding AdamW kernel for a compatible group of up to 256 tensors."""
+    _report_adam_group(len(updates))
+    index, hparams, programs = _launch_tables(updates)
+    device = updates[0].tensors[0].device
+    host, split = pack_adam_tables(index, hparams, pin=True)
+    data = host.to(device, non_blocking=True)
+    _launch_fused(
+        updates,
+        data[:split].view(torch.int64),
+        data[split:].view(torch.float32),
+        programs,
+        grad_scale,
+        skip,
+        triton.next_power_of_2(len(updates)),
+    )
+
+
 def _fused_adam_bf16_step(updates: Sequence[_FusedUpdate], grad_scale: Tensor | None, skip: Tensor | None) -> None:
     """Step non-empty ``updates``, at most :func:`_tensors_per_launch` sharing a group key, in one kernel launch."""
+    if inkling_mini.options.wave5_adam and len(updates) > 1:
+        return multi_tensor_adamw(updates, grad_scale, skip)
     index, hparams, num_programs = _launch_tables(updates)
     device = updates[0].tensors[0].device
     # A pageable copy would synchronize the stream at the step's head.
@@ -436,6 +552,14 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         # A full launch goes out at once, so the GPU starts on it while the host builds the rest.
         pending: dict[tuple, list[_FusedUpdate]] = defaultdict(list)
         fused_params = []
+        graph_groups = []
+        graph_mode = (
+            self._use_triton
+            and inkling_mini.options.optim_graph
+            and all(p.dtype == torch.bfloat16 and p.is_cuda for g in self.param_groups for p in g["params"])
+            and len({p.device for g in self.param_groups for p in g["params"]}) == 1
+        )
+
         for group in self.param_groups:
             # They carry the group's hyperparameters, so they live per group (and dtype).
             flagged_operands: dict[torch.dtype, tuple[Tensor, ...]] = {}
@@ -458,7 +582,10 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                     launch = pending[update.group_key]
                     launch.append(update)
                     if len(launch) == _tensors_per_launch(update.tensors[0].device):
-                        _fused_adam_bf16_step(launch, grad_scale, skip)
+                        if graph_mode:
+                            graph_groups.append(launch.copy())
+                        else:
+                            _fused_adam_bf16_step(launch, grad_scale, skip)
                         launch.clear()
                     continue
                 beta1, beta2, step_size, bc2_sqrt, eps, wd_factor = _step_hparams(group, state["step"])
@@ -502,9 +629,17 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                 denom = (exp_avg_sq.sqrt() / bc2_sqrt).add_(denom_eps)
                 p_data.addcdiv_(exp_avg, denom, value=-step_size)
 
-        for launch in pending.values():
-            if launch:
-                _fused_adam_bf16_step(launch, grad_scale, skip)
+        tail = [group for group in pending.values() if group]
+        if graph_mode and (graph_groups or tail):
+            if not hasattr(self, "_inkling_graph"):
+                self._inkling_graph = OptimizerGraph()
+            groups = graph_groups + tail
+            if not self._inkling_graph.run(groups, grad_scale, skip):
+                for group in groups:
+                    _fused_adam_bf16_step(group, grad_scale, skip)
+        else:
+            for group in tail:
+                _fused_adam_bf16_step(group, grad_scale, skip)
         if fused_params:
             torch.autograd.graph.increment_version(fused_params)
         return loss

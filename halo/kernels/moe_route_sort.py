@@ -125,17 +125,71 @@ def _place_kernel(
     tl.store(inv_map_ptr + tl.reshape(slot, ROWS, K_PAD), row_dest, mask=tl.reshape(exists, ROWS, K_PAD))
 
 
+@triton.jit
+def _place_inkling_ep1(
+    Expert,
+    Weight,
+    Shift,
+    Dest,
+    Token,
+    SortedWeight,
+    SortedExpert,
+    Inv,
+    NROWS: tl.constexpr,
+    E: tl.constexpr,
+    K: tl.constexpr,
+    ROWS: tl.constexpr,
+    BITS: tl.constexpr,
+):
+    # EP1 owns all eight slots. Compute each slot's place among *this token's*
+    # expert IDs before sorting. This is also its position in the output row of
+    # inv_map because placement orders by (expert, original slot).
+    lane = tl.arange(0, ROWS * K)
+    slot = tl.program_id(0) * (ROWS * K) + lane
+    valid = slot < NROWS * K
+    expert = tl.load(Expert + slot, valid, E).to(tl.int32)
+    rank = tl.full((ROWS * K,), 0, tl.int32)
+    for other in tl.static_range(K):
+        neighbor = tl.gather(expert, (lane // K) * K + other, 0)
+        rank += ((neighbor < expert) | ((neighbor == expert) & (other < lane % K))).to(tl.int32)
+    packed = tl.sort((expert << BITS) | lane)
+    se, src = packed >> BITS, packed & ((1 << BITS) - 1)
+    active = (se >= 0) & (se < E)
+    start = tl.load(Shift + tl.program_id(0) * E + se, active, 0)
+    dest = start + lane
+    orig = tl.program_id(0) * (ROWS * K) + src
+    row = orig // K
+    tl.store(Token + dest, row, active)
+    tl.store(SortedWeight + dest, tl.load(Weight + orig, active, 0), active)
+    tl.store(SortedExpert + dest, se, active)
+    tl.store(Dest + orig, dest, active)
+    tl.store(Inv + row * K + tl.gather(rank, src, 0), dest, active)
+
+
+@triton.jit
+def _unsort_inkling_weights(DY, Dest, DW, N: tl.constexpr, STRIDE: tl.constexpr, B: tl.constexpr):
+    i = tl.program_id(0) * B + tl.arange(0, B)
+    pos = tl.load(Dest + i, i < N, 0)
+    grad = tl.load(DY + pos * STRIDE, i < N, 0)
+    tl.store(DW + i, grad, i < N)
+
+
 class _CountingSort(torch.autograd.Function):
     """Only the gate weights carry a gradient, each slot's read back at its sorted position."""
 
     @staticmethod
     def forward(
-        ctx, weights: torch.Tensor, experts: torch.Tensor, num_local_experts: int, counts: tuple[int, ...] | None
+        ctx,
+        weights: torch.Tensor,
+        experts: torch.Tensor,
+        num_local_experts: int,
+        counts: tuple[int, ...] | None,
+        mini_bf16=False,
     ):
         n_rows, top_k = experts.shape
         device = experts.device
         k_pad = triton.next_power_of_2(top_k)
-        rows = _BLOCK_SLOTS // k_pad
+        rows = (128 if mini_bf16 else _BLOCK_SLOTS) // k_pad
         e_pad = triton.next_power_of_2(num_local_experts)
         n_blocks = triton.cdiv(n_rows, rows)
         n_valid = n_rows * top_k if counts is None else sum(counts)
@@ -146,7 +200,7 @@ class _CountingSort(torch.autograd.Function):
         ok = torch.empty(1, dtype=torch.int32, device=device)
         dest = torch.empty(n_rows * top_k, dtype=torch.int32, device=device)
         sorted_token_idx = torch.empty(n_valid, dtype=torch.long, device=device)
-        sorted_weights = torch.empty(n_valid, dtype=weights.dtype, device=device)
+        sorted_weights = torch.empty(n_valid, dtype=torch.bfloat16 if mini_bf16 else weights.dtype, device=device)
         sorted_expert_ids = torch.empty(n_valid, dtype=experts.dtype, device=device)
         inv_map = torch.empty((n_rows, top_k), dtype=torch.long, device=device)
         block = {"TOP_K": top_k, "K_PAD": k_pad, "ROWS": rows, "E_PAD": e_pad}
@@ -156,21 +210,39 @@ class _CountingSort(torch.autograd.Function):
         )
         # Before the placement, as a wrong total would write past the outputs the counts sized or leave them short.
         torch._assert_async(ok, NONLOCAL_EXPERT_ID_MESSAGE if counts is None else RECEIVE_COUNTS_DISAGREE)
-        _place_kernel[(n_blocks,)](
-            experts,
-            weights,
-            shift,
-            dest,
-            sorted_token_idx,
-            sorted_weights,
-            sorted_expert_ids,
-            inv_map,
-            n_rows,
-            num_local_experts,
-            n_valid,
-            LANE_BITS=_LANE_BITS,
-            **block,
-        )
+        ctx.mini_bf16 = mini_bf16
+        if mini_bf16:
+            _place_inkling_ep1[(n_blocks,)](
+                experts,
+                weights,
+                shift,
+                dest,
+                sorted_token_idx,
+                sorted_weights,
+                sorted_expert_ids,
+                inv_map,
+                n_rows,
+                num_local_experts,
+                top_k,
+                rows,
+                7,
+            )
+        else:
+            _place_kernel[(n_blocks,)](
+                experts,
+                weights,
+                shift,
+                dest,
+                sorted_token_idx,
+                sorted_weights,
+                sorted_expert_ids,
+                inv_map,
+                n_rows,
+                num_local_experts,
+                n_valid,
+                LANE_BITS=_LANE_BITS,
+                **block,
+            )
         ctx.save_for_backward(dest)
         ctx.weights_shape = weights.shape
         ctx.mark_non_differentiable(sorted_token_idx, sorted_expert_ids, offs, inv_map)
@@ -181,8 +253,19 @@ class _CountingSort(torch.autograd.Function):
     @staticmethod
     def backward(ctx, _token_grad, sorted_weights_grad, _expert_grad, _offs_grad, _inv_map_grad):
         if sorted_weights_grad is None:
-            return None, None, None, None
+            return (None,) * len(ctx.needs_input_grad)
         (dest,) = ctx.saved_tensors
+        if ctx.mini_bf16:
+            grad = torch.empty(ctx.weights_shape, dtype=torch.float32, device=dest.device)
+            _unsort_inkling_weights[(triton.cdiv(dest.numel(), 256),)](
+                sorted_weights_grad,
+                dest,
+                grad,
+                dest.numel(),
+                sorted_weights_grad.stride(0),
+                256,
+            )
+            return grad, None, None, None, None
         # The zero padded on at n_valid is every non-local slot's gradient. gather, as index_select takes a separate
         # kernel for an index of up to 16 rows: one kernel at every receive size, loaded by the warm-up.
         grad = F.pad(sorted_weights_grad, (0, 1)).gather(0, dest)
@@ -191,6 +274,12 @@ class _CountingSort(torch.autograd.Function):
 
 # Eager under torch.compile, as its kernels are already fused and, traced, the host counts would become graph inputs
 # that change every step.
+@torch.compiler.disable
+def sort_inkling_ep1(experts, weights, num_experts):
+    """128 experts, top-8, valid local IDs, FP32 gate weights consumed in BF16."""
+    return _CountingSort.apply(weights, experts, num_experts, None, True)
+
+
 @torch.compiler.disable
 def _counting_sort(
     experts: torch.Tensor, weights: torch.Tensor, num_local_experts: int, counts: tuple[int, ...] | None

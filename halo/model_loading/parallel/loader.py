@@ -182,6 +182,14 @@ def _load_undistributed_model(
     )
     if wraps_experts:
         model = apply_ep_layers(model, ep_config)
+    if getattr(pc, "frozen_quantized_experts", False):
+        from halo.model_loading.parallel.inkling_mini_banks import (  # noqa: PLC0415 - load only for Mini training
+            install_mini_banks,
+        )
+
+        if not wraps_experts or pc.world_size != 1 or pc.ep_size != 1:
+            raise ValueError("Packed Mini EP1 requires a single grouped-GEMM device")
+        install_mini_banks(model, source.local_dir)
     mode = "Grouped GEMM EP layers (no EP distribution)" if wraps_experts else "standard DDP"
     if is_global_main_process():
         logger.info(f"Model loaded with {mode}")

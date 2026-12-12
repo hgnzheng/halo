@@ -3,12 +3,15 @@ step. Policies replay the same forward, so losses and gradients match full check
 
 from __future__ import annotations
 
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
+from functools import wraps
 from typing import Any
 
 import torch
 from transformers.modeling_layers import GradientCheckpointingLayer
 
+from halo.models.gradient_checkpointing import in_backward_pass
 from halo.models.introspection.module_tree import backbone_with_layers, decoder_layers
 from halo.models.introspection.unwrapping import base_transformers_model
 
@@ -194,6 +197,39 @@ def plan_layers(model: torch.nn.Module) -> list[GradientCheckpointingLayer]:
     backbone = backbone_with_layers(base_transformers_model(model))
     layers = list(decoder_layers(backbone)) if backbone is not None else []
     return layers if all(isinstance(layer, GradientCheckpointingLayer) for layer in layers) else []
+
+
+@contextmanager
+def count_decoder_visits(model):
+    """Count one microbatch. Module entry sees the original call, including layers with checkpointing off.
+    On replay Transformers may call the checkpointed function directly, bypassing module hooks."""
+    visits = [0, 0]
+
+    def original(layer, args):
+        if not in_backward_pass():
+            visits[0] += 1
+
+    def observe(checkpoint):
+        @wraps(checkpoint)
+        def measured(function, *args, **kwargs):
+            def body(*inputs, **named):
+                if in_backward_pass():
+                    visits[1] += 1
+                return function(*inputs, **named)
+
+            return checkpoint(body, *args, **kwargs)
+
+        return measured
+
+    with ExitStack() as restore:
+        for layer in plan_layers(model):
+            handle = layer.register_forward_pre_hook(original)
+            restore.callback(handle.remove)
+            checkpoint = getattr(layer, "_gradient_checkpointing_func", None)
+            if checkpoint is not None:
+                restore.callback(setattr, layer, "_gradient_checkpointing_func", checkpoint)
+                layer._gradient_checkpointing_func = observe(checkpoint)
+        yield visits
 
 
 def apply_checkpointing_policy(model: torch.nn.Module, every_n_layers: int) -> int:

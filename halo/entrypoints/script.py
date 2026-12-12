@@ -19,6 +19,7 @@ from halo.callbacks.factory import build_run_callbacks, reorder_integration_call
 from halo.callbacks.gradient_checkpointing_plan import build_gradient_checkpointing_plan_callback
 from halo.config_validation import differs_from_default
 from halo.configs.parallelism_arguments import (
+    configure_mini_training,
     parallelism_config_from_args,
     reject_frozen_experts_without_peft_adapters,
     reject_peft_adapters_under_init_from_scratch,
@@ -136,6 +137,7 @@ def init_training_script(
     split_expert_lora: bool = True,
     supports_init_from_scratch: bool = False,
     row_sources: tuple = (),
+    checkpoint_config=None,
 ) -> ScriptContext:
     """The pre-model phase, in the order every script depends on: device bind, ``ParallelismConfig``, run setup and
     resume resolution. ``trainer_cls`` supplies the CP/PP/low-precision gates, so a refused mode fails before any load.
@@ -151,6 +153,14 @@ def init_training_script(
     # here) and after the device bind (the gather runs over NCCL).
     agree_rank_uniform_env()
 
+    configure_mini_training(
+        dist_args,
+        model_config,
+        training_config,
+        trainer_cls,
+        checkpoint_config,
+        checkpoint_plan=getattr(args, "gradient_checkpointing_plan", "off"),
+    )
     reject_frozen_experts_without_peft_adapters(dist_args, model_config)
     if supports_init_from_scratch:  # elsewhere parallelism_config_from_args refuses init_from_scratch itself
         reject_peft_adapters_under_init_from_scratch(dist_args, model_config)

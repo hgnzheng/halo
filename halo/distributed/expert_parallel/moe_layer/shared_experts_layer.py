@@ -132,8 +132,11 @@ class EPGroupLimitedMoELayerBase(EPSharedExpertsMoELayerBase):
 
         topk_indices = torch.topk(scores_for_select, k=self.top_k, dim=-1, sorted=False)[1]
         topk_indices = self._apply_routing_replay(topk_indices)
+        return topk_indices, self._picked_gate_weights(gate_scores, topk_indices)
+
+    def _picked_gate_weights(self, gate_scores: torch.Tensor, topk_indices: torch.Tensor) -> torch.Tensor:
+        """Gather and scale unbiased weights after selection and any routing replay."""
         topk_weights = gate_scores.gather(1, topk_indices)
         if self.norm_topk_prob:
             topk_weights = self._renormalize_topk_weights(topk_weights)
-        topk_weights = topk_weights * self.routed_scaling_factor
-        return topk_indices, topk_weights
+        return topk_weights * self.routed_scaling_factor

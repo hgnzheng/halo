@@ -115,6 +115,37 @@ Read from the environment (not the YAML); set in the launch command / `.env`. To
 
 | Variable | Default | Description |
 |---|---|---|
+| `HALO_OPT_INKLING_DIRECT_DX` | `0` | Mini on Hopper. Read forward expert weights in the input-gradient kernel. |
+| `HALO_OPT_INKLING_QUACK_NORM` | `0` | Mini on Hopper. Use Quack for attention input and final RMS normalization. |
+| `HALO_OPT_INKLING_QUACK_HEAD` | `0` | Mini on Hopper. Use Quack to reduce the capped vocabulary tiles. |
+| `HALO_OPT_INKLING_STATIC_HEAD` | `0` | Mini on Hopper. Capture all head tiles in a single graph. |
+| `HALO_OPT_INKLING_W13_MEASURED_TAPES`, `HALO_OPT_INKLING_W13_HYBRID_RETENTION` | `1` | Mini on Hopper. Measure all BF16 visits or sample one FP8 visit. Allow partial expert retention. |
+| `HALO_OPT_INKLING_W13_HEAD_GRAPH`, `HALO_OPT_INKLING_W13_OPTIMIZER_GRAPH` | `1` | Mini on Hopper. Replay the frozen head and grouped AdamW updates. |
+| `HALO_OPT_INKLING_W13_PRE_ROUTE_QUANT`, `HALO_OPT_INKLING_W13_ROUTED_ROW_IDS` | `1` | Mini on Hopper. Quantize before expert expansion and keep sorted expert IDs. |
+| `HALO_OPT_INKLING_W13_QUANT_WARPS` | `4` | Mini on Hopper. Set the number of warps per quantized row to 4 or 8. |
+| `HALO_OPT_INKLING_W13_GROUPED` | `auto` | Mini on Hopper. Use native grouped FP8 products by default. Select `triton` to use the alternative kernel. The single-bank path cannot use `deepgemm`. |
+| `HALO_OPT_INKLING_W13_CONV`, `HALO_OPT_INKLING_W13_RESIDUAL_TILED`, `HALO_OPT_INKLING_W13_SINK_BACKWARD` | `0` | Mini on Hopper. Enable the alternative convolution, residual or attention kernels. |
+| `HALO_INKLING_FP8` | `0` | Single-device Mini LoRA on Hopper. Only `1` enables shared FP8 expert weights, FP8 forward and input-gradient products, and the tiled loss by default. Unset or `0` keeps BF16. |
+| `HALO_OPT_INKLING_W8_ADAPTIVE_GC` | `48` | Mini on Hopper. Cap retained decoder visits. |
+| `HALO_OPT_INKLING_W8_CHUNKED_LM_HEAD` | auto | Tile the output head by default with FP8 experts only. |
+| `HALO_OPT_INKLING_W9_POLICY` | `visits` | Choose visits, gate, experts or mixed retention. |
+| `HALO_OPT_INKLING_W9_ATTN_SAVED_PROBS` | `1` | Mini on Hopper. Reuse probabilities during attention backward. |
+| `HALO_OPT_INKLING_BATCH_MSG_READ` | `12` | Mini on Hopper. Group reads from up to twelve message layers. |
+| `HALO_OPT_INKLING_MESSAGE_CACHE`, `HALO_OPT_INKLING_MASK_CACHE`, `HALO_OPT_INKLING_FROZEN_SAVES` | `1` | Mini on Hopper. Cache message values and masks and omit unneeded frozen tensors. |
+| `HALO_OPT_INKLING_BATCH_ADAM`, `HALO_OPT_INKLING_WAVE5_ADAM` | `1` | Mini on Hopper. Group Mini AdamW updates. |
+| `HALO_OPT_INKLING_BATCH_FLEX`, `HALO_OPT_INKLING_W7_BATCH2` | auto, `1` | Batch attention by default under tolerance-based admission. Enable batched message operations where supported. |
+| `HALO_OPT_INKLING_LOOP_GRADIENTS` | `1` | Try the ordered three-visit LoRA weight gradients when the operand storage and all BF16 visits fit. The reduction requires a multiple of 32 tokens. |
+| `HALO_OPT_INKLING_LOOP_GRAPH`, `HALO_OPT_INKLING_WAVE5`, `HALO_OPT_INKLING_WAVE6` | `1` | Mini on Hopper. Enable full-loop replay and the Mini kernel candidates. |
+| `HALO_OPT_INKLING_TRITON_ATTN`, `HALO_OPT_INKLING_W6_ATTENTION`, `HALO_OPT_INKLING_W7_ATTN_TILE` | `1` | Mini on Hopper. Use tiled sink attention during admission. |
+| `HALO_OPT_INKLING_W6_ALLCLOSE` | auto | BF16 requires bitwise equality. FP8 enables tolerance checks for fusion admission. These require finite values, cosine similarity ≥ 0.995 and relative norm error < 0.5% for nonzero tensors. Zero requires bitwise equality. |
+| `HALO_OPT_INKLING_W7_CLIP`, `HALO_OPT_INKLING_W7_DYNAMIC_CONV`, `HALO_OPT_INKLING_W7_GATE_PAIR`, `HALO_OPT_INKLING_W7_OUTPUT_GATE`, `HALO_OPT_INKLING_W7_RMS_ROWS` | `1` | Mini on Hopper. Fuse clipping, dynamic convolution, gating and small norms. |
+| `HALO_OPT_INKLING_W7_ROUTER`, `HALO_OPT_INKLING_W7_ROUTE_SORT` | `1` | Mini on Hopper. Cache the float router and sort local routes. |
+| `HALO_OPT_INKLING_W7_LORA_SPLIT`, `HALO_OPT_INKLING_FUSE_LORA`, `HALO_OPT_INKLING_FUSE_SWIGLU`, `HALO_OPT_INKLING_SWIGLU` | `1` | Mini on Hopper. Enable adapter and expert activation kernels. |
+| `HALO_OPT_INKLING_FROZEN_QUANT` | `auto` | Mini on Hopper. Override the frozen expert loading policy. |
+| `HALO_OPT_INKLING_PACKED_GEMM` | `stock` | Mini on Hopper. Select the grouped kernel for packed weights. |
+| `HALO_OPT_INKLING_SM90_TILE` | auto | Use the stock FlexAttention tile under exact admission and `128x64` otherwise. |
+| `HALO_OPT_INKLING_CONV4`, `HALO_OPT_INKLING_TRITON_GATE`, `HALO_OPT_INKLING_CUDA_GRAPH`, `HALO_OPT_INKLING_FULL_TRUNK_GRAPH` | `0` | Mini on Hopper. Select alternative convolution, message or regional graph implementations. |
+| `HALO_OPT_INKLING_EXPERT_EPILOGUE_FUSE`, `HALO_OPT_INKLING_FROZEN_BWD`, `HALO_OPT_INKLING_LIGER_FLCE` | `0` | Mini on Hopper. Enable alternative expert epilogues, frozen backward or Liger loss. |
 | `DIST_SHARED_FILESYSTEM` | `1` | Umbrella for both sides: `1` = shared FS (only global rank 0 writes downloads/checkpoints); `0` = per-node local disk (each node's local rank 0 writes). Must be identical on every rank — the flags select the coordination scope, so `init_distributed()` broadcasts rank 0's *resolved* values for all three and warns any rank whose env disagreed. See [Filesystem Handling](../data/filesystem-handling.md). |
 | `DIST_INPUT_SHARED_FILESYSTEM` | umbrella | Read side only (model/dataset downloads, dataset map/pack, HF caches): picks the `fs_aware_main_first` coordination scope and `is_fs_load_rank()`. Falls back to the umbrella while unset, and wins over it once set. Set `0` with a shared umbrella when a multi-node NFS/EFS mount returns stale file handles on cross-node cache reads. Multi-node runs probe `HF_HUB_CACHE` and `HF_DATASETS_CACHE` against it at startup and raise on a contradiction in either direction. |
 | `DIST_OUTPUT_SHARED_FILESYSTEM` | umbrella | Write side only (checkpoints, `run.log`, dumped artifacts): picks `is_fs_save_rank()`. Falls back to the umbrella while unset, and wins over it once set. Non-shared forces `save_on_each_node` on and rejects a multi-node sharded-EP save (per-rank shards scatter across nodes with no gather path); shared forces it off across nodes, where every node's local rank 0 would write and rotate the same files. Multi-node runs probe the declaration against the filesystem at startup and raise on a contradiction in either direction. |

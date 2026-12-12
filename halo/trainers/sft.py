@@ -13,9 +13,11 @@ from trl import SFTTrainer
 from trl.trainer.utils import entropy_from_logits
 
 from halo.distributed.context_parallel.sequence_chunks import cp_local_targets, cp_shift_against_full_labels
+from halo.kernels import inkling_mini
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
 from halo.models.attention.tree_plan import TREE_ATTENTION_KEY
+from halo.models.gradient_checkpointing_plan import count_decoder_visits
 from halo.models.introspection.unwrapping import base_transformers_model
 from halo.models.moe.balancing import expert_load_token_weights
 from halo.models.moe.config_fields import require_router_aux_loss_coef
@@ -88,8 +90,12 @@ def _record_loss_metrics(
         metrics.fraction("entropy", (entropy_from_logits(shift_logits) * mask).sum(), tokens)
     elif labels is not None and getattr(outputs, "token_accuracy", None) is not None:
         targets = labels[:, 1:] if cp_shard is None else cp_local_targets(labels, *cp_shard)
+        if getattr(outputs, "token_entropy_sum", None) is not None and inputs.get("shift_labels") is not None:
+            targets = inputs["shift_labels"]
         tokens = (targets != LABEL_IGNORE_INDEX).sum()
         metrics.fraction("mean_token_accuracy", outputs.token_accuracy * tokens, tokens)
+        if (entropy_sum := getattr(outputs, "token_entropy_sum", None)) is not None:
+            metrics.fraction("entropy", entropy_sum, tokens)
     # The whole batch on every rank, padding-free rows by their length: the flush divides the world sum by the ranks
     # sharing a batch. Only train advances the run's counter; eval contributes a structural zero.
     attention_mask = inputs.get("attention_mask")
@@ -149,6 +155,16 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
 
         self._loss_metrics = {"train": WorldMetrics(), "eval": WorldMetrics()}
 
+    def training_step(self, model, inputs, num_items_in_batch=None):
+        step = super().training_step
+        if self.state.global_step == 0 and self._mini_sft and not getattr(self, "_reported_mini_visits", False):
+            with count_decoder_visits(self.model) as visits:
+                loss = step(model, inputs, num_items_in_batch)
+            logger.info("Inkling step 1 microbatch 1 original_decoder_visits=%d recomputed_decoder_visits=%d", *visits)
+            self._reported_mini_visits = True
+            return loss
+        return step(model, inputs, num_items_in_batch)
+
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
         """Under CP, the wrapper's loss on this rank's chunk. Metrics are recorded for the once-per-log flush, where
         TRL gathers and reads them per micro-batch."""
@@ -166,6 +182,21 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
             loss, outputs = Trainer.compute_loss(self, model, inputs, return_outputs=True)
         else:
             self._add_trl_forward_inputs(inputs, prediction_loss_only)
+            if self._capture_mini_trunk and self.model.training:
+                torch.compiler.cudagraph_mark_step_begin()
+            if (
+                labels is not None
+                and labels.is_cuda
+                and self._mini_sft
+                and self.model.training
+                and not return_outputs
+                and not self.aux_loss_enabled
+                and self.compute_loss_func is None
+                and self.label_smoother is None
+                and self.args.loss_type in (None, "nll")
+                and (inkling_mini.options.liger_flce or inkling_mini.options.w8_chunked_head)
+            ):
+                inputs = {**inputs, "_halo_inkling_loss_only": True}
             tree_plan = inputs.get(TREE_ATTENTION_KEY)
             with expert_load_token_weights(None if tree_plan is None else tree_plan["leaf_count"]):
                 loss, outputs = Trainer.compute_loss(
@@ -177,6 +208,42 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
             self._loss_metrics["train" if training else "eval"], outputs, inputs, labels, cp_shard, training=training
         )
         return (loss, outputs) if return_outputs else loss
+
+    @cached_property
+    def _capture_mini_trunk(self) -> bool:
+        if not self._mini_sft:
+            return False
+        from halo.models.families.inkling2_trunk import (  # noqa: PLC0415 - load only for Mini training
+            FULL_TRUNK,
+            arm_checkpointed_trunk,
+        )
+
+        if inkling_mini.options.loop_graph:
+            from halo.models.families.inkling2_replay import (  # noqa: PLC0415 - load only for Mini training
+                install_full_loop,
+            )
+
+            if FULL_TRUNK:
+                raise ValueError("Select one Inkling graph owner")
+            texts = [m for m in self.model.modules() if type(m).__name__ == "Inkling2LoopTextModel"]
+            if len(texts) != 1:
+                raise ValueError("Wave 5 requires one Mini text decoder")
+            install_full_loop(texts[0])
+            return False  # only the Inductor regional path marks a compiler graph-tree step
+        if not FULL_TRUNK:
+            return False
+        if (self.args.gradient_checkpointing_kwargs or {}).get("use_reentrant") is not True:
+            return False
+        return arm_checkpointed_trunk(self._top_level_model())
+
+    @cached_property
+    def _mini_sft(self) -> bool:
+        return (
+            type(self) is DistributedSFTTrainer
+            and getattr(self.parallelism_config, "world_size", None) == 1
+            and getattr(getattr(base_transformers_model(self.model), "config", None), "model_type", None)
+            == "inkling2_loop"
+        )
 
     def _add_trl_forward_inputs(self, inputs, prediction_loss_only: bool | None) -> None:
         """The forward inputs ``SFTTrainer.compute_loss`` adds: router logits where TRL weighs the aux loss and, under

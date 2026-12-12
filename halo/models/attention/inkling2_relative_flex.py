@@ -1,19 +1,25 @@
 """The ``inkling2_relative_flex`` attention: Inkling 2's attention layers on compiled FlexAttention, the relative
 logits read per score at their compact ``[batch, heads, q_len, rel_extent]`` size, the sinks applied from the softmax
-normalizer, and causality, the sliding window, padding and packed documents in one block mask per row and forward. A
+normalizer, and causality, the sliding window, padding and packed documents in forward-scoped block masks. A
 KV-cache decode step runs the eager attention."""
 
 from __future__ import annotations
 
 import logging
+from contextlib import ExitStack
 from typing import NamedTuple
 
 import torch
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
+from torch._dynamo import config as dynamo
+from torch._functorch import config as aot
 from torch.nn.attention.flex_attention import AuxRequest, BlockMask, create_block_mask, flex_attention
 from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS, eager_mask, flash_attention_mask
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+
+from halo.kernels import inkling_mini
+from halo.models.families.inkling2_trunk import eager_boundary
 
 logger = logging.getLogger(__name__)
 
@@ -31,19 +37,34 @@ _ATTENTION_CLASSES = (
     inkling2_loop_modeling.Inkling2LoopFullAttention,
 )
 
+_MINI_ATTENTION_CLASSES = _ATTENTION_CLASSES[2:]
+
 # Backward tiles of the 16-bit head_dim-128 kernels: the defaults, with a score_mod reading a captured tensor, exceed
 # SM100's 227 KiB of shared memory per block. fp32 inputs keep the defaults, whose fp32 accumulation these tiles drop.
 _KERNEL_OPTIONS = {"BLOCK_M1": 32, "BLOCK_N1": 64, "BLOCK_M2": 64, "BLOCK_N2": 32}
 
+
+def _kernel_options(query):
+    if query.dtype == torch.float32:
+        return None
+    tile = inkling_mini.options.sm90_tile
+    if tile == "stock" or not query.is_cuda or torch.cuda.get_device_capability(query.device) != (9, 0):
+        return _KERNEL_OPTIONS
+    if tile not in ("64x64", "128x64"):
+        raise ValueError("HALO_OPT_INKLING_SM90_TILE must be stock, 64x64 or 128x64")
+    m = 64 if tile == "64x64" else 128
+    # Backward uses dual tiles for dKV and dQ. For dKV M1 must divide N1,
+    # for dQ N2 must divide M2 (PyTorch flex backward template).
+    return {"BLOCK_M": m, "BLOCK_N": 64, "BLOCK_M1": 64, "BLOCK_N1": m, "BLOCK_M2": m, "BLOCK_N2": 64}
+
+
 # FlexAttention's block-sparsity tile.
 _TILE = 128
-# Dynamo specializes an axis of size 1, so every call is one row of more than one tile: a batch runs row by row, and a
-# shorter row is padded to this length.
+# Keep the sequence dimension in the multi-tile shape family for short inputs.
 _MIN_ROW_LENGTH = _TILE + 1
 
-# Every call has one shape family per attention signature (heads, widths, relative extent and scaling of the layer; all
-# inputs requiring grad or none), so it compiles twice per signature, a training and a forward-only graph, both at
-# warm-up. Dynamic, so each micro-batch's length reuses the graph.
+# The row fallback warms one training and one forward-only graph per attention signature.
+# A batched call may specialize additional graphs for shared and per-row masks.
 _compiled_flex = torch.compile(flex_attention, dynamic=True)
 # Compiled, the mask function fuses into the block reduction, so no dense ``[q_len, kv_len]`` mask is built.
 _compiled_block_mask = torch.compile(create_block_mask, dynamic=True)
@@ -82,40 +103,108 @@ def _row_block_mask(first: torch.Tensor, valid: torch.Tensor) -> BlockMask:
         return _compiled_block_mask(mask_mod, B=1, H=None, Q_LEN=length, KV_LEN=length, device=first.device)
 
 
-def _row_block_masks(
-    position_ids: torch.Tensor, padding_mask: torch.Tensor | None, window: int | None, batch: int, length: int
-) -> list[BlockMask]:
-    """One mask per batch row, each over ``max(length, _MIN_ROW_LENGTH)`` tokens: a padding token past ``length``
-    reaches itself alone. ``position_ids`` is ``[batch, seq]`` or one ``[1, seq]`` row every batch row shares."""
-    cache = getattr(position_ids, _BLOCK_MASKS_ATTR, None)
-    if cache is None:
-        cache = {}
-        setattr(position_ids, _BLOCK_MASKS_ATTR, cache)
-    key = (window, batch, length)
-    entry = cache.get(key)
-    if entry is not None and entry[0] is padding_mask:
-        return entry[1]
+def _batch_block_mask(first, valid):
+    rows, length = first.shape
 
+    # A single mask plane broadcasts across the real batch. mask_mod still
+    # receives the attention batch index when Flex evaluates partial tiles.
+    def mask_mod(b, h, q_idx, kv_idx):
+        row = 0 if rows == 1 else b
+        return (kv_idx <= q_idx) & (kv_idx >= first[row, q_idx]) & (valid[row, kv_idx] > 0)
+
+    with torch.no_grad(), torch.autocast(first.device.type, enabled=False):
+        return _compiled_block_mask(mask_mod, B=rows, H=None, Q_LEN=length, KV_LEN=length, device=first.device)
+
+
+def _tensor_version(t):
+    return None if t is None or t.is_inference() else t._version
+
+
+def _prefill_bounds(position_ids, padding_mask, window, batch, length):
     first = _first_keys(position_ids, window, batch, length)
-    if padding_mask is None:
-        valid = torch.ones(batch, length, dtype=torch.int32, device=first.device)
-    else:
-        valid = padding_mask.bool().to(torch.int32)
+    valid = torch.ones_like(first) if padding_mask is None else padding_mask.bool().to(torch.int32).expand(batch, -1)
+    return first, valid
+
+
+def _cached_prefill_bounds(position_ids, mask, window, batch, length):
+    # The full-loop replay owns static position/mask tensors. Its warm forward
+    # populates these descriptors before capture, and guards their values on replay.
+    if (
+        not inkling_mini.options.mask_cache
+        or position_ids.is_inference()
+        or (mask is not None and mask.is_inference())
+    ):
+        return _prefill_bounds(position_ids, mask, window, batch, length)
+    if window is not None and window >= length:
+        window = None
+    cache = getattr(position_ids, "_inkling2_prefill_bounds", None)
+    if cache is None:
+        cache = position_ids._inkling2_prefill_bounds = {}
+    key = window, batch, length
+    versions = position_ids._version, _tensor_version(mask)
+    entry = cache.get(key)
+    if entry is None or entry[0] is not mask or entry[1] != versions:
+        if window is None:
+            first, valid = _prefill_bounds(position_ids, mask, None, batch, length)
+            bounds = first.contiguous(), valid.contiguous()
+        else:
+            # Both layer types read the same packed documents and padding.
+            first, valid = _cached_prefill_bounds(position_ids, mask, None, batch, length)
+            edge = torch.arange(length, device=first.device, dtype=first.dtype) - (window - 1)
+            bounds = torch.maximum(first, edge), valid
+        cache[key] = (mask, versions, bounds)
+    return cache[key][2]
+
+
+@eager_boundary
+def _row_block_masks(
+    position_ids: torch.Tensor,
+    padding_mask: torch.Tensor | None,
+    window: int | None,
+    batch: int,
+    length: int,
+    *,
+    batched: bool = False,
+    cache_masks: bool = True,
+) -> list[BlockMask]:
+    """One BlockMask for a batched call, or the per-row masks for the fallback."""
+    reusable = (
+        cache_masks and not position_ids.is_inference() and (padding_mask is None or not padding_mask.is_inference())
+    )
+    cache = getattr(position_ids, _BLOCK_MASKS_ATTR, {}) if reusable else {}
+    if window is not None and window >= length:
+        window = None
+    key = (window, batch, length, batched)
+    versions = (_tensor_version(position_ids), _tensor_version(padding_mask))
+    entry = cache.get(key)
+    if entry is not None and entry[0] is padding_mask and entry[1] == versions:
+        return entry[2]
+
+    # A broadcast position row without padding gives every row the same read-only mask.
+    mask_rows = 1 if position_ids.shape[0] == 1 and padding_mask is None and batch > 0 else batch
+    resolve = _cached_prefill_bounds if reusable else _prefill_bounds
+    first, valid = resolve(position_ids, padding_mask, window, mask_rows, length)
     if length < _MIN_ROW_LENGTH:
         tail = torch.arange(length, _MIN_ROW_LENGTH, device=first.device, dtype=first.dtype)
-        first = torch.cat([first, tail.expand(batch, -1)], dim=-1)
+        first = torch.cat([first, tail.expand(mask_rows, -1)], dim=-1)
         valid = torch.nn.functional.pad(valid, (0, _MIN_ROW_LENGTH - length), value=1)
-    # Each row's bounds as tensors of their own: the compiled graph guards on the batch size of a view's base.
-    block_masks = [
-        _row_block_mask(row_first.clone(), row_valid.clone())
-        for row_first, row_valid in zip(first, valid, strict=True)
-    ]
-    cache[key] = (padding_mask, block_masks)
+    if batched:
+        block_masks = [_batch_block_mask(first, valid)]
+    else:
+        block_masks = [
+            _row_block_mask(row_first.clone(), row_valid.clone())
+            for row_first, row_valid in zip(first, valid, strict=True)
+        ]
+        if mask_rows != batch:
+            block_masks *= batch
+    if reusable:
+        cache[key] = (padding_mask, versions, block_masks)
+        setattr(position_ids, _BLOCK_MASKS_ATTR, cache)
     return block_masks
 
 
 def _relative_score_mod(position_bias: torch.Tensor):
-    """Adds the ``[1, heads, q_len, rel_extent]`` logits' entry at each score's distance, none at or past
+    """Adds the ``[batch, heads, q_len, rel_extent]`` logits' entry at each score's distance, none at or past
     ``rel_extent``."""
     extent = position_bias.shape[-1]
 
@@ -193,7 +282,47 @@ def inkling2_relative_flex_attention(
         position_ids = torch.arange(length, device=query.device).unsqueeze(0)
     if attention_mask is not None and attention_mask.dim() != 2:
         raise ValueError(f"{INKLING2_RELATIVE_FLEX} takes a 2D padding mask, got shape {tuple(attention_mask.shape)}.")
-    block_masks = _row_block_masks(position_ids, attention_mask, sliding_window, batch, length)
+    mini = isinstance(module, _MINI_ATTENTION_CLASSES)
+    if (
+        mini
+        and inkling_mini.options.w6_attention
+        and getattr(module, "_inkling_wave5_fused", False)
+        and query.is_cuda
+        and torch.cuda.get_device_capability(query.device) == (9, 0)
+        and query.dtype == key.dtype == value.dtype == torch.bfloat16
+        and key.shape == value.shape
+        and query.shape[3] == key.shape[3] == 128
+        and key.shape[0] == batch
+        and query.shape[1] % key.shape[1] == 0
+        and sinks.ndim == 4
+        and sinks.shape[-1] == 1
+        and 0 < length <= 32768
+        and extent > 0
+        and (sliding_window is None or sliding_window > 0)
+    ):
+        from halo.kernels.inkling_sink_attention import sink_attention  # noqa: PLC0415
+
+        first, valid = _cached_prefill_bounds(
+            position_ids,
+            attention_mask,
+            sliding_window,
+            batch,
+            length,
+        )
+        if inkling_mini.options.w7_attn_tile:
+            inkling_mini.count_dispatch(module, "w7_attn_tile")
+        inkling_mini.count_dispatch(module, "sink_attention")
+        return sink_attention(query, key, value, position_bias, sinks, first, valid, scaling, sliding_window), None
+    batched = inkling_mini.options.batch_flex and batch > 1 and mini
+    block_masks = _row_block_masks(
+        position_ids,
+        attention_mask,
+        sliding_window,
+        batch,
+        length,
+        batched=batched,
+        cache_masks=inkling_mini.options.mask_cache,
+    )
     padding = max(_MIN_ROW_LENGTH - length, 0)
     if padding:
         query, key, value = (torch.nn.functional.pad(t, (0, 0, 0, padding)) for t in (query, key, value))
@@ -210,28 +339,56 @@ def inkling2_relative_flex_attention(
         query, key, value, position_bias = (
             t if t.requires_grad else t.detach().requires_grad_() for t in (query, key, value, position_bias)
         )
-    outputs, normalizers = [], []
-    with torch.set_grad_enabled(records_grad), torch.autocast(query.device.type, enabled=False):
-        for row, block_mask in enumerate(block_masks):
-            out, aux = _compiled_flex(
-                query[row : row + 1],
-                key[row : row + 1],
-                value[row : row + 1],
-                score_mod=_relative_score_mod(position_bias[row : row + 1]),
-                block_mask=block_mask,
-                scale=scaling,
-                enable_gqa=key.shape[1] != query.shape[1],
-                return_aux=AuxRequest(lse=True),
-                kernel_options=None if query.dtype == torch.float32 else _KERNEL_OPTIONS,
+    options = _kernel_options(query) if mini else (None if query.dtype == torch.float32 else _KERNEL_OPTIONS)
+
+    def attend(q, k, v, bias, mask):
+        out, aux = _compiled_flex(
+            q,
+            k,
+            v,
+            score_mod=_relative_score_mod(bias),
+            block_mask=mask,
+            scale=scaling,
+            enable_gqa=k.shape[1] != q.shape[1],
+            return_aux=AuxRequest(lse=True),
+            kernel_options=options,
+        )
+        return out, aux.lse
+
+    with ExitStack() as scope:
+        scope.enter_context(torch.set_grad_enabled(records_grad))
+        scope.enter_context(torch.autocast(query.device.type, enabled=False))
+        if mini and query.is_cuda and inkling_mini.options.loop_graph:
+            # Row/batch masks, attention signatures, grad mode and sequence shapes
+            # share one Dynamo code cache. Never silently build a dense S x S reference.
+
+            scope.enter_context(
+                dynamo.patch(recompile_limit=max(32, dynamo.recompile_limit), fail_on_recompile_limit_hit=True)
             )
-            outputs.append(out)
-            normalizers.append(aux.lse)
-    out = torch.cat(outputs)[:, :, :length]
-    lse = torch.cat(normalizers)[:, :, :length]
+            if batched:
+                # In the pinned build, serializing this Flex graph can dispatch a
+                # real CUDA storage copy under FakeTensorMode. Keep the compiled
+                # callable and the lower-level Inductor cache for these signatures.
+                scope.enter_context(aot.patch(enable_autograd_cache=False, enable_remote_autograd_cache=False))
+        if batched or batch == 1:
+            out, lse = attend(query, key, value, position_bias, block_masks[0])
+        else:
+            pairs = [
+                attend(*rows)
+                for rows in zip(
+                    query.split(1), key.split(1), value.split(1), position_bias.split(1), block_masks, strict=True
+                )
+            ]
+            out, lse = (torch.cat(parts) for parts in zip(*pairs, strict=True))
+    out, lse = out[:, :, :length], lse[:, :, :length]
+    return _apply_sink(out, lse, sinks), None
+
+
+def _apply_sink(out, lse, sinks):
     # A query with no key in reach has lse -inf, so a zero share: it attends to the sink alone, as on the eager path.
     sink_share = torch.sigmoid(lse - sinks.squeeze(-1).float())
-    out = (out.float() * sink_share.unsqueeze(-1)).to(query.dtype)
-    return out.transpose(1, 2).contiguous(), None
+    out = (out.float() * sink_share.unsqueeze(-1)).to(out.dtype)
+    return out.transpose(1, 2).contiguous()
 
 
 def register_inkling2_relative_flex() -> str:
@@ -245,7 +402,7 @@ def register_inkling2_relative_flex() -> str:
     return INKLING2_RELATIVE_FLEX
 
 
-def _warmup_calls(model: torch.nn.Module) -> set[_WarmupCall]:
+def _warmup_calls(model: torch.nn.Module) -> dict[_WarmupCall, torch.nn.Module]:
     return {
         _WarmupCall(
             module.num_heads,
@@ -253,7 +410,7 @@ def _warmup_calls(model: torch.nn.Module) -> set[_WarmupCall]:
             module.head_dim,
             module.rel_extent,
             module.scaling,
-        )
+        ): module
         for module in model.modules()
         if isinstance(module, _ATTENTION_CLASSES) and module.config._attn_implementation == INKLING2_RELATIVE_FLEX
     }
@@ -273,25 +430,32 @@ def warm_inkling2_relative_flex_kernels(
         span = max(call.extent, _TILE)
         seq = 2 * span + 3  # past the relative extent (a sliding layer's window), off the tile edge; two documents
         position_ids = torch.cat([torch.arange(span), torch.arange(seq - span)]).to(device).unsqueeze(0)
-        for records_grad in (True, False):
+        layouts = [(1, False)]
+        if inkling_mini.options.batch_flex and isinstance(calls[call], _MINI_ATTENTION_CLASSES):
+            layouts.extend(((3, False), (3, True)))
+        for batch, per_row in layouts:
+            positions = position_ids.expand(batch, -1).contiguous() if per_row else position_ids
+            mask = torch.ones_like(positions) if per_row else None
+            for records_grad in (True, False):
 
-            def zeros(*shape, records_grad=records_grad) -> torch.Tensor:
-                return torch.zeros(shape, device=device, dtype=dtype, requires_grad=records_grad)
+                def zeros(*shape, records_grad=records_grad) -> torch.Tensor:
+                    return torch.zeros(shape, device=device, dtype=dtype, requires_grad=records_grad)
 
-            out, _ = inkling2_relative_flex_attention(
-                None,
-                zeros(1, call.heads, seq, call.head_dim),
-                zeros(1, call.kv_heads, seq, call.head_dim),
-                zeros(1, call.kv_heads, seq, call.head_dim),
-                None,
-                call.scaling,
-                # Laid out as the relative-logits patch emits it: the compiled graph guards on the strides.
-                position_bias=zeros(1, seq, call.heads, call.extent).transpose(1, 2),
-                sinks=zeros(1, call.heads, seq, 1),
-                position_ids=position_ids,
-            )
-            if records_grad:
-                out.sum().backward()
+                out, _ = inkling2_relative_flex_attention(
+                    calls[call],
+                    zeros(batch, call.heads, seq, call.head_dim),
+                    zeros(batch, call.kv_heads, seq, call.head_dim),
+                    zeros(batch, call.kv_heads, seq, call.head_dim),
+                    mask,
+                    call.scaling,
+                    # Laid out as the relative-logits patch emits it: the compiled graph guards on the strides.
+                    position_bias=zeros(batch, seq, call.heads, call.extent).transpose(1, 2),
+                    sinks=zeros(batch, call.heads, seq, 1),
+                    position_ids=positions,
+                    sliding_window=None,
+                )
+                if records_grad:
+                    out.sum().backward()
     logger.info(
         f"Compiled the {INKLING2_RELATIVE_FLEX} FlexAttention kernels of {len(calls)} call(s) (training and "
         "forward-only)"

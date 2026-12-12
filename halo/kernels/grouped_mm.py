@@ -5,6 +5,9 @@ import torch
 import torch.nn.functional as F
 from torch.autograd import Function
 
+from halo.kernels import inkling_mini
+from halo.kernels.inkling_projection_cache import frozen_product
+
 # torch's grouped GEMM reads every operand's trailing stride as a multiple of this; a rank or width below it is refused
 # with a stride error at the first matmul, not at construction.
 GROUPED_MM_STRIDE_ALIGNMENT_BYTES = 16
@@ -35,8 +38,14 @@ class _GroupedMMFunction(Function):
     def forward(ctx, mat_a, mat_b, offs):
         if offs is not None:
             offs = offs.to(torch.int32)
-        ctx.save_for_backward(mat_a, mat_b, offs)
-        return F.grouped_mm(mat_a, mat_b, offs=offs)
+        # Only a weight gradient needs the sorted input activations.
+        prune = inkling_mini.options.frozen_saves or inkling_mini.options.frozen_bwd
+        ctx.save_for_backward(
+            mat_a if ctx.needs_input_grad[1] or not prune else None,
+            mat_b if ctx.needs_input_grad[0] or not prune else None,
+            offs,
+        )
+        return frozen_product(F.grouped_mm, mat_a, mat_b, offs=offs)
 
     @staticmethod
     def backward(ctx, grad_output):

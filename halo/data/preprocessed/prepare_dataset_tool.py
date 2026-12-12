@@ -7,8 +7,11 @@ import logging
 import os
 import shutil
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
+import pyarrow as pa
+import pyarrow.parquet as pq
 from accelerate import PartialState
 from datasets import Dataset, DatasetDict
 from filelock import FileLock, Timeout
@@ -19,6 +22,7 @@ from transformers import AutoConfig, AutoProcessor, AutoTokenizer, PreTrainedTok
 from halo.checkpoint.atomic import DISPLACED_SUFFIX, clear_staging_path
 from halo.data.collators.collator_rules import reject_unpackable_family
 from halo.data.conversation import TEMPLATE_COLUMN_KNOBS
+from halo.data.pipeline.arrow_table import table_dataset
 from halo.data.pipeline.coordinated_map import dataset_num_proc_override, ensure_cache_dir, scratch_dataset_maps
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.preparation import preprocess_dataset
@@ -29,6 +33,7 @@ from halo.data.sources.s3_client import S3Client
 from halo.data.vlm_render import apply_image_pixel_bounds
 from halo.hardware import available_cpu_count
 from halo.model_loading.tokenizer_setup import adopt_tokenizer_chat_template, resolve_tokenizer, set_run_chat_template
+from halo.runtime.ranks import is_multi_rank_run
 
 logger = logging.getLogger(__name__)
 
@@ -82,6 +87,13 @@ def apply_tokenizer_overrides(tokenizer, config: PreprocessingConfig) -> None:
 
 
 def load_tokenizer(config: PreprocessingConfig) -> PreTrainedTokenizer:
+    if config.mode == "text" and config.pack_sequences and config.tokenizer_backend == "hf":
+        from halo.data.preprocessed import bulk_text  # noqa: PLC0415
+
+        local = bulk_text.load_local(config)
+        if local is not None:
+            apply_tokenizer_overrides(local, config)
+            return local
     logger.info(f"Loading tokenizer from {config.model_name_or_path}")
     tokenizer = AutoTokenizer.from_pretrained(config.model_name_or_path, trust_remote_code=config.trust_remote_code)
     apply_tokenizer_overrides(tokenizer, config)
@@ -107,11 +119,37 @@ def load_vlm_processor(config: PreprocessingConfig):
     return processor
 
 
+def _local_strings(path: str) -> DatasetDict | None:
+    """Decode a small, single-process string corpus without a second disk copy."""
+    with pq.ParquetFile(path, memory_map=True) as source:
+        schema = source.schema_arrow
+        if not source.metadata.num_rows or schema.metadata or any(not pa.types.is_string(col.type) for col in schema):
+            return None
+        meta = source.metadata
+        if sum(meta.row_group(i).total_byte_size for i in range(meta.num_row_groups)) > 512 << 20:
+            return None
+        table = pa.Table.from_batches(source.iter_batches(batch_size=16384), schema=schema)
+        return DatasetDict(train=table_dataset(table))
+
+
+def _local_parquet(path: str) -> bool:
+    return isinstance(path, str) and path.endswith(".parquet") and os.path.isfile(path) and not is_multi_rank_run()
+
+
 def load_input_dataset(args: PrepareDatasetArguments) -> DatasetDict:
     """A DatasetDict with a ``train`` split, its test split cut by ``test_size`` when set."""
     logger.info(f"Loading dataset from {args.input}")
+    from halo.data.preprocessed.bulk_text import read_local  # noqa: PLC0415
 
-    dataset = load_dataset_from_source(args.input)
+    local = read_local(args)
+    if local is not None:
+        return local
+
+    dataset = None
+    if _local_parquet(args.input):
+        dataset = _local_strings(args.input)
+    if dataset is None:
+        dataset = load_dataset_from_source(args.input)
 
     if isinstance(dataset, Dataset):
         if args.test_size:
@@ -344,8 +382,20 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
             staged = stage_local_output(destination, args.overwrite)
         else:
             staged = stage_remote_output(output_type, output_key, scratch, args)
-        tokenizer_or_processor = load_vlm_processor(config) if config.is_vlm else load_tokenizer(config)
-        dataset = load_input_dataset(args)
+        if (
+            config.pack_sequences
+            and config.mode == "text"
+            and (config.num_proc or 1) > 1
+            and _local_parquet(args.input)
+        ):
+            # Parquet decoding releases the GIL. Join the reader before any dataset map forks workers.
+            with ThreadPoolExecutor(max_workers=1) as reader:
+                pending = reader.submit(load_input_dataset, args)
+                tokenizer_or_processor = load_tokenizer(config)
+                dataset = pending.result()
+        else:
+            tokenizer_or_processor = load_vlm_processor(config) if config.is_vlm else load_tokenizer(config)
+            dataset = load_input_dataset(args)
         require_declared_columns(dataset, config, args.input)
         try:
             bake(dataset, tokenizer_or_processor, config, staged, scratch)

@@ -1,16 +1,22 @@
 """The parallelism flags a script parses (``ParallelismArguments``) and the ``ParallelismConfig`` they build."""
 
+import logging
 import math
 from dataclasses import dataclass, field, fields
+from pathlib import Path
 
 from halo.config_validation import ValidatedConfig, present, require_int
 from halo.distributed.expert_parallel.config import EPBufferBackend
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.distributed.parallelism_rules import AXES, EPScope, PPSchedule, reject_cross_domain_determinism
-from halo.env import env_str
+from halo.env import env_flag, env_str
+from halo.hardware import is_hopper_gpu
+from halo.kernels import inkling_mini
+from halo.kernels.inkling_memory import limit_mini_allocations, prefer_packed_experts
 from halo.kernels.lowp.spec import LowpBackend, LowpBackwardPrecision, LowpPrecision, LowpSpec
 from halo.models.moe.expert_lora_spec import ExpertLoraSpec, expert_target_projections
 from halo.models.moe.family_specs import INKLING2_PRE_524_ATTENTION_NAMES, MUSE_SPARK_ATTENTION_TARGETS
+from halo.runtime.ranks import launcher_global_world_size
 
 
 @dataclass
@@ -164,8 +170,12 @@ class ParallelismArguments(ValidatedConfig):
             "See agent-docs/parallelism/expert-parallelism.md#model-loading."
         },
     )
-    frozen_quantized_experts: bool = field(
-        default=ParallelismConfig.frozen_quantized_experts,
+    frozen_quantized_experts: bool | None = field(
+        default_factory=lambda: (
+            None
+            if (env_str("HALO_OPT_INKLING_FROZEN_QUANT") or "auto").strip().lower() in ("", "auto")
+            else env_flag("HALO_OPT_INKLING_FROZEN_QUANT")
+        ),
         metadata={
             "help": "Keep a block-scaled release's routed experts in their shipped NVFP4/MXFP8 layout as a frozen "
             "base, dequantized per expert GEMM, instead of a bf16 copy. "
@@ -362,6 +372,77 @@ def _declared_forward_budget(trainer_cls, training_config, row_sources: tuple) -
     return rows, trainer_cls.declared_row_length(training_config, *row_sources) or 0
 
 
+def configure_mini_training(
+    dist_args, model_config, training_config, trainer_cls, checkpoint_config=None, *, checkpoint_plan="off"
+) -> None:
+    """Select defaults before the loader materializes the expert banks or patches model forwards."""
+    source = Path(getattr(model_config, "model_name_or_path", "") or "")
+    release = str(source).lower() == "thinkingmachines/inkling-2-mini" or (
+        source.parent.name == "snapshots"
+        and source.parent.parent.name.lower() == "models--thinkingmachines--inkling-2-mini"
+    )
+    mini_lora = (
+        (release or getattr(checkpoint_config, "model_type", None) == "inkling2_loop")
+        and trainer_cls.__name__ == "DistributedSFTTrainer"
+        and launcher_global_world_size() == 1
+        and model_config.use_peft
+        and dist_args.expert_parallel_size == 1
+    )
+    hopper_sft = mini_lora and training_config.device.type == "cuda" and is_hopper_gpu()
+    inkling_mini.options = inkling_mini.MiniKernelOptions(hopper_sft)
+    opts = inkling_mini.options
+    if opts.loop_graph or opts.wave5_adam or opts.packed_gemm == "sm90_v2" or opts.frozen_bwd:
+        gc = training_config.gradient_checkpointing_kwargs or {}
+        if (
+            not training_config.gradient_checkpointing
+            or gc.get("use_reentrant") is not True
+            or gc.get("every_n_layers", 1) != 1
+            or checkpoint_plan != "off"
+        ):
+            raise ValueError("Inkling candidate kernels require fixed, fully reentrant decoder checkpointing")
+        if opts.loop_graph:
+            if gc.get("offload", False) or model_config.lora_dropout != 0 or gc.get("preserve_rng_state") is True:
+                raise ValueError("Wave 5 graph replay requires deterministic Mini checkpointing without offload")
+            training_config.gradient_checkpointing_kwargs = {**gc, "preserve_rng_state": False}
+            opts.cuda_graph = False  # the outer graph owns the message gate
+    if opts.fp8_moe:
+        if dist_args.frozen_quantized_experts or opts.packed_gemm != "stock":
+            raise ValueError("SM90 FP8 MoE requires dense BF16 parameters before training")
+        dist_args.frozen_quantized_experts = False
+        logging.getLogger(__name__).warning(
+            "HALO_INKLING_FP8=1 uses FP8 frozen expert weights, activations and backward products. Unset it for BF16."
+        )
+    if hopper_sft:
+        # The comparison run with BF16 computation must obey the same ceiling.
+        opts.allocator_limit = limit_mini_allocations(training_config.device)
+    if mini_lora:
+        logging.getLogger(__name__).info("Inkling Mini kernel options %s", vars(opts))
+    tiled = opts.packed_gemm == "sm90_v2"
+    if tiled and dist_args.frozen_quantized_experts is False:
+        raise ValueError("sm90_v2 requires frozen_quantized_experts")
+    if dist_args.frozen_quantized_experts is not None and not tiled:
+        return
+    if not mini_lora:
+        dist_args.frozen_quantized_experts = False
+        return
+    targets = model_config.lora_target_modules or ()
+    targets = [targets] if isinstance(targets, str) else targets
+    tokens = (getattr(training_config, "max_length", None) or 0) * training_config.per_device_train_batch_size
+    dist_args.frozen_quantized_experts = (
+        (release or bool(getattr(checkpoint_config, "quantization_config", None)))
+        and (tiled or prefer_packed_experts(tokens, opts.allocator_limit, opts.w8_chunked_head, opts.static_head))
+        and dist_args.use_grouped_gemm
+        and not dist_args.fp32_experts
+        and dist_args.ep_lazy_loading
+        and not dist_args.merge_expert_lora_on_save
+        and not dist_args.init_from_scratch
+        and dist_args.lowp_precision == "bf16"
+        and not any(expert_target_projections(t) for t in targets)
+    )
+    if tiled and not dist_args.frozen_quantized_experts:
+        raise ValueError("sm90_v2 requires grouped BF16 EP1 Mini with frozen expert projections")
+
+
 def reject_frozen_experts_without_peft_adapters(dist_args, model_config) -> None:
     """``frozen_quantized_experts`` trains a PEFT adapter, with or without expert adapters beside it: no save exports
     the frozen banks, so a full fine-tune over them would fail at its first checkpoint, and expert adapters alone are
@@ -460,6 +541,7 @@ def parallelism_config_from_args(
         ep_fp32_experts=dist_args.fp32_experts,
         expert_lora=expert_lora,
         lowp=lowp,
+        frozen_quantized_experts=bool(dist_args.frozen_quantized_experts),
         ep_rows_per_device=rows_per_forward,
         ep_declared_max_length=row_length,
     )

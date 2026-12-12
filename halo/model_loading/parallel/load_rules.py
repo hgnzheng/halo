@@ -37,7 +37,7 @@ from halo.models.moe.config_fields import (
     resolve_expert_count,
     resolve_expert_ffn_width,
 )
-from halo.models.moe.family_specs import find_moe_family_spec_for_config
+from halo.models.moe.family_specs import INKLING2_LOOP, find_moe_family_spec_for_config
 
 
 def _divisors_up_to(value: int, ceiling: int) -> list[int]:
@@ -107,7 +107,10 @@ def reject_unsupported_model(
             "with use_grouped_gemm off. Remove them, or use fp32_non_ep_params for FP32 masters on the rest of the "
             "model."
         )
+    spec = find_moe_family_spec_for_config(model_config)
     if pc.frozen_quantized_experts:
+        if pc.ep_size == 1 and spec is not INKLING2_LOOP:
+            raise ValueError("Single-device frozen expert banks require Inkling-2-Mini")
         reject_frozen_experts_family(model_config)
         reject_frozen_expert_lora(model_config, pc.expert_lora)
     else:
@@ -124,7 +127,6 @@ def reject_unsupported_model(
                 f"(the topology gates narrow this further — a single-domain job takes 2 or the "
                 f"domain width)."
             )
-    spec = find_moe_family_spec_for_config(model_config)
     if pc.expert_tp_size > 1 and spec is not None and spec.expert_tp_refusal is not None:
         raise ValueError(
             f"expert_tensor_parallel_size={pc.expert_tp_size} cannot train {model_config.model_type!r}: expert TP sums "
