@@ -17,6 +17,8 @@ class Allocation:
     units: int = 0
     weight_bytes: int = 0
     saved_us: float = 0
+    # Attention checkpoints promoted to fully retained layers.
+    upgraded: int = 0
 
 
 @dataclass(frozen=True)
@@ -24,9 +26,12 @@ class Prices:
     # Both lists start at the last decoder unit. The activation order matches apply_retention.
     weights: tuple[tuple[int, float], ...]
     recompute_us: tuple[float, ...]
+    feedforward_us: tuple[float, ...] = ()
 
-    def allocate(self, available, price, segment):
+    def allocate(self, available, price, segment, *, full_price=0):
         """Enumerate every legal suffix. At the forward/backward boundary all retained bytes coexist."""
+        # Upgrades use the same priority order as attention retention, only in eager mode.
+        upgrades = len(self.feedforward_us) if full_price >= price and segment == 1 else 0
         best = Allocation(0)
         charge = 0
         saved = 0.0
@@ -37,13 +42,16 @@ class Prices:
                 saved += wait
             if charge > available:
                 break
-            count = min(len(self.recompute_us), (available - charge) // price)
-            count -= count % segment
-            # Compare the entire gain with the exact recompute time displaced
-            # by this suffix. Ratios alone can strand a partial segment.
-            gain = saved + sum(self.recompute_us[:count])
-            if (gain, count) > (best.saved_us, best.layers):
-                best = Allocation(count, units, charge, gain)
+            # For each number of whole layers, spend the remainder on attention.
+            # A zero upgrade count includes the ordinary suffix and graph policies.
+            limit = min(upgrades, (available - charge) // full_price) if upgrades else 0
+            for whole in range(limit + 1):
+                remaining = available - charge - whole * full_price
+                count = min(len(self.recompute_us), whole + remaining // price)
+                count -= count % segment
+                gain = saved + sum(self.recompute_us[:count]) + sum(self.feedforward_us[:whole])
+                if (gain, count) > (best.saved_us, best.layers):
+                    best = Allocation(count, units, charge, gain, whole)
         return best
 
 
@@ -121,10 +129,12 @@ class ResidencyProbe:
             + [ns(a, b) for a, b, _ in self.waits]
             + [ns(a, c) for a, _, c in times]
             + [ns(a, b) for a, b, _ in times]
+            + [ns(b, c) for _, b, c in times]
         )
         n = len(self.waits)
         sizes, waits = values[:n], values[n : 2 * n]
-        full, attention = values[2 * n : 2 * n + len(times)], values[2 * n + len(times) :]
+        first = 2 * n + len(times)
+        full = values[2 * n : first]
         if not all(sizes) or not all(full):
             logger.warning("Incomplete Muse decoder probe, retaining activations only")
             return None, None
@@ -133,4 +143,10 @@ class ResidencyProbe:
         if not selective:
             return graph, graph
         order = sorted(range(len(times)), key=lambda i: self.layers[i].self_attn.sliding_window is None)
-        return Prices(weights, tuple(attention[i] / 1000 for i in reversed(order))), graph
+        attention, feedforward = values[first : first + len(times)], values[first + len(times) :]
+        eager = Prices(
+            weights,
+            tuple(attention[i] / 1000 for i in reversed(order)),
+            tuple(feedforward[i] / 1000 for i in reversed(order)),
+        )
+        return eager, graph

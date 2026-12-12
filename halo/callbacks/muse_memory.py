@@ -27,6 +27,7 @@ class MuseMemoryCallback(TrainerCallback):
         self.retained = []
         self.active = []
         self.trial = None
+        self.eager_upgraded = 0
         self.price = 0
         self.weights = None
         self.units = 0
@@ -94,6 +95,7 @@ class MuseMemoryCallback(TrainerCallback):
             plan = model._muse_trial
             self.before = torch.cuda.memory_allocated(next(model.parameters()).device)
             self.eager_count = len(self.active)
+            self.eager_upgraded = sum(not layer.gradient_checkpointing for layer in self.active)
             choice = plan.allocation(len(text.layers))
             self.units = choice.units
             set_residency(model, self.units)
@@ -156,7 +158,9 @@ class MuseMemoryCallback(TrainerCallback):
         replay.stream = None
         self.units = model._muse_eager.units if hasattr(model, "_muse_eager") else 0
         set_residency(model, self.units)
-        self.active = apply_retention(text.layers, self.eager_count, selective=model._muse_selective)
+        self.active = apply_retention(
+            text.layers, self.eager_count, selective=model._muse_selective, upgraded=self.eager_upgraded
+        )
         self.trial = None
         logger.info("Muse decoder released graph storage, restored %d eager layers", len(self.active))
 

@@ -230,5 +230,62 @@ def test_replay_restores_resident_suffix(model, monkeypatch):
     assert not any(policies.values())
 
 
+def test_mixed_plan_matches_exhaustive_search():
+    prices = budget.Prices(((7, 12), (6, 4)), (7, 4, 3, 2), (6, 5, 1, 4))
+    for available in range(50):
+        choice = prices.allocate(available, 4, 1, full_price=8)
+        assert choice.weight_bytes + 4 * (choice.layers + choice.upgraded) <= available
+        assert 0 <= choice.upgraded <= choice.layers <= 4
+        best = max(
+            sum(t for _, t in prices.weights[:u]) + sum(prices.recompute_us[:n]) + sum(prices.feedforward_us[:k])
+            for u in range(3)
+            for n in range(5)
+            for k in range(n + 1)
+            if sum(size for size, _ in prices.weights[:u]) + 4 * (n + k) <= available
+        )
+        assert choice.saved_us == best
+        assert choice.saved_us >= prices.allocate(available, 4, 1).saved_us
+
+
+@pytest.mark.parametrize("veto", [False, True])
+def test_mixed_eager_retention_survives_graph_rejection(model, monkeypatch, veto):
+    model._muse_decoder = True
+    model._muse_graph_length = 8192
+    model.config.text_config._attn_implementation = "flash_attention_2"
+    args = SimpleNamespace(max_length=8192, per_device_train_batch_size=1)
+    text = model.model.language_model
+    text._muse_replay = SimpleNamespace(graphs={}, stream=None, calls=0, storage_bytes=lambda n: n)
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda d: 0)
+
+    def vote(v, op):
+        if op == dist.ReduceOp.MIN:
+            assert v[-2] == 1 and -v[-3] > -v[2]
+            if veto:
+                v[-2] = 0
+
+    monkeypatch.setattr(dist, "all_reduce", vote)
+    prices = budget.Prices((), (10,) * 52, (6,) * 52)
+    graph = budget.Prices((), (16,) * 52)
+    retained, _ = budget.adapt(
+        model, args, SimpleNamespace(layer_recompute_bytes=8192 * 141204), (1, 8192, 2), (prices, graph)
+    )
+    choice = model._muse_eager
+    assert (choice.upgraded == 0) == veto
+    assert choice.layers > choice.upgraded
+    assert sum(not layer.gradient_checkpointing for layer in retained) == choice.upgraded
+    assert sum(layer._muse_keep_attention for layer in retained) == choice.layers - choice.upgraded
+    assert all(layer.self_attn.sliding_window is None for layer in retained if not layer.gradient_checkpointing)
+    cb = muse_memory.MuseMemoryCallback()
+    cb.active, cb.trial, cb.steps = retained, [1], 3
+    before = [(l.gradient_checkpointing, l._muse_keep_attention) for l in text.layers]
+    assert model._muse_trial
+    cb.on_step_begin(args, None, None, model)
+    assert all(l._muse_capture for l in text.layers)
+    cb.on_step_end(args, None, None, model)
+    assert not cb.trial
+    assert all(not l._muse_capture for l in text.layers)
+    assert before == [(l.gradient_checkpointing, l._muse_keep_attention) for l in text.layers]
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

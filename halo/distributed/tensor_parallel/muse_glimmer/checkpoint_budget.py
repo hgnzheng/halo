@@ -137,7 +137,7 @@ def attention_budget(config, batch, length, observed, count, replay):
     return price, extra
 
 
-def apply_retention(layers, count, *, selective=False, capture=False):
+def apply_retention(layers, count, *, selective=False, capture=False, upgraded=0):
     """Save the last layers first. For attention alone, prioritize full attention over sliding windows."""
     order = sorted(layers, key=lambda layer: layer.self_attn.sliding_window is None) if selective else layers
     retained = order[len(order) - count :]
@@ -145,9 +145,10 @@ def apply_retention(layers, count, *, selective=False, capture=False):
         layer._muse_capture = capture
         layer.gradient_checkpointing = True
         layer._muse_keep_attention = False
-    for layer in retained:
-        layer.gradient_checkpointing = selective
-        layer._muse_keep_attention = selective
+    for i, layer in enumerate(retained):
+        attention_only = selective and i < count - upgraded
+        layer.gradient_checkpointing = attention_only
+        layer._muse_keep_attention = attention_only
     return retained
 
 
@@ -176,7 +177,7 @@ def adapt(model, args, reading, observed, prices=(None, None)):
     )
     cfg = model.config.text_config
     price = graph_price = 1
-    workspace = pool = 0
+    workspace = pool = full_price = 0
     if measured:
         inputs = cfg, batch, length, observed, len(layers), reading.layer_recompute_bytes
         kwargs = {
@@ -186,6 +187,13 @@ def adapt(model, args, reading, observed, prices=(None, None)):
         }
         if selective:
             price, workspace = attention_budget(*inputs)
+            if prices[0] and prices[0].feedforward_us and observed == (batch, length, 2):
+                # Restoring the whole layer also replaces a sharded checkpoint input.
+                # Charge at least the two additional BF16 feed-forward columns.
+                tokens = batch * length
+                full, _ = shape_budget(*inputs, **kwargs)
+                residual = (tokens - checkpoint_input_rows(tokens)) * cfg.hidden_size * observed[2]
+                full_price = max(full, price + tokens * cfg.intermediate_size * observed[2]) + residual
         else:
             price, workspace = shape_budget(*inputs, **kwargs)
             if getattr(model, "_muse_fp8", False):
@@ -199,17 +207,23 @@ def adapt(model, args, reading, observed, prices=(None, None)):
         available = 0
     # Negate costs for a single vote on the smallest headroom and the largest prices.
     vote = torch.tensor(
-        [len(enabled), -len(enabled), -price, -graph_price, -pool, max(0, available), int(can_capture)],
+        [
+            len(enabled), -len(enabled), -price, -graph_price, -pool, max(0, available),
+            -full_price, int(bool(full_price)), int(can_capture),
+        ],
         dtype=torch.int64,
         device=device,
     )
     dist.all_reduce(vote, op=dist.ReduceOp.MIN)
-    count, negative_largest, neg_price, neg_graph_price, neg_pool, budget, allowed = vote.tolist()
+    count, negative_largest, neg_price, neg_graph_price, neg_pool, budget, neg_full, upgrade, allowed = vote.tolist()
     if count != -negative_largest:
         raise RuntimeError("Inconsistent Muse checkpoint count across ranks")
     price = -neg_price
     eager, graph = prices if count == len(layers) else (None, None)
-    choice = ReplayBudget(budget, 0, price, 1, eager).allocation(count)
+    if upgrade and eager:
+        choice = eager.allocate(budget, price, 1, full_price=-neg_full)
+    else:
+        choice = ReplayBudget(budget, 0, price, 1, eager).allocation(count)
     keep = choice.layers
     model._muse_eager = choice
     set_residency(model, choice.units)
@@ -224,12 +238,12 @@ def adapt(model, args, reading, observed, prices=(None, None)):
         )
     trial = ReplayBudget(budget, -neg_pool, -neg_graph_price, segment, graph)
     model._muse_trial = trial if allowed and trial.count(count) else None
-    retained = apply_retention(enabled, keep, selective=selective)
+    retained = apply_retention(enabled, keep, selective=selective, upgraded=choice.upgraded)
     logger.info(
-        "Muse eager retention %d/%d, attention only=%s, budget=%d, graph pool estimate=%d bytes",
+        "Muse eager retention %d/%d, attention only=%d, budget=%d, graph pool estimate=%d bytes",
         keep,
         count,
-        selective,
+        keep - choice.upgraded if selective else 0,
         budget,
         trial.pool,
     )
