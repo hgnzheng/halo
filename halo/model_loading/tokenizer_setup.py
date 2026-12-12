@@ -9,17 +9,16 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 from jinja2 import TemplateError
-from transformers import AutoProcessor, AutoTokenizer, PreTrainedModel, PreTrainedTokenizer, PreTrainedTokenizerBase
+from transformers import AutoProcessor, AutoTokenizer, PreTrainedTokenizer, PreTrainedTokenizerBase
 from transformers.utils import cached_file
 
 from halo.model_loading.tokenizer_backend import resolve_tokenizer_backend
 from halo.models.introspection.config_access import configs_declaring
-from halo.models.introspection.unwrapping import base_transformers_model
-from halo.models.moe.family_specs import find_moe_family_spec_for_config
-from halo.models.mtp.head import find_mtp_head
 from halo.runtime.ranks import is_global_main_process
 
 if TYPE_CHECKING:
+    from transformers import PreTrainedModel
+
     # Annotation only: the entry scripts' argument layer sits above this package.
     from halo.configs.script_arguments import CommonScriptArguments
 
@@ -329,6 +328,8 @@ def configure_run_tokenizer(
 def _reject_token_indexed_table_grow(base: PreTrainedModel, num_tokens: int) -> None:
     """A forward on an added id would raise ``IndexError`` once it appears, and the export's table would no longer match
     its config's ``vocab_size``, so it would not load. A checkpoint with no hash layer holds no such table."""
+    from halo.models.moe.family_specs import find_moe_family_spec_for_config  # noqa: PLC0415
+
     spec = find_moe_family_spec_for_config(base.config)
     table = spec.token_indexed_table if spec is not None else None
     if table is None or not any(name.endswith(f".{table}") for name, _ in base.named_buffers()):
@@ -342,6 +343,8 @@ def _reject_token_indexed_table_grow(base: PreTrainedModel, num_tokens: int) -> 
 
 def _reject_grow_under_mtp_head(model: PreTrainedModel, num_tokens: int) -> None:
     """The resize replaces the output embedding, while an attached head's term keeps projecting through the old one."""
+    from halo.models.mtp.head import find_mtp_head  # noqa: PLC0415
+
     if find_mtp_head(model) is not None:
         raise ValueError(
             f"Growing {type(model).__name__}'s vocabulary to {num_tokens} rows would leave its attached MTP head "
@@ -353,6 +356,8 @@ def _reject_grow_under_mtp_head(model: PreTrainedModel, num_tokens: int) -> None
 def grow_vocabulary(model: PreTrainedModel, num_tokens: int, *, mean_resizing: bool = True) -> None:
     """Resize the embeddings (and an untied head) up to ``num_tokens`` rows and mark the plain transformers model
     grown, which an adapter save reads back. ``mean_resizing=False`` is for a caller overwriting the rows."""
+    from halo.models.introspection.unwrapping import base_transformers_model  # noqa: PLC0415
+
     base = base_transformers_model(model)
     _reject_token_indexed_table_grow(base, num_tokens)
     _reject_grow_under_mtp_head(base, num_tokens)
@@ -362,6 +367,8 @@ def grow_vocabulary(model: PreTrainedModel, num_tokens: int, *, mean_resizing: b
 
 def vocabulary_grown(model) -> bool:
     """Whether the run grew the vocabulary past its checkpoint's, read through every wrapper."""
+    from halo.models.introspection.unwrapping import base_transformers_model  # noqa: PLC0415
+
     return getattr(base_transformers_model(model), _GROWN_VOCABULARY_ATTR, False)
 
 

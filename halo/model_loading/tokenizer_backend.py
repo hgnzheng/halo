@@ -199,6 +199,12 @@ def bulk_encoder(tokenizer: PreTrainedTokenizer):
     probes = [*_PROBE_TEXTS, "", "  a  b\r\n\t▁", "漢字🙂\x00", "e\u0301  é  👋🏽\r\n"]
     probes.extend(f"a{t.content}b" for t in backend.get_added_tokens_decoder().values())
     expected = [e.ids for e in backend.encode_batch_fast(probes, add_special_tokens=False)]
-    if encoder.encode_batch(probes, parallel=False).to_list() != expected:
+    if backend.model.byte_fallback:
+        actual = encoder.encode_batch(probes, parallel=False).to_list()
+    else:
+        source = gigatoken.BytesSource([text.encode() for text in probes])
+        ids, lengths = encoder.encode_batch_padded(source, 0, parallel=False)
+        actual = [row[:length].tolist() for row, length in zip(ids, lengths, strict=True)]
+    if actual != expected:
         raise ValueError("Native BPE failed identity check")
     return encoder
