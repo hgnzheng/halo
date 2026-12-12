@@ -86,5 +86,21 @@ def test_missing_counter_is_created_at_the_bias_width():
     assert torch.equal(router.balancing_biases, torch.zeros(5))
 
 
+def test_batched_bias_update_matches_individual_routers():
+    routers = [_Router(num_experts=17) for _ in range(5)]
+    model = _Model(routers)
+    expected = torch.zeros(5, 17)
+    callback = BalancingBiasCallback(update_rate=0.003)
+    rng = torch.Generator().manual_seed(77)
+    for step in range(1, 26):
+        counts = torch.randint(0, 37, expected.shape, generator=rng).float()
+        expected.add_(0.003 * (counts.mean(1, keepdim=True) - counts).sign())
+        for router, row in zip(routers, counts, strict=True):
+            router.expert_load_counter = row.clone()
+        callback.on_step_end(None, SimpleNamespace(global_step=step), None, model=model)
+        assert torch.equal(torch.stack([router.balancing_biases for router in routers]), expected)
+        assert not any(router.expert_load_counter.any() for router in routers)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

@@ -16,6 +16,7 @@ from liger_kernel.transformers.model.output_classes import LigerMoeCausalLMOutpu
 from transformers.loss import loss_utils
 
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, chunked_token_sum, cross_entropy_sum, logit_chunk_rows
+from halo.model_loading.liger.supervised_rows import compact_supervised_rows, prepare_supervised_rows
 from halo.models.head_transform import HeadTransform, resolve_head_transform, resolve_head_transform_spec
 from halo.models.introspection.config_access import get_config_field
 from halo.models.introspection.unwrapping import base_transformers_model
@@ -157,7 +158,9 @@ def _fused_causal_lm_loss(
     return loss, token_accuracy
 
 
-def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool = False) -> Callable:
+def build_lce_forward(
+    router_aux_loss_in_head: bool = False, fp32_logits: bool = False, completion_loss: Callable | None = None
+) -> Callable:
     """A fused-loss ``forward`` applying the family's head transform. A logit scale folds onto the hidden states
     (``(s·h) @ Wᵀ == s·(h @ Wᵀ)``), bit-exact in bf16 for power-of-two scales; a softcap or vocabulary cut is refused.
     ``router_aux_loss_in_head`` refuses ``output_router_logits``, since nothing would add that term to the
@@ -189,6 +192,34 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
         if router_logits_flag is not None:
             kwargs["output_router_logits"] = router_logits_flag
 
+        rows = kwargs.pop("_nemotron_rows", None)
+        unpadded = kwargs.pop("_nemotron_unpadded", False)
+        pending = None
+        if (
+            skip_logits
+            and self.training
+            and self.config.model_type == "nemotron_h"
+            and isinstance(logits_to_keep, int)
+            and logits_to_keep == 0
+            and kwargs.get("ignore_index", -100) == -100
+            and not kwargs.get("return_predicted_tokens", False)
+            and not kwargs.get("use_token_scaling", False)
+        ):
+            pending = rows if rows is not None else prepare_supervised_rows(labels, shift_labels)
+            # The two Transformers mask builders each read a device scalar
+            # for all-ones masks. The collator already checked the same data.
+            if (
+                cache is None
+                and use_cache is False
+                and (
+                    attention_mask is None
+                    or (unpadded and isinstance(attention_mask, torch.Tensor) and attention_mask.ndim == 2)
+                )
+                and getattr(self.config, "_attn_implementation", None)
+                in ("flash_attention_2", "flash_attention_3", "flash_attention_4")
+            ):
+                attention_mask = {"full_attention": None, "linear_attention": None}
+
         cache_name = resolve_cache_name(self.model.forward)
         outputs = self.model(
             input_ids=input_ids,
@@ -204,9 +235,11 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
         kept_hidden_states = outputs.last_hidden_state[:, slice_indices, :]
         logits = loss = token_accuracy = None
         if skip_logits:
-            loss, token_accuracy = _fused_causal_lm_loss(
-                self, transform, kept_hidden_states, labels, shift_labels, kwargs
+            kept_hidden_states, labels, shift_labels = compact_supervised_rows(
+                kept_hidden_states, labels, shift_labels, pending, allow_empty=completion_loss is not None
             )
+            loss_fn = completion_loss or _fused_causal_lm_loss
+            loss, token_accuracy = loss_fn(self, transform, kept_hidden_states, labels, shift_labels, kwargs)
         else:
             logits = transform.project(self.lm_head, kept_hidden_states)
             if fp32_logits:
@@ -228,6 +261,7 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
             router_logits=getattr(outputs, "router_logits", None),
         )
 
+    lce_forward._accepts_supervised_rows = True
     return lce_forward
 
 

@@ -275,8 +275,16 @@ A map's callable is pickled once per map, not per worker task (`_PickledOnceCall
 `halo/data/pipeline/coordinated_map.py`), so a 190-worker bake of `HuggingFaceH4/ultrachat_200k` takes 69 s as chat
 rows and 50 s as packed text.
 
-The pack runs on the `--num_proc` workers too. TRL packs each 1000-row batch on its own, so every worker
-packs whole batches and the artifact holds the same rows at any worker count. Packed rows store no
+For packed raw text, the single-process tool can read a local string-only Parquet file into memory
+while the tokenizer loads. With a matching Rayon thread count and worker budget, the default HF path
+checks the serialized tokenizer and library versions before it uses gigatoken on Arrow batches.
+It checks token IDs at special-token boundaries and retries the entire split with HF on failure.
+Other eligible batches use the shared encoder after a probe check. The reader falls back to Arrow
+when the Parquet encoding or schema falls outside the supported subset.
+
+For best-fit decreasing packing, the tool packs up to 512 MiB of in-memory token IDs directly.
+Other inputs use the coordinated worker map. Both paths preserve TRL's 1000-document batch
+boundaries and its ordering of equal-length documents. Packed rows store no
 `attention_mask` (the packing collator builds its own and drops it), so a packed full-sequence text artifact
 holds `input_ids` and `seq_lengths` alone, about 4 bytes per token.
 

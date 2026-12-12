@@ -3,7 +3,7 @@ metrics, folded across the world once per log."""
 
 import inspect
 import logging
-from functools import cached_property
+from functools import cached_property, partial
 from typing import ClassVar
 
 import datasets
@@ -14,6 +14,7 @@ from trl.trainer.utils import entropy_from_logits
 
 from halo.distributed.context_parallel.sequence_chunks import cp_local_targets, cp_shift_against_full_labels
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
+from halo.model_loading.liger.supervised_rows import collate_with_rows
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
 from halo.models.attention.tree_plan import TREE_ATTENTION_KEY
 from halo.models.introspection.unwrapping import base_transformers_model
@@ -24,6 +25,7 @@ from halo.runtime.ranks import is_global_main_process
 from halo.trainers.construction.ctor_slots import get_ctor_arg, get_ctor_config, resolve_ctor_positions
 from halo.trainers.construction.trainer_rules import reject_cp_packed_collator, reject_multi_document_collator
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
+from halo.trainers.loop.dataloaders import _instance_override
 from halo.trainers.metrics.world_metrics import WorldMetrics
 
 logger = logging.getLogger(__name__)
@@ -149,9 +151,37 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
 
         self._loss_metrics = {"train": WorldMetrics(), "eval": WorldMetrics()}
 
+    def get_train_dataloader(self):
+        # A dispatching loader slices an already collated batch. Flattened
+        # prediction indices are only valid when each rank collates locally.
+        model = getattr(self, "model", None)
+        if (
+            not (
+                getattr(model, "_nemotron_completion_loss", False)
+                or (
+                    getattr(getattr(model, "forward", None), "_accepts_supervised_rows", False)
+                    and getattr(getattr(model, "config", None), "model_type", None) == "nemotron_h"
+                )
+            )
+            or self.parallelism_config.is_cp_mode
+            or self.parallelism_config.is_pp_mode
+            or getattr(self.accelerator, "dispatch_batches", False)
+            or isinstance(self.train_dataset, torch.utils.data.IterableDataset)
+        ):
+            return super().get_train_dataloader()
+        collator = partial(collate_with_rows, self.data_collator)
+        collator.required_dataset_columns = getattr(self.data_collator, "required_dataset_columns", ())
+        with _instance_override(self, "data_collator", collator):
+            loader = super().get_train_dataloader()
+        if self.args.dataloader_pin_memory and hasattr(loader, "_non_blocking"):
+            loader._non_blocking = True
+        return loader
+
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
         """Under CP, the wrapper's loss on this rank's chunk. Metrics are recorded for the once-per-log flush, where
         TRL gathers and reads them per micro-batch."""
+        rows = inputs.pop("_nemotron_rows", None)
+        unpadded = inputs.pop("_nemotron_unpadded", False)
         self._warn_once_on_empty_labels(inputs)
         prediction_loss_only = inputs.pop("_prediction_loss_only", None)
         inputs["use_cache"] = False
@@ -166,6 +196,22 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
             loss, outputs = Trainer.compute_loss(self, model, inputs, return_outputs=True)
         else:
             self._add_trl_forward_inputs(inputs, prediction_loss_only)
+            if (
+                getattr(self.model, "_nemotron_completion_loss", False)
+                and self.model.training
+                and not return_outputs
+                and not self.LOSS_READS_LOGITS
+                and labels is not None
+                and self.label_smoother is None
+                and self.compute_loss_func is None
+            ):
+                inputs["nemotron_completion_loss"] = True
+            if rows is not None and (
+                inputs.get("nemotron_completion_loss")
+                or getattr(getattr(self.model, "forward", None), "_accepts_supervised_rows", False)
+            ):
+                inputs["_nemotron_rows"] = rows
+                inputs["_nemotron_unpadded"] = unpadded
             tree_plan = inputs.get(TREE_ATTENTION_KEY)
             with expert_load_token_weights(None if tree_plan is None else tree_plan["leaf_count"]):
                 loss, outputs = Trainer.compute_loss(

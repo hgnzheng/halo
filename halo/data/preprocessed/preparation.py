@@ -10,6 +10,7 @@ from datasets import Dataset, DatasetDict
 from halo.data.chat_render import resolve_final_turn_closers
 from halo.data.pipeline.coordinated_map import coordinated_pack, resolve_map_num_proc
 from halo.data.preprocessed.metadata import PreprocessedDatasetMetadata, PreprocessingConfig, is_chat_bake
+from halo.data.preprocessed.packing import pack_in_memory
 from halo.data.preprocessed.shard_index import SHARD_INDEX_FILE, ShardIndex, ShardInfo, write_stamped_sidecar
 from halo.data.preprocessed.tokenization import resolve_label_eos_token_ids, tokenize_dataset, tokenize_vlm_dataset
 from halo.data.sources.paths import METADATA_FILE, eval_split_name
@@ -124,19 +125,33 @@ def _tokenize_splits(
     config: PreprocessingConfig,
     eos_token_ids: frozenset[int] | None,
 ) -> dict[str, Dataset]:
-    tokenize = tokenize_vlm_dataset if config.is_vlm else tokenize_dataset
     tokenized = {}
     for split, split_data in splits.items():
         if split_data is None:
             continue
-        rows = tokenize(split_data, tokenizer_or_processor, config, split, eos_token_ids=eos_token_ids)
+        if config.is_vlm:
+            rows = tokenize_vlm_dataset(split_data, tokenizer_or_processor, config, split, eos_token_ids=eos_token_ids)
+        else:
+            rows = tokenize_dataset(
+                split_data,
+                tokenizer_or_processor,
+                config,
+                split,
+                eos_token_ids=eos_token_ids,
+                include_attention_mask=not config.pack_sequences,
+            )
         if config.pack_sequences:
-            rows = coordinated_pack(
-                rows,
-                seq_length=config.max_length,
-                strategy=config.packing_strategy,
-                split=split,
-                num_proc=resolve_map_num_proc(config.num_proc),
+            packed = pack_in_memory(rows, config)
+            rows = (
+                packed
+                if packed is not None
+                else coordinated_pack(
+                    rows,
+                    seq_length=config.max_length,
+                    strategy=config.packing_strategy,
+                    split=split,
+                    num_proc=resolve_map_num_proc(config.num_proc),
+                )
             )
         tokenized[split] = rows
     return tokenized

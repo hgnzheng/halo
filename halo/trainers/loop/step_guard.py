@@ -111,6 +111,9 @@ class NonFiniteStepGuardMixin:
         step = self.state.global_step + 1
         if isinstance(grad_norm, torch.Tensor) and isinstance(_stepped_optimizer(self.optimizer), DeviceStepSkipMixin):
             self._device_skip = (step, self._copy_norm_to_host(grad_norm))
+            self._pending_log_norm = (
+                grad_norm if type(grad_norm) is torch.Tensor and grad_norm.dtype == torch.float32 else None
+            )
         else:
             norm = float(materialize_dtensor(grad_norm)) if isinstance(grad_norm, torch.Tensor) else float(grad_norm)
             self._skip_next_optimizer_step = not self._record_verdict(step, norm)
@@ -130,17 +133,19 @@ class NonFiniteStepGuardMixin:
             self._verdict_copied.record(torch.cuda.current_stream(norm.device))
         return torch.isfinite(norm).logical_not_()
 
-    def _settle_device_verdict(self) -> None:
+    def _settle_device_verdict(self) -> float | None:
         """COLLECTIVE on a non-finite norm. The optimizer rolls back its bookkeeping where the flag skipped the step,
         then the guard counts, warns or raises."""
         if self._unread_verdict is None:
             return
         (step, optimizer), self._unread_verdict = self._unread_verdict, None
-        if self._verdict_copied is not None:
+        self._pending_log_norm = None
+        if self._verdict_copied is not None and not self._verdict_copied.query():
             self._verdict_copied.synchronize()
         norm = float(self._verdict_norm)
         optimizer.settle_step(skipped=not math.isfinite(norm))
         self._record_verdict(step, norm)
+        return norm
 
     def _record_verdict(self, step: int, norm: float) -> bool:
         """COLLECTIVE on a non-finite ``norm``. Whether ``step`` may be applied; counts, warns or raises on one that
@@ -199,7 +204,11 @@ class NonFiniteStepGuardMixin:
         """Fetched ahead of the step's micro-batches, so the loss accumulator here is the value a skip restores. Every
         trainer's train loop draws its window here, so the fetches are timed for the data-wait metric through
         ``TokenMetricsMixin.time_batch_fetches``, which the host class must also carry."""
-        self._tr_loss_before_step = self._tr_loss.clone()
+        previous = getattr(self, "_tr_loss_before_step", None)
+        if previous is None or previous.device != self._tr_loss.device or previous.dtype != self._tr_loss.dtype:
+            self._tr_loss_before_step = self._tr_loss.clone()
+        else:
+            previous.copy_(self._tr_loss)
         return super().get_batch_samples(self.time_batch_fetches(epoch_iterator), *args, **kwargs)
 
     def _maybe_log_save_evaluate(self, tr_loss, *args, **kwargs):
@@ -207,7 +216,11 @@ class NonFiniteStepGuardMixin:
         only. A window's loss is over its applied steps, NaN at none."""
         control = self.control
         if control.should_log or control.should_evaluate or control.should_save:
-            self._settle_device_verdict()
+            pending = getattr(self, "_pending_log_norm", None)
+            norm = self._settle_device_verdict()
+            # Reuse the completed pinned copy instead of logging the same scalar via item().
+            if norm is not None and pending is not None and args and args[0] is pending:
+                args = (norm, *args[1:])
         window = self.state.global_step - self._globalstep_last_logged
         applied = window - self._window_steps_skipped
         self._window_loss_scale = window / applied if applied else math.nan

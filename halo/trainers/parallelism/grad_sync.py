@@ -180,8 +180,13 @@ class GradientSyncMixin:
             # tokens, so the experts take only the divide, with no collective. Per-tensor div_, whose CUDA kernel
             # multiplies by the reciprocal unlike _foreach_div_'s true divide, is the rounding single-group expert
             # grads train with.
-            for grad in (param.grad for param in expert_params if param.grad is not None):
-                grad.div_(expert_divisor)
+            grads = [param.grad for param in expert_params if param.grad is not None]
+            if expert_divisor == 8 and grads and all(g.is_cuda and not g.is_sparse for g in grads):
+                # 1/8 is exactly representable in every floating-point grad dtype.
+                torch._foreach_mul_(grads, 0.125)
+            else:
+                for grad in grads:
+                    grad.div_(expert_divisor)
             return
 
         if replica_group is not None:

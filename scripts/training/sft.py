@@ -7,6 +7,7 @@ from trl import SFTConfig
 
 from halo.callbacks.generate_examples import GenerateExamplesCallback
 from halo.callbacks.mtp import MtpAcceptanceGate
+from halo.callbacks.nemotron_checkpointing import NemotronCheckpointing, NemotronFP8Step, NemotronKernelWarmup
 from halo.callbacks.token_mix_checkpoint import TokenMixCheckpointCallback
 from halo.config_validation import reject_non_default_args
 from halo.configs.parallelism_arguments import ParallelismArguments
@@ -62,7 +63,9 @@ from halo.entrypoints.script import (
     run_trainer,
     with_distributed_teardown,
 )
+from halo.env import env_flag, env_str, nemotron_fp8_enabled
 from halo.model_loading.dtype import resolve_quantization_config, resolve_training_dtype
+from halo.model_loading.liger.nemotron_flce import install_completion_head
 from halo.model_loading.parallel.loader import resolve_policy_attn_implementation
 from halo.model_loading.parallel.model_source import probe_checkpoint
 from halo.model_loading.parallel.peft_setup import configure_adapter_training
@@ -431,6 +434,7 @@ def main():
         sft_config,
         model_config,
         args,
+        pretokenized_text=metadata is not None and not is_vlm and args.force_chat_template,
         vlm_run=is_vlm,
         attn_default=attn_default,
         init_from_scratch=dist_args.init_from_scratch,
@@ -512,6 +516,42 @@ def main():
         packed_rows=_packs_rows(sft_config, metadata),
         multimodal_rows=is_vlm,
     )
+    if model.config.model_type == "nemotron_h" and not sft_config.torch_compile:
+        callbacks.append(NemotronKernelWarmup())
+    if model.config.model_type == "nemotron_h" and parallelism_config.ep_size == 8 and nemotron_fp8_enabled():
+        callbacks.append(NemotronFP8Step((sft_config.per_device_train_batch_size, sft_config.max_length)))
+    if (
+        model.config.model_type == "nemotron_h"
+        and not model_config.use_peft
+        and not is_vlm
+        and parallelism_config.ep_size == 8
+        and parallelism_config.cp_size == parallelism_config.pp_size == parallelism_config.tp_size == 1
+        and parallelism_config.expert_tp_size == 1
+        and args.gradient_checkpointing_plan == "off"
+        and sft_config.gradient_checkpointing
+        # EP8 resolves use_reentrant=True in the trainer, after callbacks are built.
+        and not (set(sft_config.gradient_checkpointing_kwargs or {}) - {"use_reentrant"})
+        and sft_config.gradient_accumulation_steps == 1
+        and not sft_config.torch_compile
+        and not sft_config.auto_find_batch_size
+        and env_flag("HALO_NEMOTRON_ADAPTIVE_GC", True)
+        and env_str("HALO_NEMOTRON_SAC", "operator") == "operator"
+    ):
+        callbacks.append(NemotronCheckpointing((sft_config.per_device_train_batch_size, sft_config.max_length)))
+    if (
+        any(cls.__name__ == "NemotronHForCausalLM" for cls in type(model).__mro__)
+        and args.train_on_completions_only
+        and parallelism_config.ep_size == 8
+        and parallelism_config.cp_size == parallelism_config.pp_size == parallelism_config.tp_size == 1
+        and not model_config.use_peft
+        and not is_vlm
+        and not sft_config.use_liger_kernel
+        and sft_config.loss_type in (None, "nll", "chunked_nll")
+        and not sft_config.label_smoothing_factor
+        and not args.tree_packing
+        and env_flag("HALO_NEMOTRON_FLCE", True)
+    ):
+        install_completion_head(model)
     if token_run:
         callbacks.append(TokenMixCheckpointCallback(token_mix.fingerprint()))
     if args.gates_mtp_acceptance:

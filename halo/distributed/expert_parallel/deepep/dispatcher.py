@@ -19,9 +19,14 @@ from halo.distributed.expert_parallel.deepep.backends import (
     free_all_ep_buffers,
 )
 from halo.distributed.expert_parallel.deepep.capacity import capacity_scope
+from halo.distributed.expert_parallel.deepep.collective_ep import CollectiveEP
+from halo.env import nemotron_fp8_dispatch_enabled
+from halo.kernels.ep8_fp8 import pack_dispatch
 from halo.models.gradient_checkpointing import active_recompute_scope, in_backward_pass
 from halo.runtime.collectives import barrier
-from halo.runtime.ranks import is_global_main_process
+from halo.runtime.consensus import rank_max
+from halo.runtime.device_caps import device_caps
+from halo.runtime.ranks import get_local_world_size, is_global_main_process
 
 logger = logging.getLogger(__name__)
 
@@ -72,7 +77,8 @@ class DeepEPDispatchFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x: torch.Tensor, topk_idx: torch.Tensor, topk_weights: torch.Tensor, dispatcher):
         x = x.contiguous()
-        topk_idx = topk_idx.contiguous().to(deep_ep().topk_idx_t)
+        index_type = torch.long if isinstance(dispatcher.backend, CollectiveEP) else deep_ep().topk_idx_t
+        topk_idx = topk_idx.contiguous().to(index_type)
         # DeepEP asserts contiguous float32 top-k weights.
         topk_weights = topk_weights.to(dtype=torch.float32).contiguous()
         recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts = dispatcher.backend.dispatch_forward(
@@ -152,7 +158,7 @@ class DeepEPDispatcher:
     """One MoE layer's token dispatcher. At ``ep_size <= 1`` every expert is local (and DeepEP cannot run), so dispatch
     and combine are the identity and no backend is built."""
 
-    def __init__(self, ep_config: EPConfig, num_experts: int, hidden_dim: int):
+    def __init__(self, ep_config: EPConfig, num_experts: int, hidden_dim: int, *, local_ep=False):
         self.ep_config = ep_config
         self.num_experts = num_experts
         self.hidden_dim = hidden_dim
@@ -168,12 +174,24 @@ class DeepEPDispatcher:
             if is_global_main_process():
                 logger.info(f"DeepEPDispatcher (noop): all experts local, ep_size={self.ep_size}")
             return
+        caps = device_caps()
+        if caps.portable and not self.spans_domains:
+            # A single peer veto changes transport for the whole dispatch group.
+            native = caps.native_ep and deep_ep_available()
+            veto, neg_sms = rank_max([int(not native), -caps.legacy_sms(num_experts)], self.dispatch_group)
+            self.legacy_sms = -neg_sms
+            if veto:
+                self.backend = CollectiveEP(self)
+                return
         if not deep_ep_available():
             raise ImportError(
                 "DeepEP is required for Expert Parallelism but is not installed. "
                 "See agent-docs/infrastructure/deepep.md for installation instructions."
             )
-        self.backend = build_ep_backend(self, ep_config.ep_buffer_backend)
+        backend = ep_config.ep_buffer_backend
+        if local_ep and backend == "auto" and self.ep_size <= get_local_world_size() and hasattr(deep_ep(), "Buffer"):
+            backend = "legacy"
+        self.backend = build_ep_backend(self, backend)
 
     def dispatch(self, x: torch.Tensor, topk_idx: torch.Tensor, topk_weights: torch.Tensor, *, owner: nn.Module):
         """Dispatch tokens to their experts' ranks →
@@ -218,6 +236,30 @@ class DeepEPDispatcher:
                 recv_counts=recv_counts,
             )
         return recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts
+
+    @torch.no_grad()
+    def dispatch_fp8(self, x, topk_idx, topk_weights, owner):
+        """NemotronReplay owns both adjoints. Never send a second packet on checkpoint replay."""
+        if not nemotron_fp8_dispatch_enabled():
+            raise RuntimeError("FP8 dispatch requires both Nemotron FP8 switches and DeepGEMM")
+        scope = active_recompute_scope()
+        slot = scope.slot(owner, "fp8_dispatch") if scope is not None else {}
+        if scope is not None and scope.is_recompute:
+            return slot["packet"]
+        if scope is None and in_backward_pass():
+            raise RuntimeError("FP8 dispatch during backward without a checkpoint scope")
+        self._ensure_buffer(x.shape[0], topk_idx.shape[1])
+        width = getattr(self.backend, "_padded_hidden", x.shape[1])
+        packet = self.backend.dispatch_forward(
+            pack_dispatch(x, width), topk_idx.to(deep_ep().topk_idx_t).contiguous(), topk_weights.float().contiguous()
+        )
+        if not isinstance(packet[0], tuple):
+            raise RuntimeError("DeepEP did not return the FP8 scales")
+        if scope is not None:
+            # The replay plan already maps expert rows to their original slots.
+            recv, _, gates, handle, counts = packet
+            slot["packet"] = recv, None, gates, handle, counts
+        return packet
 
     def _ensure_buffer(self, num_tokens: int, num_topk: int) -> None:
         """COLLECTIVE over the EP group."""

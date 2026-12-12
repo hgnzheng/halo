@@ -397,14 +397,15 @@ class BalancingBiasCallback(MoELoadMetricsBase):
                 f"BalancingBiasCallback requires one expert-slot width across routers, got "
                 f"{sorted(widths)}. The per-slot bias update and its all-reduce assume a single width."
             )
-        counters = torch.stack([_expert_load_counter(r).to(device) for r in routers], dim=0)
+        local = [_expert_load_counter(r) for r in routers]
+        counters = torch.stack([counter.to(device) for counter in local], dim=0)
         # This rank's own counts, before the reduce: the run totals reduce once, when read.
         self._count_step(state.global_step, counters.unbind(0))
         if get_global_world_size() > 1:
             dist.all_reduce(counters, op=dist.ReduceOp.SUM, group=self.reduce_group)
 
         # sign(0-0)=0 makes the update a no-op, so an all-zero counter is reported.
-        if self._first_log and counters.sum() == 0 and is_global_main_process():
+        if self._first_log and is_global_main_process() and counters.sum() == 0:
             logger.warning(
                 "BalancingBiasCallback: all-reduced expert-load counters are entirely ZERO at "
                 "the first bias update — no routed tokens were recorded, so bias updates are no-ops. "
@@ -418,14 +419,29 @@ class BalancingBiasCallback(MoELoadMetricsBase):
         real_counts = counters[:, :-1] if self.exclude_last_slot else counters
         mean_real = real_counts.mean(dim=-1, keepdim=True)
         update = self.update_rate * torch.sign(mean_real - real_counts)
-        # strict: a router list that changed under the callback would leave the tail on a frozen bias.
-        for router, upd in zip(routers, update, strict=True):
-            if self.exclude_last_slot:
-                router.balancing_biases[:-1].add_(upd)
-                router.balancing_biases[-1] = _DISCARD_SLOT_BIAS
-            else:
-                router.balancing_biases.add_(upd)
-            router.expert_load_counter.zero_()
+        # A dense router owns one independent bias and counter. Batch the
+        # writes only after the world reduction and the metric snapshot.
+        biases = [router.balancing_biases for router in routers]
+        buffers = biases + local
+        if (
+            not self.exclude_last_slot
+            and len(routers) > 1
+            and all(
+                type(t) is torch.Tensor and t.dtype == torch.float32 and t.is_contiguous() and t.device == device
+                for t in buffers
+            )
+            and len({t.untyped_storage().data_ptr() for t in buffers}) == len(buffers)
+        ):
+            torch._foreach_add_(biases, update.unbind())
+            torch._foreach_zero_(local)
+        else:
+            for bias, counter, upd in zip(biases, local, update, strict=True):
+                if self.exclude_last_slot:
+                    bias[:-1].add_(upd)
+                    bias[-1] = _DISCARD_SLOT_BIAS
+                else:
+                    bias.add_(upd)
+                counter.zero_()
 
         if self._first_log:
             if is_global_main_process():

@@ -17,7 +17,17 @@ from halo.distributed.expert_parallel.deepep.settings import (
     EP_CAPACITY_DEDUP,
 )
 from halo.distributed.grad_reduce import GRAD_BUCKET_MB
-from halo.env import fs_probe_timeout, nccl_timeout, store_timeout, weight_sync_gather_ahead
+from halo.env import (
+    env_flag,
+    env_str,
+    fs_probe_timeout,
+    nccl_timeout,
+    nemotron_fp8_backend,
+    nemotron_fp8_enabled,
+    nemotron_nvrtc_mode,
+    store_timeout,
+    weight_sync_gather_ahead,
+)
 from halo.model_loading.dtype import resolved_float32_matmul_precision
 from halo.models.attention.sdpa_flex_sliding import flex_sliding_enabled
 from halo.models.attention.selection import FLASH_ATTENTION_DETERMINISTIC_ENV, flash_attention_deterministic
@@ -34,6 +44,24 @@ def rank_uniform_settings() -> dict[str, object]:
     the head node only still passes. ``EP_DISABLE_GIN`` is DeepEP's raw string; unset or blank, the elastic backend
     derives it from topology identically on every rank of a group."""
     return {
+        "HALO_NEMOTRON_SSD": env_str("HALO_NEMOTRON_SSD", "wave3"),
+        "HALO_NEMOTRON_SAC": env_str("HALO_NEMOTRON_SAC", "operator"),
+        "HALO_NEMOTRON_GRAPH": env_str("HALO_NEMOTRON_GRAPH", "blocks"),
+        "HALO_NEMOTRON_FLCE": env_flag("HALO_NEMOTRON_FLCE", True),
+        "HALO_NEMOTRON_FP8_BACKEND": nemotron_fp8_backend(),
+        "HALO_NEMOTRON_TILED_SSD": env_flag("HALO_NEMOTRON_TILED_SSD", True),
+        "HALO_NEMOTRON_EP_DW_OVERLAP": env_flag("HALO_NEMOTRON_EP_DW_OVERLAP", True),
+        "HALO_NEMOTRON_FUSED_ROUTER": env_flag("HALO_NEMOTRON_FUSED_ROUTER", True),
+        "HALO_CUDA_NVRTC": nemotron_nvrtc_mode(),
+        "HALO_NEMOTRON_FP8_DISPATCH": env_flag("HALO_NEMOTRON_FP8_DISPATCH", False),
+        "HALO_NEMOTRON_QUACK": env_flag("HALO_NEMOTRON_QUACK", True),
+        "HALO_NEMOTRON_QUACK_CHECK": env_flag("HALO_NEMOTRON_QUACK_CHECK", False),
+        "HALO_NEMOTRON_PROJECT_CONV": env_flag("HALO_NEMOTRON_PROJECT_CONV"),
+        "HALO_NEMOTRON_FUSED_MAMBA": env_flag("HALO_NEMOTRON_FUSED_MAMBA", True),
+        "HALO_NEMOTRON_FP8": nemotron_fp8_enabled(),
+        "HALO_NEMOTRON_LOW_LATENCY": env_flag("HALO_NEMOTRON_LOW_LATENCY"),
+        "HALO_NEMOTRON_RAGGED_DW": env_flag("HALO_NEMOTRON_RAGGED_DW", True),
+        "HALO_NEMOTRON_ADAPTIVE_GC": env_flag("HALO_NEMOTRON_ADAPTIVE_GC", True),
         "HALO_EP_CAPACITY_DEDUP": EP_CAPACITY_DEDUP,
         "HALO_DEEPEP_GPU_TIMEOUT_SECONDS": DEEPEP_GPU_TIMEOUT_S,
         "HALO_DEEPEP_NUM_SMS": DEEPEP_NUM_SMS,

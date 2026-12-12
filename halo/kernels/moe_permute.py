@@ -141,6 +141,38 @@ class MoEGatherPermute(torch.autograd.Function):
         return gather_reduce_rows(grad_sorted, inv_map), None, None
 
 
+def weighted_unpermute_grads(grad_out, expert_out, weights, sorted_token_idx):
+    """Return the sorted expert and routing gradients. Only the routing gradient reads expert_out."""
+    if not grad_out.is_cuda:
+        gathered = grad_out.index_select(0, sorted_token_idx)
+        grad_expert = gathered * weights.unsqueeze(-1).to(gathered.dtype)
+        if expert_out is None:
+            return grad_expert, None
+        accumulate = torch.promote_types(expert_out.dtype, torch.float32)
+        grad_weights = (gathered.to(accumulate) * expert_out.to(accumulate)).sum(-1)
+        return grad_expert, grad_weights.to(weights.dtype)
+    n_sorted, hidden = sorted_token_idx.shape[0], grad_out.shape[-1]
+    if grad_out.stride(-1) != 1:
+        grad_out = grad_out.contiguous()
+    grad_expert = torch.empty((n_sorted, hidden), device=grad_out.device, dtype=grad_out.dtype)
+    needs_weights = expert_out is not None
+    grad_weights = torch.empty(n_sorted if needs_weights else 0, device=grad_out.device, dtype=torch.float32)
+    if n_sorted:
+        _weighted_unpermute_bwd_kernel[(n_sorted,)](
+            grad_out,
+            expert_out if needs_weights else grad_expert,
+            weights,
+            sorted_token_idx,
+            grad_expert,
+            grad_weights,
+            hidden,
+            grad_out.stride(0),
+            int(needs_weights),
+            BLOCK_H=_BLOCK_H,
+        )
+    return grad_expert, grad_weights.to(weights.dtype) if needs_weights else None
+
+
 class MoEWeightedUnpermute(torch.autograd.Function):
     """``out[r] = sum_k w[j] * expert_out[j]`` for ``j = inv_map[r, k]``. Numerically the eager ``expert_out * w`` then
     padded gather-sum, without the intermediate bf16 rounding of each weighted row. ``expert_out`` is saved only when
@@ -157,36 +189,8 @@ class MoEWeightedUnpermute(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_out):
         expert_out, weights, sorted_token_idx = ctx.saved_tensors
-        if not grad_out.is_cuda:
-            gathered = grad_out.index_select(0, sorted_token_idx)
-            grad_expert = gathered * weights.unsqueeze(-1).to(gathered.dtype)
-            if not ctx.weight_grad:
-                return grad_expert, None, None, None
-            accumulate = torch.promote_types(expert_out.dtype, torch.float32)  # fp32 at least, fp64 kept
-            grad_weights = (gathered.to(accumulate) * expert_out.to(accumulate)).sum(-1)
-            return grad_expert, grad_weights.to(weights.dtype), None, None
-        # Autograd casts the incoming gradient to the forward output's dtype, which is expert_out's.
-        n_sorted, hidden = sorted_token_idx.shape[0], grad_out.shape[-1]
-        # Under EP the gradient arrives as a row-strided view of the padded transport buffer, read in place.
-        if grad_out.stride(-1) != 1:
-            grad_out = grad_out.contiguous()
-        grad_expert = torch.empty((n_sorted, hidden), device=grad_out.device, dtype=grad_out.dtype)
-        grad_weights = torch.empty(n_sorted if ctx.weight_grad else 0, device=grad_out.device, dtype=torch.float32)
-        if n_sorted:
-            _weighted_unpermute_bwd_kernel[(n_sorted,)](
-                grad_out,
-                # Unread without the weight gradient; grad_expert has expert_out's dtype, so the binary is the same.
-                expert_out if ctx.weight_grad else grad_expert,
-                weights,
-                sorted_token_idx,
-                grad_expert,
-                grad_weights,
-                hidden,
-                grad_out.stride(0),
-                int(ctx.weight_grad),
-                BLOCK_H=_BLOCK_H,
-            )
-        return grad_expert, grad_weights.to(weights.dtype) if ctx.weight_grad else None, None, None
+        grad_expert, grad_weights = weighted_unpermute_grads(grad_out, expert_out, weights, sorted_token_idx)
+        return grad_expert, grad_weights, None, None
 
 
 class MoEExpertBiasGather(torch.autograd.Function):

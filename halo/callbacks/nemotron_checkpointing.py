@@ -1,0 +1,458 @@
+"""Allocate post-Adam activation headroom across all Nemotron decoder blocks."""
+
+import functools
+import logging
+import math
+import os
+from collections import Counter
+from contextlib import nullcontext
+
+import torch
+from transformers import TrainerCallback
+
+from halo.distributed.expert_parallel.families.nemotron_h import EPNemotronHMoELayer
+from halo.env import env_flag, env_str, nemotron_fp8_enabled
+from halo.kernels.cuda_nvrtc.admission import warm_nemotron
+from halo.kernels.ep8_fp8 import clear_weight_cache
+from halo.kernels.nemotron_graph import (
+    CHUNK,
+    BlockGraph,
+    clear_graphs,
+    graph_charge,
+    profile_events,
+    small_shape,
+    training_shape,
+)
+from halo.kernels.nemotron_latency import MIN_QUEUE_DEPTH, TRANSPORT_BYTES
+from halo.kernels.nemotron_mamba import warm_mamba
+from halo.kernels.nemotron_ssd import warm_state_pass
+from halo.models.gradient_checkpointing import active_recompute_scope
+from halo.models.gradient_checkpointing_plan import plan_layers
+from halo.models.mem_budget_planner import choose_modes, hybrid_modes
+from halo.models.nemotron_sac import (
+    AttentionTimer,
+    install_attention,
+    install_norm,
+    install_projection,
+    operator_checkpoint,
+)
+from halo.runtime.consensus import agree_across_ranks, rank_max, rank_min
+from halo.runtime.device_caps import Memory, device_caps, memory_snapshot
+
+logger = logging.getLogger(__name__)
+KINDS = {
+    "linear_attention": "mamba",
+    "mamba": "mamba",
+    "moe": "expert",
+    "attention": "attention",
+    "full_attention": "attention",
+}
+
+
+def activation_budget(total, free, reserved, peak, inactive_split=0, *, peak_reserved=0, fraction=1.0):
+    memory = Memory(total, free, reserved, inactive_split, fraction)
+    return memory.remaining(max(peak, peak_reserved))
+
+
+def prices(layer, kind, shape, live):
+    batch, length = shape
+    tokens = batch * length
+    cfg = layer.config
+    hidden = tokens * cfg.hidden_size * 2
+    m = layer.mixer
+    if kind == "mamba":
+        projection = tokens * m.in_proj.out_features * 2
+        norm = tokens * m.out_proj.in_features * 4
+        state = batch * math.ceil(length / CHUNK) * m.num_heads * m.head_dim * m.ssm_state_size * 4
+        costs = [
+            0,
+            projection,
+            projection + norm,
+            projection + norm + state,
+            max(projection + norm + state + 4 * hidden, live * 2),
+        ]
+        return dict(enumerate(costs))
+    elif kind == "expert":
+        # E1 reuses the dispatch/receive and integer layout already live on the baseline step.
+        # Limit E2/E3 caches to twice balanced load even if a single rank receives every assignment.
+        rows = 2 * tokens * cfg.num_experts_per_tok
+        relu = rows * cfg.moe_intermediate_size * 2
+        out = rows * (getattr(cfg, "moe_latent_size", None) or cfg.hidden_size) * 2
+        full = max(live * 2, relu + 2 * out + 10 * hidden)
+        return {1: 0, 2: relu, 3: relu + out, 4: full}
+    else:
+        projections = 2 * tokens * cfg.head_dim * (cfg.num_attention_heads + 2 * cfg.num_key_value_heads)
+        context = projections + 2 * tokens * cfg.head_dim * cfg.num_attention_heads + hidden
+        costs = {0: 0, 1: projections}
+        if "flash" in str(getattr(cfg, "_attn_implementation", "")):
+            costs[2] = context + 8 * tokens * cfg.num_attention_heads
+            costs[4] = max(live * 2, context + 4 * hidden)
+        return costs
+
+
+def select_graphs(kinds, modes, options, budget, tokens):
+    prices_by_mode = [{m: (cost, gain) for m, cost, gain in opts} for opts in options]
+    modes = list(modes)
+    remaining = budget - sum(costs[m][0] for costs, m in zip(prices_by_mode, modes, strict=True))
+    selected = []
+    # Try each type of mixer before assigning the rest in decoder order. If no
+    # layer of a type is retained, charge both the upgrade and the graph.
+    for kind in dict.fromkeys(kinds):
+        charge = graph_charge(kind, tokens)
+        candidates = []
+        for i, costs in enumerate(prices_by_mode):
+            if kinds[i] != kind or 4 not in costs:
+                continue
+            delta = costs[4][0] - costs[modes[i]][0]
+            if delta + charge <= remaining and costs[4][1] >= costs[modes[i]][1]:
+                candidates.append((delta, -costs[4][1], i))
+        if candidates:
+            delta, _, i = min(candidates)
+            remaining -= delta + charge
+            modes[i] = 4
+            selected.append(i)
+    for i, (kind, mode) in enumerate(zip(kinds, modes, strict=True)):
+        charge = graph_charge(kind, tokens)
+        if mode == 4 and i not in selected and charge <= remaining:
+            selected.append(i)
+            remaining -= charge
+    return tuple(modes), sorted(selected)
+
+
+def admit_fp8(shape, free, total, trainable_bytes, *, reserved=0, inactive=0, fraction=1.0):
+    # Two moments, a gradient and the two byte-wide orientations of BF16 weights.
+    memory = Memory(total, free, reserved, inactive, fraction)
+    return small_shape(shape) and memory.fresh >= 4 * trainable_bytes and memory.fresh > 0
+
+
+class NemotronFP8Step(TrainerCallback):
+    def __init__(self, shape):
+        self.shape = shape
+        self.mixers = []
+
+    def on_train_begin(self, args, state, control, model=None, **kwargs):
+        caps = device_caps()
+        memory = memory_snapshot()
+        trainable = sum(p.nbytes for p in model.parameters() if p.requires_grad)
+        local = (
+            caps.hopper
+            and caps.native_ep
+            and admit_fp8(
+                self.shape,
+                memory.free,
+                memory.total,
+                trainable,
+                reserved=memory.reserved,
+                inactive=memory.inactive,
+                fraction=memory.fraction,
+            )
+        )
+        agreed = bool(rank_min([int(local)])[0])
+        self.mixers = [layer.mixer for layer in plan_layers(model) if getattr(layer, "block_type", "") == "moe"]
+        for mixer in self.mixers:
+            mixer._fp8_admitted = agreed
+        logger.info("Nemotron FP8 admission shape=%s enabled=%s", self.shape, agreed)
+
+    def on_step_begin(self, args, state, control, **kwargs):
+        # FSDP can preserve a gathered parameter's version counter across optimizer steps.
+        clear_weight_cache()
+
+    def on_train_end(self, args, state, control, **kwargs):
+        clear_weight_cache()
+        for mixer in self.mixers:
+            mixer._fp8_admitted = False
+        self.mixers.clear()
+
+
+def single_stream_experts(shape, mixer):
+    """Compare one expanded route input/output pair with both local BF16 weight gradients."""
+    if not mixer._local_ep or mixer.expert_tp_size != 1 or not all(type(n) is int and n > 0 for n in shape):
+        return False
+    experts, hidden, intermediate = mixer.up_proj.shape
+    routes = math.prod(shape) * mixer.top_k
+    return routes * (hidden + intermediate) > 2 * experts * hidden * intermediate
+
+
+class NemotronKernelWarmup(TrainerCallback):
+    """Select the checked kernels before training, independently of the checkpoint schedule."""
+
+    def on_train_begin(self, args, state, control, **kwargs):
+        if torch.cuda.is_available():
+            device = torch.device("cuda", torch.cuda.current_device())
+            warm_nemotron(device, rank_min)
+            if (
+                device_caps().portable
+                and env_flag("HALO_NEMOTRON_TILED_SSD", True)
+                and env_str("HALO_NEMOTRON_SSD", "wave3") == "wave3"
+            ):
+                warm_state_pass(device)
+
+
+class NemotronCheckpointing(TrainerCallback):
+    def __init__(self, shape):
+        self.shape = shape
+        self.hybrid = env_flag("HALO_NEMOTRON_MEM_BUDGET")
+        self.steps = 0
+        self.original = {}
+        self.samples = {}
+        self.forwards = {}
+        self.modes = ()
+        self.budget = 0
+        self.graphs = {}
+        self.latency = False
+        self.shape_token = None
+        self.allocator_start = None
+        self.profile = small_shape(shape)
+        self.hopper = False
+        self.native = False
+
+    def on_train_begin(self, args, state, control, model=None, **kwargs):
+        packed = env_flag("HALO_NEMOTRON_PACKED_CONV")
+        gated = env_flag("HALO_NEMOTRON_GATED_RMS")
+        # Use the configured batch on every peer. Local receive counts vary with expert skew.
+        mixers = [m for m in model.modules() if isinstance(m, EPNemotronHMoELayer)] if model is not None else []
+        schedule = tuple(not nemotron_fp8_enabled() and single_stream_experts(self.shape, m) for m in mixers)
+        settings = self.shape, self.hybrid, packed, gated, env_flag("HALO_NEMOTRON_SSD_IEEE", True), schedule
+        if not agree_across_ranks(settings):
+            raise RuntimeError("Nemotron shape, activation policy or kernel selection differs across ranks")
+        for mixer, single in zip(mixers, schedule, strict=True):
+            mixer.configure_expert_schedule(single)
+        logger.info("Nemotron single-stream expert layers %d/%d", sum(schedule), len(schedule))
+        if torch.cuda.is_available():
+            self.allocator_start = torch.cuda.memory_stats()
+        caps = device_caps()
+        aligned = (
+            len(self.shape) == 2 and all(type(n) is int and n > 0 for n in self.shape) and self.shape[1] % CHUNK == 0
+        )
+        # The scan has its own kernel bounds. A larger device can still retain complete blocks.
+        profile = (
+            aligned
+            and caps.portable
+            and graph_charge("mamba", math.prod(self.shape)) <= memory_snapshot().ceiling // 32
+        )
+        self.hopper, self.native, self.profile = rank_min([int(caps.hopper), int(caps.native_ep), int(profile)])
+        if (packed or gated) and torch.cuda.is_available() and self.hopper:
+            warm_mamba(torch.device("cuda"), packed=packed, gated=gated)
+
+    def on_step_begin(self, args, state, control, model=None, **kwargs):
+        if not self.hybrid and not self.profile:
+            return
+        if self.shape_token is None:
+            self.shape_token = training_shape.set(self.shape)
+        for graph in self.graphs.values():
+            graph.ready = True
+        self.steps += 1
+        if self.steps != 2:
+            return
+        layers = plan_layers(model)
+        kinds = [KINDS.get(getattr(layer, "block_type", None)) for layer in layers]
+        checkpointed = bool(layers) and all(kinds) and all(layer.gradient_checkpointing for layer in layers)
+        if not rank_min([int(checkpointed)])[0]:
+            logger.warning("Nemotron SAC could not instrument decoder blocks: %s", Counter(kinds))
+            return
+        if not agree_across_ranks((kinds, self.shape, self.hybrid)):
+            raise RuntimeError("Nemotron decoder layout, training shape or activation policy differs across ranks")
+        if self.hybrid:
+            cfg = layers[0].config
+            eligible = (
+                cfg.hidden_size == 2688
+                and cfg.n_routed_experts == 128
+                and cfg.num_experts_per_tok == 6
+                and all(isinstance(n, int) and n > 0 for n in self.shape)
+                and all(getattr(layer._gradient_checkpointing_func, "_ep_scoped", False) for layer in layers)
+                and device_caps().portable
+            )
+            if not rank_min([int(eligible)])[0]:
+                logger.warning("Nemotron memory planner requires Lightning with scoped checkpoints")
+                return
+        logger.info("Nemotron SAC profiling %d decoder blocks %s", len(layers), Counter(kinds))
+        for i, (layer, kind) in enumerate(zip(layers, kinds, strict=True)):
+            original = layer._gradient_checkpointing_func
+            self.original[layer] = original
+            if kind == "mamba":
+                self.forwards[layer.mixer.in_proj] = layer.mixer.in_proj.forward
+                self.forwards[layer.mixer.norm] = layer.mixer.norm.forward
+                install_projection(layer.mixer.in_proj)
+                install_norm(layer.mixer.norm)
+            if kind == "attention":
+                projections = tuple(getattr(layer.mixer, n, None) for n in ("q_proj", "k_proj", "v_proj"))
+                plain = all(
+                    type(p) is torch.nn.Linear and p.bias is None and not p._forward_hooks and not p._forward_pre_hooks
+                    for p in projections
+                )
+                output = getattr(layer.mixer, "o_proj", None)
+                if (
+                    plain
+                    and type(layer.mixer).__name__ == "NemotronHAttention"
+                    and type(output) is torch.nn.Linear
+                    and output.bias is None
+                    and not output._forward_hooks
+                    and not output._forward_pre_hooks
+                ):
+                    self.forwards[layer.mixer] = layer.mixer.forward
+                    install_attention(layer.mixer, projections)
+                for index, proj in enumerate(projections):
+                    if isinstance(proj, torch.nn.Linear):
+                        self.forwards[proj] = proj.forward
+                        install_projection(proj, projections if plain else (), index)
+            layer._gradient_checkpointing_func = self.instrument(original, i, kind)
+
+    def instrument(self, original, index, kind):
+        @functools.wraps(original)
+        def wrapper(function, *args, **kwargs):
+            def measured(*inputs, **options):
+                scope = active_recompute_scope()
+                if scope is None or not scope.is_recompute:
+                    return function(*inputs, **options)
+                start = torch.cuda.Event(enable_timing=True)
+                end = torch.cuda.Event(enable_timing=True)
+                before = torch.cuda.memory_allocated()
+                start.record()
+                events = {}
+                token = profile_events.set(events)
+                try:
+                    with AttentionTimer() if kind == "attention" else nullcontext():
+                        out = function(*inputs, **options)
+                finally:
+                    profile_events.reset(token)
+                end.record()
+                self.samples[index] = max(0, torch.cuda.memory_allocated() - before), start, end, events
+                return out
+
+            return original(measured, *args, **kwargs)
+
+        return wrapper
+
+    def on_step_end(self, args, state, control, **kwargs):
+        if not self.original or self.steps < 2:
+            return
+        # A zero budget is final. The step-three call census is still useful,
+        # but there are no optional caches left to evict on later steps.
+        if self.steps > 3 and not self.budget:
+            return
+        memory = memory_snapshot()
+        headroom = activation_budget(
+            memory.total,
+            memory.free,
+            memory.reserved,
+            torch.cuda.max_memory_allocated(),
+            memory.inactive,
+            fraction=memory.fraction,
+            peak_reserved=torch.cuda.max_memory_reserved() if self.hybrid else 0,
+        )
+        if self.steps == 2:
+            if self.hybrid and len(self.samples) != len(self.original):
+                headroom = 0
+            self.budget, ceiling = rank_min([headroom, memory.ceiling])
+            if self.hopper and self.native and not self.hybrid and env_flag("HALO_NEMOTRON_LOW_LATENCY"):
+                if nemotron_fp8_enabled():
+                    raise ValueError("Low-latency dispatch and FP8 transport are mutually exclusive")
+                # Keep the separate RDMA arena, worst-case sorted receives and return packets out of SAC.
+                depth = os.environ.get("NVSHMEM_QP_DEPTH", "")
+                ready = depth.isdecimal() and int(depth) >= MIN_QUEUE_DEPTH
+                self.latency = self.budget >= TRANSPORT_BYTES + ceiling // 16 and bool(rank_min([int(ready)])[0])
+                logger.info("Nemotron low-latency admission enabled=%s", self.latency)
+                if self.latency:
+                    self.budget -= TRANSPORT_BYTES
+            if self.hopper and nemotron_fp8_enabled():
+                self.budget = max(0, self.budget - ceiling // 32)
+            torch.cuda.synchronize()
+            options = []
+            layers = list(self.original)
+            names = ("total", "projection", "norm", "state", "up", "down", "attention")
+            sizes, times = [], []
+            for i in range(len(layers)):
+                sample = self.samples.get(i)
+                if sample is None:
+                    sizes.append(0)
+                    times.extend([0] * len(names))
+                    continue
+                live, start, end, events = sample
+                sizes.append(live)
+                events["total"] = [(start, end)]
+                times.extend(round(sum(a.elapsed_time(b) * 1000 for a, b in events.get(name, []))) for name in names)
+            sizes, times = rank_max(sizes), rank_min(times)
+            for i, layer in enumerate(layers):
+                us, projection, norm, state, up, down, attention = times[i * len(names) : (i + 1) * len(names)]
+                kind = KINDS[layer.block_type]
+                choices = prices(layer, kind, self.shape, sizes[i])
+                if kind == "mamba" and not self.hopper:
+                    # State reuse belongs to the Hopper scan. The framework path can retain the whole block.
+                    choices.pop(3, None)
+                savings = {
+                    "mamba": (0, projection, projection + norm, projection + norm + state, us),
+                    "attention": (0, projection, attention, 0, us),
+                    "expert": (0, 1, 1 + up, 1 + up + down, us + 1),
+                }[kind]
+                options.append([(m, cost, savings[m]) for m, cost in choices.items()])
+            logger.info(
+                "Nemotron SAC samples=%d/%d memory=%s replay_us=%s", len(self.samples), len(layers), sizes, times
+            )
+            self.options = options
+            self.samples.clear()
+        else:
+            if self.steps == 3:
+                headroom, *seen = rank_min(
+                    [headroom, *(getattr(layer, "_nemotron_sac_calls", 0) for layer in self.original)]
+                )
+                logger.info("Nemotron SAC observed block calls %s", seen)
+            else:
+                headroom = rank_min([headroom])[0]
+            if headroom > 0 or not self.budget:
+                return
+            # A peer reached the safety reserve. Drop all optional caches under the hybrid policy.
+            self.budget = 0 if self.hybrid else self.budget // 2
+        # Set aside graph memory before filling the budget with partial checkpoint caches.
+        blocks = (
+            self.hopper
+            and small_shape(self.shape)
+            and not self.hybrid
+            and env_str("HALO_NEMOTRON_GRAPH", "blocks") == "blocks"
+            and self.steps == 2
+        )
+        reserve = self.budget // 5 if blocks else 0
+        if self.hybrid:
+            kinds = [KINDS[layer.block_type] for layer in self.original]
+            self.modes = hybrid_modes(self.shape, kinds, self.options, self.budget)
+            if not agree_across_ranks(self.modes):
+                raise RuntimeError("Nemotron memory planner selected different checkpoint modes across ranks")
+        else:
+            self.modes = choose_modes(self.options, self.budget - reserve)
+        self.graphs.clear()
+        kinds = [KINDS[layer.block_type] for layer in self.original]
+        tokens = math.prod(self.shape)
+        if blocks:
+            self.modes, indices = select_graphs(kinds, self.modes, self.options, self.budget, tokens)
+            self.graphs = {i: BlockGraph(self.shape) for i in indices}
+        logger.info("Nemotron training graph plan %s", Counter(kinds[i] for i in self.graphs))
+        for i, ((layer, original), selected) in enumerate(zip(self.original.items(), self.modes, strict=True)):
+            if kinds[i] == "expert":
+                layer.mixer._latency_tokens = tokens if self.latency and selected == 4 else 0
+            layer._gradient_checkpointing_func = operator_checkpoint(
+                original, layer, KINDS[layer.block_type], selected, self.shape, self.graphs.get(i)
+            )
+        logger.info("Nemotron SAC shape=%s budget=%d modes=%s", self.shape, self.budget, self.modes)
+
+    def on_train_end(self, args, state, control, **kwargs):
+        if self.allocator_start is not None:
+            stats = torch.cuda.memory_stats()
+            deltas = {
+                k: stats[k] - self.allocator_start.get(k, 0)
+                for k in ("num_alloc_retries", "num_sync_all_streams", "num_device_alloc", "num_device_free")
+                if k in stats
+            }
+            logger.info("Nemotron allocator deltas over training %s", deltas)
+            self.allocator_start = None
+        for layer, original in self.original.items():
+            layer._gradient_checkpointing_func = original
+            if KINDS[layer.block_type] == "expert":
+                layer.mixer._latency_tokens = 0
+        if self.shape_token is not None:
+            training_shape.reset(self.shape_token)
+            self.shape_token = None
+        self.original.clear()
+        self.graphs.clear()
+        clear_graphs()
+        for module, original in self.forwards.items():
+            module.forward = original
+        self.forwards.clear()

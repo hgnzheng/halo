@@ -4,6 +4,7 @@ signature fails loud. The composite's head accessors, which change no forward, a
 
 import functools
 import logging
+from collections import Counter
 from types import ModuleType
 from typing import NamedTuple
 
@@ -15,14 +16,24 @@ import transformers.models.nemotron_h_omni.modeling_nemotron_h_omni as omni_mode
 import transformers.models.radio.modeling_radio as radio_modeling
 from torch import nn
 
-from halo.models.attention.tensor_memo import TensorMemo
+from halo.env import env_flag, env_str
+from halo.kernels import nemotron_quack
+from halo.kernels.cuda_nvrtc.runtime import warmed
+from halo.kernels.mamba_chunk_decay import ChunkDecay
+from halo.kernels.nemotron_mamba import gated_norm, mixer_forward
+from halo.kernels.nemotron_ssd import tiled_chunk_scan
+from halo.kernels.nemotron_ssd_legacy import tiled_chunk_scan as legacy_chunk_scan
+from halo.kernels.tensor_memo import TensorMemo
 from halo.models.gradient_checkpointing import patch_layer_forward
+from halo.models.nemotron_sac import replay_slot
 from halo.models.row_documents import row_documents
 from halo.models.upstream.conversion_overrides import NEMOTRON_H_COMPOSITE_CLASS
 from halo.models.upstream.upstream_guard import verify_upstream_parameters
+from halo.runtime.device_caps import BF16_TARGETS, capability
 from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
+_ssd_calls = Counter()
 
 # Documents share a scan while the padded batch they make costs at most this over their tokens. A short document's cost
 # is mostly the scan's own, so a row of them gains from sharing, and a skewed row pays the longest for every member.
@@ -30,6 +41,7 @@ _MAX_PADDED_AREA = 1.25
 # The upstream originals, read here before apply_nemotron_h_patches replaces them.
 UPSTREAM_MAMBA2_CHUNK_SCAN = nemotron_modeling.mamba2_chunk_scan
 UPSTREAM_MAMBA2_SPLIT_CONV1D_SCAN_COMBINED = nemotron_modeling.mamba2_split_conv1d_scan_combined
+UPSTREAM_GATED_NORM_FORWARD = nemotron_modeling.NemotronHRMSNormGated.forward
 UPSTREAM_MAMBA2_MIXER_INIT = nemotron_modeling.NemotronHMamba2Mixer.__init__
 UPSTREAM_MAMBA2_MIXER_FORWARD = nemotron_modeling.NemotronHMamba2Mixer.forward
 UPSTREAM_RADIO_LAYER_SCALE_INIT = radio_modeling.RadioLayerScale.__init__
@@ -100,10 +112,16 @@ def _grouped_chunk_scan(hidden_states, dt, A, B, C, chunk_size, D, dt_bias, init
     A = A.permute(0, 3, 1, 2)
     A_cumsum = torch.cumsum(A, dim=-1)
 
-    L = torch.exp(nemotron_modeling.segment_sum(A))
+    if A.is_cuda and A.dtype == torch.float32 and chunk_size == 128 and A.numel():
+        L = ChunkDecay.apply(A)
+    else:
+        L = torch.exp(nemotron_modeling.segment_sum(A))
     G = torch.einsum("bclgn,bcsgn->bclsg", C, B)
-    M = G.repeat_interleave(heads_per_group, dim=-1) * L.permute(0, 2, 3, 4, 1)
-    del G, L
+    # Heads in a group share C @ B. Broadcast that axis without materializing
+    # a second [batch, chunks, chunk_size, chunk_size, heads] tensor.
+    per_head = L.permute(0, 2, 3, 4, 1).unflatten(-1, (groups, heads_per_group))
+    M = (G.unsqueeze(-1) * per_head).flatten(-2)
+    del G, L, per_head
     y_diag = torch.einsum("bclsh,bcshp->bclhp", M, x)
     del M
 
@@ -140,6 +158,8 @@ def _split_documents(tensor: torch.Tensor, lengths_per_row: tuple[tuple[int, ...
 
 
 def _padded_stack(pieces: list[torch.Tensor]) -> torch.Tensor:
+    if len(pieces) == 1:
+        return pieces[0].unsqueeze(0)
     longest = pieces[0].shape[0]
     return torch.stack(
         [
@@ -190,6 +210,62 @@ def _document_chunk_scan(
         "dt_limit": dt_limit,
     }
     with torch.autocast(hidden_states.device.type, enabled=False):
+        backend = env_str("HALO_NEMOTRON_SSD", "wave3")
+        if backend not in ("reference", "wave2", "wave3"):
+            raise ValueError(f"Unknown Nemotron SSD backend {backend}")
+        if (
+            backend != "reference"
+            and hidden_states.is_cuda
+            and hidden_states.dtype == torch.bfloat16
+            and initial_states is None
+            and not return_final_states
+            and chunk_size == 128
+            and hidden_states.shape[-1] == 64
+            and B.shape[-1] == 128
+            and C.shape == B.shape
+            and D is not None
+            and D.shape == A.shape == (hidden_states.shape[2],)
+            and hidden_states.numel()
+            and hidden_states.ndim == B.ndim == 4
+            and B.shape[:2] == hidden_states.shape[:2]
+            and B.shape[2] > 0
+            and B.dtype == C.dtype == torch.bfloat16
+            and dt_bias is not None
+            and dt_bias.shape == A.shape
+            and dt.shape == hidden_states.shape[:3]
+            and all(t.device == hidden_states.device for t in (B, C, D, A, dt, dt_bias))
+            and hidden_states.shape[2] % B.shape[2] == 0
+            and (
+                seq_idx is None
+                or (
+                    seq_idx.shape == hidden_states.shape[:2]
+                    and seq_idx.dtype in (torch.int32, torch.int64)
+                    and seq_idx.device == hidden_states.device
+                )
+            )
+            and _supports_scan(hidden_states.device, backend)
+            and env_flag("HALO_NEMOTRON_TILED_SSD", True)
+        ):
+            _ssd_calls[backend] += 1
+            if _ssd_calls[backend] == 1:
+                logger.info(
+                    "Nemotron SSD executed backend=%s shape=%s dtype=%s",
+                    backend,
+                    hidden_states.shape,
+                    hidden_states.dtype,
+                )
+            operands = (hidden_states, dt, A, B, C, D, dt_bias, dt_softplus, dt_limit, seq_idx)
+            if backend == "wave2":
+                return legacy_chunk_scan(*operands)
+            return tiled_chunk_scan(*operands, slot=replay_slot(tiled_chunk_scan, "state", 3))
+        _ssd_calls["reference"] += 1
+        if _ssd_calls["reference"] == 1:
+            logger.info(
+                "Nemotron SSD reference dispatch requested=%s shape=%s dtype=%s",
+                backend,
+                hidden_states.shape,
+                hidden_states.dtype,
+            )
         layout = None if seq_idx is None else _row_layout(seq_idx)
         if layout is not None and sum(map(len, layout.lengths_per_row)) > hidden_states.shape[0]:
             if initial_states is not None or return_final_states:
@@ -202,6 +278,12 @@ def _document_chunk_scan(
             hidden_states, dt, A, B, C, initial_states=initial_states, **scan_arguments
         )
     return (output, final_state) if return_final_states else output
+
+
+def _supports_scan(device, backend):
+    # The portable scan is independent of the optional fused convolution module.
+    cc = capability(device)
+    return cc in BF16_TARGETS if backend == "wave3" else cc == (9, 0)
 
 
 def _no_fused_scan(*_args, **_kwargs) -> None:
@@ -227,6 +309,45 @@ def _patch_mamba_mixer() -> None:
                 f"Nemotron-H's Mamba mixer reads conv1d.weight directly, so the {type(self.conv1d).__name__} on it "
                 f"would be bypassed. Leave conv1d out of lora_target_modules; in_proj and out_proj take adapters."
             )
+        hidden = args[0] if args else kwargs.get("hidden_states")
+        ids = kwargs.get("seq_idx")
+        if (
+            self.training
+            and len(args) <= 1
+            and kwargs.get("cache") is None
+            and kwargs.get("attention_mask") is None
+            and hidden is not None
+            and hidden.is_cuda
+            and hidden.dtype == torch.bfloat16
+            and hidden.numel()
+            and hidden.ndim == 3
+            and hidden.shape[-1] == 2688
+            and (
+                ids is None
+                or (
+                    ids.shape == hidden.shape[:2]
+                    and ids.device == hidden.device
+                    and ids.dtype in (torch.int32, torch.int64)
+                )
+            )
+            and self.conv1d.weight.shape == (6144, 1, 4)
+            and self.conv1d.bias is not None
+            and self.activation == "silu"
+            and self.num_heads == 64
+            and self.head_dim == 64
+            and self.n_groups == 8
+            and self.ssm_state_size == 128
+            and self.chunk_size == 128
+            and getattr(self.in_proj, "out_features", None) == 10304
+            and env_str("HALO_NEMOTRON_SSD", "wave3") == "wave3"
+            and env_flag("HALO_NEMOTRON_TILED_SSD", True)
+            and env_flag("HALO_NEMOTRON_FUSED_MAMBA", True)
+            and (torch.cuda.get_device_capability(hidden.device) == (9, 0) or warmed("mamba", hidden) is not None)
+        ):
+            _ssd_calls["fused"] += 1
+            if _ssd_calls["fused"] == 1:
+                logger.info("Nemotron fused convolution and chunk scan, input shape %s", hidden.shape)
+            return mixer_forward(self, hidden, ids, replay_slot(tiled_chunk_scan, "state", 3))
         return original_forward(self, *args, **kwargs)
 
     mixer_cls.__init__ = __init__
@@ -327,6 +448,55 @@ def apply_nemotron_h_patches() -> None:
     nemotron_modeling.mamba2_chunk_scan = _document_chunk_scan
     nemotron_modeling.mamba2_split_conv1d_scan_combined = _no_fused_scan
     _patch_mamba_mixer()
+    # The completion-only head also runs with Liger disabled. Keep the norm's
+    # parameters on their original modules for FSDP, checkpoint and export.
+    plain = nemotron_modeling.NemotronHRMSNorm
+    original_plain = plain.forward
+
+    @functools.wraps(original_plain)
+    def plain_forward(self, hidden_states):
+        if self.training and hidden_states.is_cuda and nemotron_quack.enabled(hidden_states, normalization=True):
+            return nemotron_quack.norm(hidden_states, self.weight, self.variance_epsilon)
+        return original_plain(self, hidden_states)
+
+    patch_layer_forward(plain, plain_forward)
+    norm_cls = nemotron_modeling.NemotronHRMSNormGated
+    original_norm = UPSTREAM_GATED_NORM_FORWARD
+
+    @functools.wraps(original_norm)
+    def norm_forward(self, hidden_states, gate=None):
+        if (
+            self.training
+            and hidden_states.is_cuda
+            and hidden_states.dtype == torch.float32
+            and self.group_size <= 8192
+            and env_flag("HALO_NEMOTRON_TILED_SSD", True)
+            and torch.cuda.get_device_capability(hidden_states.device) == (9, 0)
+        ):
+            if (
+                gate is not None
+                and gate.dtype == torch.bfloat16
+                and gate.shape[-1] == 4096
+                and gate.stride(-1) == 1
+                and gate.stride(0) == gate.size(1) * gate.stride(1)
+                and self.group_size == 512
+                and env_flag("HALO_NEMOTRON_FUSED_MAMBA", True)
+            ):
+                return gated_norm(hidden_states, gate, self.weight, self.variance_epsilon, self.group_size, None)
+            from fla.modules.norm.layernorm_gated import rmsnorm_fn  # noqa: PLC0415 - Hopper training path
+
+            return rmsnorm_fn(
+                hidden_states,
+                self.weight,
+                None,
+                z=gate,
+                eps=self.variance_epsilon,
+                group_size=self.group_size,
+                norm_before_gate=False,
+            )
+        return original_norm(self, hidden_states, gate)
+
+    patch_layer_forward(norm_cls, norm_forward)
     _patch_radio_layer_scale()
     _patch_peft_mamba_target_check(peft_mamba_check)
     if is_global_main_process():

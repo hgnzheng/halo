@@ -193,10 +193,9 @@ def _metric_reads(counts: dict) -> dict:
     return {key: count for key, count in counts.items() if key[1].startswith(METRIC_SOURCES)}
 
 
-# The callback's step end: the input-token world sum and the step's attention work.
+# One host read includes the input-token world sum and the local attention work.
 _MEASURED_STEP_READS = {
     ("tolist", "halo/trainers/metrics/world_metrics.py"): 1,
-    ("tolist", "halo/trainers/metrics/token_metrics.py"): 1,
 }
 
 

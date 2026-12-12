@@ -10,8 +10,10 @@ import torch
 import torch.nn as nn
 from fla.modules import FusedRMSNormGated
 from liger_kernel.transformers import LigerRMSNorm
+from liger_kernel.transformers.functional import liger_rms_norm
 from liger_kernel.transformers.rope import liger_rotary_pos_emb
 
+from halo.kernels import nemotron_quack
 from halo.kernels.fused_glu import resolve_fused_glu_mul
 from halo.model_loading.liger.cross_entropy import build_lce_forward
 from halo.model_loading.liger.family_specs import LigerFamilySpec
@@ -80,10 +82,24 @@ def native_rms_norm_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
     fp32; llama mode casts the normalized activations back first and multiplies in the activation dtype."""
     weight = self.weight if getattr(self, "with_scale", True) else None
     shape, eps = (hidden_states.shape[-1],), _norm_epsilon(self)
+    if (
+        weight is not None
+        and self.training
+        and type(self).__name__ == "NemotronHRMSNorm"
+        and nemotron_quack.enabled(hidden_states, normalization=True)
+    ):
+        return nemotron_quack.norm(hidden_states, weight, eps)
     if self.native_rms_casting_mode == "llama":
         normed = torch.nn.functional.rms_norm(hidden_states, shape, None, eps)
         return normed if weight is None else weight * normed
     if weight is not None and weight.dtype != hidden_states.dtype:
+        if (
+            hidden_states.is_cuda
+            and hidden_states.dtype == torch.bfloat16
+            and weight.dtype == torch.float32
+            and type(self).__name__ == "NemotronHRMSNorm"
+        ):
+            return liger_rms_norm(hidden_states, weight, eps, casting_mode="gemma", in_place=False)
         return torch.nn.functional.rms_norm(hidden_states.float(), shape, weight.float(), eps).type_as(hidden_states)
     return torch.nn.functional.rms_norm(hidden_states, shape, weight, eps)
 

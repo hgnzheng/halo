@@ -15,6 +15,8 @@ import triton
 import triton.language as tl
 from torch import Tensor
 
+from halo.kernels.cuda_nvrtc.adamw import AdamTensor, _coefficients, step_with_scale_
+from halo.kernels.cuda_nvrtc.runtime import warmed
 from halo.optimizers.param_groups import decay_groups
 from halo.optimizers.step_skip import DeviceStepSkipMixin, write_unless_skipped
 from halo.optimizers.stochastic_rounding import (
@@ -330,14 +332,36 @@ def _tensors_per_launch(device: torch.device) -> int:
     return 1
 
 
-def _fused_adam_bf16_step(updates: Sequence[_FusedUpdate], grad_scale: Tensor | None, skip: Tensor | None) -> None:
-    """Step non-empty ``updates``, at most :func:`_tensors_per_launch` sharing a group key, in one kernel launch."""
+@functools.cache
+def _hopper_launch_width(device: torch.device) -> int:
+    if torch.cuda.get_device_capability(device) == (9, 0):
+        return _MAX_TENSORS_PER_LAUNCH
+    return _tensors_per_launch(device)
+
+
+def _launch_width(device: torch.device, pack_hopper: bool) -> int:
+    return _hopper_launch_width(device) if pack_hopper else _tensors_per_launch(device)
+
+
+def _fused_adam_bf16_step(
+    updates: Sequence[_FusedUpdate], grad_scale: Tensor | None, skip: Tensor | None, pack_hopper: bool = False
+) -> None:
+    """Step non-empty ``updates``, at most :func:`_launch_width` sharing a group key, in one kernel launch."""
     index, hparams, num_programs = _launch_tables(updates)
     device = updates[0].tensors[0].device
     # A pageable copy would synchronize the stream at the step's head.
-    index = index.pin_memory().to(device, non_blocking=True)
-    hparams = hparams.pin_memory().to(device, non_blocking=True)
-    _launch_fused(updates, index, hparams, num_programs, grad_scale, skip, _tensors_per_launch(device))
+    if pack_hopper:
+        host = torch.empty(index.nbytes + hparams.nbytes, dtype=torch.uint8, pin_memory=True)
+        split = index.nbytes
+        host[:split].view(torch.int64).reshape_as(index).copy_(index)
+        host[split:].view(torch.float32).reshape_as(hparams).copy_(hparams)
+        packed = host.to(device, non_blocking=True)
+        index = packed[:split].view(torch.int64).reshape_as(index)
+        hparams = packed[split:].view(torch.float32).reshape_as(hparams)
+    else:
+        index = index.pin_memory().to(device, non_blocking=True)
+        hparams = hparams.pin_memory().to(device, non_blocking=True)
+    _launch_fused(updates, index, hparams, num_programs, grad_scale, skip, _launch_width(device, pack_hopper))
 
 
 def _scaled_grad(grad: Tensor, grad_scale: Tensor | None) -> Tensor:
@@ -387,8 +411,9 @@ def _eager_adam_bf16_step(
 
 
 class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
-    """bf16 params take the fused Triton step (eager with ``use_triton=False`` or off CUDA), many per launch on
-    sm_100/103 and one elsewhere; fp32 params (``fp32_router`` / ``fp32_experts``) take plain AdamW."""
+    """Use the checked CUDA update when available, otherwise retain Triton and eager AdamW."""
+
+    _pack_hopper = False
 
     def __init__(
         self,
@@ -413,6 +438,58 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         self._use_triton = use_triton
         self._grad_scale: Tensor | None = None
 
+    def _cuda_step(self, scale, skip, expert_ids=(), divisor=1):
+        """Prepare a single descriptor table. Commit counters only after a successful launch."""
+        first = next((p for g in self.param_groups for p in g["params"]), None)
+        if first is None or not self._use_triton or (module := warmed("adamw", first)) is None:
+            return False
+        groups = [g for g in self.param_groups if g["params"]]
+        base = groups[0]
+        if any(g[k] != base[k] for g in groups for k in ("lr", "eps", "betas")):
+            return False
+        decay = max(g["weight_decay"] for g in groups)
+        if any(g["weight_decay"] not in (0, decay) for g in groups):
+            return False
+        step = self.state.get(first, {}).get("step", 0) + 1
+        try:
+            hparams = _coefficients(step, base["lr"], base["betas"], base["eps"], decay)
+        except ValueError:
+            return False
+        updates, states, wrappers = [], [], []
+        for group in groups:
+            for p, name in zip(group["params"], group["param_names"], strict=True):
+                state = self.state.get(p)
+                if p.device != first.device or (state and state["step"] + 1 != step):
+                    return False
+                if not state:
+                    state = {"exp_avg": torch.zeros_like(p), "exp_avg_sq": torch.zeros_like(p)}
+                states.append((p, state))
+                if p.grad is None:
+                    continue
+                local = to_local(p)
+                if local is not p:
+                    wrappers.append(p)
+                seed = sr_seed_pair(_SR_KEY, step, sr_param_index(name))[0]
+                updates.append(
+                    AdamTensor(
+                        local,
+                        to_local(p.grad),
+                        to_local(state["exp_avg"]),
+                        to_local(state["exp_avg_sq"]),
+                        seed,
+                        bool(group["weight_decay"]),
+                        id(p) in expert_ids,
+                    )
+                )
+        if not updates or not step_with_scale_(module, updates, hparams, scale, skip, divisor):
+            return False
+        if wrappers:
+            torch.autograd.graph.increment_version(wrappers)
+        for p, state in states:
+            state["step"] = step
+            self.state[p] = state
+        return True
+
     def defer_grad_scale(self, scale: Tensor) -> None:
         """Multiply every gradient by ``scale`` (a device fp32 scalar) once, inside the next :meth:`step`. Each is
         scaled exactly as ``grad.mul_(scale)`` would, product rounded to its dtype, so the step matches clip-then-step
@@ -433,6 +510,8 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
 
         grad_scale, self._grad_scale = self._grad_scale, None
         skip = self._take_step_skip(self.param_groups)
+        if self._cuda_step(grad_scale, skip):
+            return loss
         # A full launch goes out at once, so the GPU starts on it while the host builds the rest.
         pending: dict[tuple, list[_FusedUpdate]] = defaultdict(list)
         fused_params = []
@@ -457,8 +536,8 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                         continue
                     launch = pending[update.group_key]
                     launch.append(update)
-                    if len(launch) == _tensors_per_launch(update.tensors[0].device):
-                        _fused_adam_bf16_step(launch, grad_scale, skip)
+                    if len(launch) == _launch_width(update.tensors[0].device, self._pack_hopper):
+                        _fused_adam_bf16_step(launch, grad_scale, skip, self._pack_hopper)
                         launch.clear()
                     continue
                 beta1, beta2, step_size, bc2_sqrt, eps, wd_factor = _step_hparams(group, state["step"])
@@ -504,7 +583,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
 
         for launch in pending.values():
             if launch:
-                _fused_adam_bf16_step(launch, grad_scale, skip)
+                _fused_adam_bf16_step(launch, grad_scale, skip, self._pack_hopper)
         if fused_params:
             torch.autograd.graph.increment_version(fused_params)
         return loss
@@ -520,6 +599,7 @@ def adamw_bf16_optimizer_from_args(model: torch.nn.Module, args: Any, decay_para
         eps=args.adam_epsilon,
         weight_decay=args.weight_decay,
     )
+    optimizer._pack_hopper = getattr(getattr(model, "config", None), "model_type", None) == "nemotron_h"
     if is_global_main_process():
         bf16_params = [p for g in grouped for p in g["params"] if p.dtype == torch.bfloat16]
         bf16_count = sum(p.numel() for p in bf16_params)
@@ -528,7 +608,7 @@ def adamw_bf16_optimizer_from_args(model: torch.nn.Module, args: Any, decay_para
         bf16_step = (
             "eager step"
             if launch_device is None
-            else f"fused Triton step, up to {_tensors_per_launch(launch_device)} per launch"
+            else f"fused Triton step, up to {_launch_width(launch_device, optimizer._pack_hopper)} per launch"
         )
         logger.info(
             f"✓ AdamWBF16 optimizer: {bf16_count / 1e6:.1f}M bf16 params (SR, {bf16_step}), "

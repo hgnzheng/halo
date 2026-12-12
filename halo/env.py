@@ -42,6 +42,31 @@ def parse_flag(raw: str) -> bool | None:
     return None
 
 
+NEMOTRON_FP8_DEFAULT = False
+NEMOTRON_FP8_BACKEND_DEFAULT = "deep_gemm"
+
+
+def nemotron_nvrtc_mode() -> str:
+    """Use the shared switch first, with the original per-family setting as a fallback."""
+    return env_str("HALO_CUDA_NVRTC", env_str("HALO_NEMOTRON_NVRTC", "auto")).strip().lower()
+
+
+def nemotron_fp8_backend() -> str:
+    return env_str("HALO_NEMOTRON_FP8_BACKEND", NEMOTRON_FP8_BACKEND_DEFAULT)
+
+
+def nemotron_fp8_enabled() -> bool:
+    return env_flag("HALO_NEMOTRON_FP8", NEMOTRON_FP8_DEFAULT)
+
+
+def nemotron_fp8_dispatch_enabled() -> bool:
+    return (
+        nemotron_fp8_enabled()
+        and env_flag("HALO_NEMOTRON_FP8_DISPATCH", False)
+        and nemotron_fp8_backend() == "deep_gemm"
+    )
+
+
 def env_flag(name: str, default: bool = False) -> bool:
     """Boolean env var, any case: ``1/true/yes/on`` → True, ``0/false/no/off`` → False, unset → ``default``. Any other
     value warns once per name and falls back to ``default``, so a typo cannot flip a default-on knob off."""

@@ -20,6 +20,7 @@ from halo.checkpoint.tools.lowp_export import DEFAULT_EXCLUDE, DEFAULT_INCLUDE, 
 from halo.distributed.expert_parallel.families.nemotron_h import EPNemotronHMoELayer
 from halo.distributed.expert_parallel.moe_layer.layer import named_ep_layers
 from halo.distributed.expert_parallel.parallelize import apply_ep_layers
+from halo.model_loading.lazy_safetensors import staging
 from halo.model_loading.parallel.ep import load_ep_model_lazy
 from halo.model_loading.parallel.fp32_masters import restore_fp32_master_parameters
 from halo.model_loading.parallel.lazy_plan import ExpertKeyLayout, is_lazy_loadable
@@ -124,8 +125,11 @@ def test_each_rank_loads_what_from_pretrained_does_with_its_own_experts(
 
 
 @pytest.mark.parametrize(("ep_size", "rank"), [(1, 0), (2, 0), (2, 1)], ids=["ep1", "ep2_rank0", "ep2_rank1"])
-def test_each_rank_of_a_text_only_release_loads_what_from_pretrained_does(tmp_path, monkeypatch, ep_size, rank):
+@pytest.mark.parametrize("stage", [False, True])
+def test_each_rank_of_a_text_only_release_loads_what_from_pretrained_does(tmp_path, monkeypatch, ep_size, rank, stage):
     """Lightning's layout: its tower at the root, no latent, and a multi-token head on disk the class does not build."""
+    monkeypatch.setattr(staging, "prefetch_enabled", lambda device: stage)
+    monkeypatch.setattr(staging, "_SLOT_BYTES", 65536)
     stored = write_tiny_lightning_checkpoint(tmp_path)
     path = str(tmp_path)
     assert is_lazy_loadable(path) is True

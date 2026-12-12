@@ -8,7 +8,8 @@ import itertools
 import logging
 import os
 from abc import ABC, abstractmethod
-from functools import lru_cache
+from functools import cache, lru_cache
+from inspect import Parameter, signature
 from types import ModuleType
 from typing import TYPE_CHECKING, Self, get_args
 
@@ -32,6 +33,7 @@ from halo.distributed.expert_parallel.deepep.settings import (
     DEEPEP_NUM_SMS,
     EP_CAPACITY_DEDUP,
 )
+from halo.kernels.nemotron_latency import CAPACITY, EXPERTS, MIN_QUEUE_DEPTH, WIDTH
 from halo.log import warn_once
 from halo.runtime.consensus import rank_consensus
 from halo.runtime.ranks import get_local_world_size, has_process_group, is_global_main_process
@@ -188,6 +190,24 @@ class _ElasticArena(_Arena):
         return [*self._retired, *super()._owned_buffers()]
 
 
+class _LatencyArena(_Arena):
+    """One dedicated low-latency arena per group. Training handles never share its buffers."""
+
+    def ensure(self):
+        if self.buffer is None:
+            cls = deep_ep().Buffer
+            size = cls.get_low_latency_rdma_size_hint(CAPACITY, WIDTH, 8, EXPERTS)
+            self.buffer = cls(
+                self.group,
+                num_nvl_bytes=0,
+                num_rdma_bytes=size,
+                low_latency_mode=True,
+                num_qps_per_rank=EXPERTS // 8,
+                explicitly_destroy=True,
+            )
+        return self.buffer
+
+
 class _LegacyArena(_Arena):
     """A DeepEP V1 ``Buffer``: a fixed chunked pipeline sized by hidden and ep_size, never grown, so
     every layer on the group shares one whatever the capacity dedup is set to."""
@@ -257,10 +277,32 @@ class DeepEPBackend(ABC):
     def combine_backward(self, grad_combined_x, handle):
         """A combine's backward, a dispatch reusing the routing layout ``handle`` carries → ``grad_x``."""
 
+    def low_latency_buffer(self):
+        if self._d.spans_domains or self._d.ep_size != 8 or self._d.num_experts != EXPERTS:
+            raise ValueError("Low-latency Nemotron dispatch requires 128 experts on one EP8 node")
+        if int(os.environ.get("NVSHMEM_QP_DEPTH", "0")) < MIN_QUEUE_DEPTH:
+            raise ValueError(
+                f"Low-latency dispatch requires NVSHMEM_QP_DEPTH >= {MIN_QUEUE_DEPTH} and IBGDA on all ranks"
+            )
+        if getattr(self, "_latency", None) is None:
+            self._latency = _LatencyArena.acquire(self._d.dispatch_group)
+        return self._latency.ensure()
+
     def destroy(self, *, free_buffer: bool) -> None:
+        if getattr(self, "_latency", None) is not None:
+            self._latency.release(free_buffer=free_buffer)
+            self._latency = None
         arena, self._arena = self._arena, None
         if arena is not None:
             arena.release(free_buffer=free_buffer)
+
+
+class _CombineEvent:
+    def __init__(self, event):
+        self.event = event
+
+    def current_stream_wait(self):
+        self.event.wait()
 
 
 class _ElasticBackend(DeepEPBackend):
@@ -359,7 +401,8 @@ class _ElasticBackend(DeepEPBackend):
 
     def dispatch_forward(self, x, topk_idx, topk_weights):
         recv_x, recv_topk_idx, recv_topk_weights, handle, _ = self.buffer.dispatch(
-            self._pad(x),
+            x if isinstance(x, tuple) else self._pad(x),
+            expert_alignment=128 if isinstance(x, tuple) else 1,
             topk_idx=topk_idx,
             topk_weights=topk_weights,
             num_experts=self._d.num_experts,
@@ -368,7 +411,12 @@ class _ElasticBackend(DeepEPBackend):
             num_qps=DEEPEP_NUM_QPS,
         )
         recv_counts = tuple(handle.num_recv_tokens_per_expert_list)
-        return self._slice(recv_x), recv_topk_idx, recv_topk_weights, handle, recv_counts
+        if isinstance(recv_x, tuple):
+            data, scales = recv_x
+            recv_x = self._slice(data), scales[:, : self._d.hidden_dim // 128]
+        else:
+            recv_x = self._slice(recv_x)
+        return recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts
 
     # ``num_qps`` is passed on the combines too: a combine inherits only ``num_sms`` from the handle and
     # recomputes the QP count, so without it the knob would cover only the dispatch half.
@@ -378,6 +426,27 @@ class _ElasticBackend(DeepEPBackend):
             self._pad(grad_recv_x), handle=handle, topk_weights=grad_recv_topk_weights, num_qps=DEEPEP_NUM_QPS
         )
         return self._slice(grad_x), grad_w
+
+    @property
+    def supports_async_dispatch_backward(self):
+        return True
+
+    def dispatch_backward_async(self, grad_recv_x, grad_recv_topk_weights, handle):
+        # V2's ordinary combine fences its caller stream. Issue it on a side stream so
+        # those fences do not precede dW on the compute stream.
+        current = torch.cuda.current_stream(grad_recv_x.device)
+        if not hasattr(self, "_adjoint_stream"):
+            self._adjoint_stream = torch.cuda.Stream(device=grad_recv_x.device)
+        side = self._adjoint_stream
+        side.wait_stream(current)
+        with torch.cuda.stream(side):
+            dx, rw = self.dispatch_backward(grad_recv_x, grad_recv_topk_weights, handle)
+            grad_recv_x.record_stream(side)
+            grad_recv_topk_weights.record_stream(side)
+            done = side.record_event()
+        dx.record_stream(current)
+        rw.record_stream(current)
+        return dx, rw, _CombineEvent(done)
 
     def combine_forward(self, x, topk_weights, handle):
         combined_x, _, _ = self.buffer.combine(
@@ -407,6 +476,18 @@ class _ElasticBackend(DeepEPBackend):
         if not self._needs_pad:
             return t
         return t[..., : self._d.hidden_dim]
+
+
+@cache
+def _supports_legacy_async_op(buffer_cls: type, operation: str) -> bool:
+    try:
+        parameters = signature(getattr(buffer_cls, operation)).parameters
+    except (AttributeError, TypeError, ValueError):
+        return False
+    return callable(getattr(buffer_cls, "capture", None)) and all(
+        name in parameters and parameters[name].kind in (Parameter.POSITIONAL_OR_KEYWORD, Parameter.KEYWORD_ONLY)
+        for name in ("previous_event", "async_finish")
+    )
 
 
 class _LegacyBackend(DeepEPBackend):
@@ -481,12 +562,29 @@ class _LegacyBackend(DeepEPBackend):
             num_tokens_per_rdma_rank=n_per_rdma,
             is_token_in_rank=is_in_rank,
             num_tokens_per_expert=n_per_expert,
+            expert_alignment=128 if isinstance(x, tuple) else 1,
         )
         return recv_x, recv_topk_idx, recv_topk_weights, handle, tuple(recv_counts)
 
     def dispatch_backward(self, grad_recv_x, grad_recv_topk_weights, handle):
         grad_x, grad_w, _ = self.buffer.combine(grad_recv_x, handle=handle, topk_weights=grad_recv_topk_weights)
         return grad_x, grad_w
+
+    @property
+    def supports_async_dispatch_backward(self) -> bool:
+        return self.buffer is not None and _supports_legacy_async_op(type(self.buffer), "combine")
+
+    def dispatch_backward_async(self, grad_recv_x, grad_recv_topk_weights, handle):
+        """COLLECTIVE over the EP group. Return gradients and their DeepEP completion event."""
+        buffer = self.buffer
+        # DeepEP records the inputs, handle tensors and outputs on the communication stream.
+        return buffer.combine(
+            grad_recv_x,
+            handle=handle,
+            topk_weights=grad_recv_topk_weights,
+            previous_event=buffer.capture(),
+            async_finish=True,
+        )
 
     def combine_forward(self, x, topk_weights, handle):
         combined_x, _, _ = self.buffer.combine(x, handle=handle, topk_weights=topk_weights)

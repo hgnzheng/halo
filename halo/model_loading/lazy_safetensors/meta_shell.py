@@ -127,6 +127,36 @@ def config_only_parameter_bytes(
     return sum(p.numel() * p.element_size() for p in shell.parameters())
 
 
+def _rotary_buffers(model: nn.Module, stranded: list[tuple[str, str]]) -> dict[tuple[str, str], torch.Tensor]:
+    """Rebuild only config-based rotary leaves. Unknown constructors keep the full meta-shell path."""
+    leaves = {}
+    buffers = {}
+    for name, attr in stranded:
+        owner = model.get_submodule(name)
+        cls = type(owner)
+        if (
+            attr not in ("inv_freq", "original_inv_freq")
+            or not cls.__module__.startswith("transformers.models.")
+            or not cls.__name__.endswith("RotaryEmbedding")
+            or getattr(owner, "config", None) is None
+            or any(True for _ in owner.parameters())
+            or any(True for _ in owner.children())
+        ):
+            return {}
+        if name not in leaves:
+            try:
+                with torch.device("cpu"):
+                    leaves[name] = cls(config=owner.config)
+            except (TypeError, AttributeError, ValueError):
+                return {}
+        source = leaves[name]._buffers.get(attr)
+        target = owner._buffers[attr]
+        if source is None or source.is_meta or source.shape != target.shape or source.dtype != target.dtype:
+            return {}
+        buffers[name, attr] = source
+    return buffers
+
+
 def _materialize_nonpersistent_buffers_from_config_twin(
     model: nn.Module, model_class, config, dtype, trust_remote_code: bool, **model_kwargs
 ) -> None:
@@ -139,6 +169,12 @@ def _materialize_nonpersistent_buffers_from_config_twin(
         if buf is not None and buf.is_meta and attr in module._non_persistent_buffers_set
     ]
     if not stranded:
+        return
+    rotary = _rotary_buffers(model, stranded)
+    if rotary:
+        for (name, attr), source in rotary.items():
+            model.get_submodule(name)._buffers[attr] = source.detach().clone()
+        logger.info("Materialized %d rotary buffers from their own configs", len(rotary))
         return
     twin = _instantiate_from_config_on_meta(model_class, config, dtype, trust_remote_code, **model_kwargs)
     grafted = 0

@@ -26,7 +26,15 @@ What these rows leave:
 
 ## Lightning
 
-The release is `NemotronHForCausalLM` itself: `model_type` `nemotron_h`, no vision tower and no `auto_map`, stored plain bf16 with its router bias in fp32. The tower holds 31.6B parameters, 29.4B of them routed experts, beside a 1.3B multi-token head (`mtp.*`), which [`mtp_loss_weight`](#mtp-head) builds and a stock class does not. It has 52 layers: 23 Mamba-2, 23 MoE and 6 attention. A MoE layer routes 128 gateless experts at top-6 beside one shared expert with no latent, so the experts and the wire run at hidden 2688, which DeepEP pads to 2816. `ep8` holds 16 experts per rank.
+The release is `NemotronHForCausalLM` itself: `model_type` `nemotron_h`, no vision tower and no `auto_map`, stored plain bf16 with its router bias in fp32. The tower holds 31.6B parameters, 29.4B of them routed experts, beside a 1.3B multi-token head (`mtp.*`), which [`mtp_loss_weight`](#mtp-head) builds and a stock class does not. It has 52 layers: 23 Mamba-2, 23 MoE and 6 attention. A MoE layer routes 128 gateless experts at top-6 beside one shared expert with no latent, so the experts and the wire run at hidden 2688, which the elastic DeepEP buffer pads to 2816. The local legacy buffer sends 2688. `ep8` holds 16 experts per rank.
+
+On Hopper, the Lightning EP8 training path uses a Triton top-6 router for the native bias. Forced routes use the standard router. The router selects experts on biased sigmoid scores and normalizes the original scores. Each expert squares the positive part of its input. For short reductions a second stream computes the expert weight gradients while the first computes the input gradient and starts its return through DeepEP.
+
+For BF16 checkpointed training on one EP8 node, the callback compares the size of one input and output per routed assignment with the two local weight gradients. All ranks use the configured batch and sequence length for this estimate. When the activations are larger, the shared expert and both weight gradients run on the main stream. Grouped matrix multiplication computes both weight gradients. The down projection releases its inputs before the up projection expands the input gradient. In this mode `auto` uses the elastic DeepEP buffer. An explicit backend choice still takes precedence. At training end each rank logs allocator retries and device allocations since warmup.
+
+With trainable BF16 expert banks and checkpoint replay, DeepEP can send E4M3 values and one FP32 scale per 128 channels. Each weight gradient uses the live rows of its expert. The up projection reads quantized inputs directly, so FP8 can change gradients. The default 2048 MiB limit covers cached packed weights and their scales per process. Temporary projection operands, received tokens and checkpoint activations use separate storage.
+
+DeepEP communication and expert projections use BF16 by default. Set `HALO_NEMOTRON_FP8=1` to request local FP8 projections after all ranks pass the memory and shape checks. Also set `HALO_NEMOTRON_FP8_DISPATCH=1` for FP8 communication with DeepGEMM. The dispatch switch alone leaves both operations in BF16. `HALO_NEMOTRON_FP8_CACHE_MIB=0` disables the packed weight cache. `HALO_NEMOTRON_EP_DW_OVERLAP=0` restores the standard expert path, including BF16 dispatch. `HALO_NEMOTRON_FUSED_ROUTER=0` independently restores the standard router. Set these options consistently on all ranks.
 
 The family's layers, balancing and refused modes below apply, and these differ:
 
@@ -79,6 +87,14 @@ Every grad norm was finite. The folded save of a 20-step LoRA run equals a fold 
 - **Reward, classification, embedding:** no row; transformers has no sequence-classification class for the family.
 
 ## Mamba layers
+
+Lightning on Hopper can feed the tiled scan from a single convolution launch. Set `HALO_NEMOTRON_PACKED_CONV=1` to write the three scan inputs directly and reconstruct the four-tap filter gradients in backward. Set `HALO_NEMOTRON_GATED_RMS=1` for a grouped normalization that reduces eight rows of weight gradients before writing to device memory. These switches leave the input and output projections on their modules. The tiled scan accumulates in FP32 and keeps mixed products in FP32 by default. Set `HALO_NEMOTRON_SSD_IEEE=0` before import to round mixed operands to TF32.
+
+The tiled scan uses a persistent thread block for each 64-by-64 tile of a head’s state. It computes each local contribution and carries the result to the next chunk in FP32. Only the entering state goes to device memory. Backward traverses the same tiles in reverse. A document boundary cuts the carry in both directions. The row kernels still sum the gradients of B and C across the heads that share them.
+
+The default checkpoint callback profiles recomputation on step two when each sequence fills whole 128-token chunks and the estimated Mamba graph fits in 1.5 GiB. The estimate includes 176 MiB of fixed storage and 200 KiB per token across the local batch. The smallest activation budget across ranks limits which layers can retain activations and replay graphs. A scan graph requires the exact training shape. The cache holds at most six scan graphs.
+
+With `HALO_NEMOTRON_MEM_BUDGET=1`, the EP8 checkpoint callback also profiles larger batches. It favors full Mamba and attention blocks and keeps expert layers inside checkpoint scopes. It charges expert projections by their estimated storage. If a rank reaches the memory reserve at step end, the next step drops the optional caches. The first two steps must fit with checkpointing. See [environment variables](../reference/configuration-reference.md#environment-variables).
 
 `apply_nemotron_h_patches` (`halo/models/families/nemotron_h.py`) replaces upstream's module-level scan and leaves the mixer's forward in place:
 
@@ -217,3 +233,11 @@ The transport preflight's default parameter does not exist on this family: pass 
 - **CP:** the scan is a recurrence along the sequence axis.
 - **TP:** `NemotronHAttention` is not in `TP_SHARDABLE_ATTENTION_CLASSES`. Attention is 0.24% of the parameters, and two KV heads would cap it at 2.
 - **HSDP:** refused with EP, and pure DP at the default ZeRO-2 analog cannot hold the model ([EP layer](#ep-layer)).
+
+### Optional CUDA kernels
+
+Eager Nemotron supervised fine-tuning uses `HALO_CUDA_NVRTC=auto` on SM90, SM100, SM103 and SM120. If the shared setting is unset, the trainer also accepts `HALO_NEMOTRON_NVRTC`. Set `0` to disable the CUDA C++ kernels or `1` to request the same checks. Before the first step each rank tests the routing, Mamba and optimizer modules on private tensors. If a module fails to compile or gives incorrect results on any rank, every rank keeps the original operations for that module. Launch errors during training still propagate.
+
+The router ranks FP32 sigmoid scores with the balancing bias and returns the original scores. DeepEP exchanges tokens before each rank sorts its local assignments. The receive kernel uses the counts already supplied by DeepEP, skips nonlocal slots and gathers BF16 rows in stable expert order. The reverse pass reduces weighted outputs in expert order and computes gate gradients in the original slots.
+
+The four-tap convolution combines SiLU and the time-step projection. The state scan runs between convolution and gated normalization. Each backward kernel writes partial parameter gradients for a final sum. The alternative packed and projection-fused convolutions retain their own kernels.

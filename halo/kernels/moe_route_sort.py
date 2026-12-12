@@ -3,6 +3,8 @@ the dispatch's host-side receive counts or, at ``ep_size`` 1, by every slot; off
 
 from __future__ import annotations
 
+from typing import NamedTuple
+
 import torch
 import torch.nn.functional as F
 import triton
@@ -56,7 +58,16 @@ def _histogram_kernel(
 
 @triton.jit(do_not_specialize=["n_blocks", "n_valid"])
 def _scan_kernel(
-    hist_ptr, offs_ptr, shift_ptr, ok_ptr, n_blocks, n_local, n_valid, E_PAD: tl.constexpr, CHUNK: tl.constexpr
+    hist_ptr,
+    offs_ptr,
+    shift_ptr,
+    ok_ptr,
+    n_blocks,
+    n_local,
+    n_valid,
+    E_PAD: tl.constexpr,
+    CHUNK: tl.constexpr,
+    ALIGN: tl.constexpr = 1,
 ):
     # offs[e] = the end of expert e's group, its slots and every lower expert's summed over the blocks.
     # shift[b, e] = where block b's first expert-e slot lands, minus that slot's position in the block's sorted order.
@@ -67,9 +78,13 @@ def _scan_kernel(
         b = b0 + tl.arange(0, CHUNK)
         h = tl.load(hist_ptr + b[:, None] * E_PAD + e[None, :], mask=(b < n_blocks)[:, None], other=0)
         totals += tl.sum(h, axis=0)
-    end = tl.cumsum(totals, axis=0)
+    counts = ((totals + ALIGN - 1) // ALIGN) * ALIGN
+    end = tl.cumsum(counts, axis=0)
     tl.store(offs_ptr + e, end, mask=e < n_local)
-    running = end - totals
+    if ALIGN > 1:
+        # End of the real reduction range for dW. DeepGEMM still needs aligned group starts.
+        tl.store(offs_ptr + n_local + e, end - counts + totals, mask=e < n_local)
+    running = end - counts
     for b0 in range(0, n_blocks, CHUNK):
         b = b0 + tl.arange(0, CHUNK)
         tile = b[:, None] * E_PAD + e[None, :]
@@ -79,7 +94,7 @@ def _scan_kernel(
         first_in_block = tl.cumsum(h, axis=1) - h
         tl.store(shift_ptr + tile, block_start - first_in_block, mask=in_range)
         running += tl.sum(h, axis=0)
-    tl.store(ok_ptr, (tl.sum(totals, axis=0) == n_valid).to(tl.int32))
+    tl.store(ok_ptr, (tl.sum(counts, axis=0) == n_valid).to(tl.int32))
 
 
 @triton.jit(do_not_specialize=["n_rows", "n_valid"])
@@ -130,7 +145,12 @@ class _CountingSort(torch.autograd.Function):
 
     @staticmethod
     def forward(
-        ctx, weights: torch.Tensor, experts: torch.Tensor, num_local_experts: int, counts: tuple[int, ...] | None
+        ctx,
+        weights: torch.Tensor,
+        experts: torch.Tensor,
+        num_local_experts: int,
+        counts: tuple[int, ...] | None,
+        alignment=1,
     ):
         n_rows, top_k = experts.shape
         device = experts.device
@@ -142,17 +162,30 @@ class _CountingSort(torch.autograd.Function):
         experts, weights = experts.contiguous(), weights.contiguous()
         hist = torch.empty((n_blocks, e_pad), dtype=torch.int32, device=device)
         shift = torch.empty_like(hist)
-        offs = torch.empty(num_local_experts, dtype=torch.int32, device=device)
+        offs = torch.empty(num_local_experts * (2 if alignment > 1 else 1), dtype=torch.int32, device=device)
         ok = torch.empty(1, dtype=torch.int32, device=device)
         dest = torch.empty(n_rows * top_k, dtype=torch.int32, device=device)
         sorted_token_idx = torch.empty(n_valid, dtype=torch.long, device=device)
         sorted_weights = torch.empty(n_valid, dtype=weights.dtype, device=device)
         sorted_expert_ids = torch.empty(n_valid, dtype=experts.dtype, device=device)
+        if alignment > 1:
+            # Padding gathers token zero. Out-of-range slots mask its gate and gradient.
+            sorted_token_idx.zero_()
+            torch.arange(weights.numel(), weights.numel() + n_valid, out=sorted_weights)
         inv_map = torch.empty((n_rows, top_k), dtype=torch.long, device=device)
         block = {"TOP_K": top_k, "K_PAD": k_pad, "ROWS": rows, "E_PAD": e_pad}
         _histogram_kernel[(n_blocks,)](experts, hist, n_rows, num_local_experts, **block)
         _scan_kernel[(1,)](
-            hist, offs, shift, ok, n_blocks, num_local_experts, n_valid, E_PAD=e_pad, CHUNK=max(1, _SCAN_TILE // e_pad)
+            hist,
+            offs,
+            shift,
+            ok,
+            n_blocks,
+            num_local_experts,
+            n_valid,
+            E_PAD=e_pad,
+            CHUNK=max(1, _SCAN_TILE // e_pad),
+            ALIGN=alignment,
         )
         # Before the placement, as a wrong total would write past the outputs the counts sized or leave them short.
         torch._assert_async(ok, NONLOCAL_EXPERT_ID_MESSAGE if counts is None else RECEIVE_COUNTS_DISAGREE)
@@ -171,6 +204,14 @@ class _CountingSort(torch.autograd.Function):
             LANE_BITS=_LANE_BITS,
             **block,
         )
+        if alignment > 1:
+            # A nonempty group starts with a real route at each tile boundary.
+            sorted_expert_ids = (
+                sorted_expert_ids[::alignment, None]
+                .expand(-1, alignment)
+                .to(torch.int32, memory_format=torch.contiguous_format, copy=True)
+                .flatten()
+            )
         ctx.save_for_backward(dest)
         ctx.weights_shape = weights.shape
         ctx.mark_non_differentiable(sorted_token_idx, sorted_expert_ids, offs, inv_map)
@@ -252,3 +293,65 @@ def warm_route_sort_kernels(top_k: int, num_local_experts: int, device: torch.de
     counts = (top_k,) + (0,) * (num_local_experts - 1)
     sorted_weights = sort_routing_by_expert(experts, weights, num_local_experts, counts)[1]
     torch.autograd.grad(sorted_weights.sum(), weights)
+
+
+class RoutingSortPlan(NamedTuple):
+    """Integer maps retained across one Nemotron checkpoint recomputation."""
+
+    token_indices: torch.Tensor
+    sorted_slots: torch.Tensor
+    expert_ids: torch.Tensor
+    offsets: torch.Tensor
+    inv_map: torch.Tensor
+
+    def permute_weights(self, weights: torch.Tensor) -> torch.Tensor:
+        return weights.reshape(-1).index_select(0, self.sorted_slots)
+
+
+class AlignedPlan(NamedTuple):
+    token_indices: torch.Tensor
+    sorted_slots: torch.Tensor
+    expert_ids: torch.Tensor
+    offsets: torch.Tensor
+    inv_map: torch.Tensor
+    live_ends: torch.Tensor
+
+    def permute_weights(self, weights):
+        return F.pad(weights.flatten(), (0, self.sorted_slots.numel())).index_select(0, self.sorted_slots)
+
+
+def aligned_plan(experts, counts):
+    """DeepEP alignment changes the per-expert counts, not the received top-k rows."""
+    counts = tuple((n + 127) // 128 * 128 for n in counts)
+    slots = torch.arange(experts.numel(), dtype=torch.int32, device=experts.device).view_as(experts)
+    if experts.is_cuda:
+        rows, order, groups, boundaries, inv = _CountingSort.apply(slots, experts, len(counts), counts, 128)
+        ends, live_ends = boundaries.chunk(2)
+        return AlignedPlan(rows, order, groups, ends, inv, live_ends)
+    # Host implementation for validation against the device counting sort.
+    ends = torch.tensor(counts, dtype=torch.int32).cumsum(0, dtype=torch.int32)
+    groups = torch.repeat_interleave(torch.arange(len(counts)), torch.tensor(counts)).int()
+    indices = torch.zeros(sum(counts), dtype=torch.long)
+    sorted_slots = torch.arange(slots.numel(), slots.numel() + sum(counts), dtype=torch.int32)
+    inv = torch.full_like(experts, sum(counts), dtype=torch.long)
+    live_ends = torch.empty_like(ends)
+    start = 0
+    for bank, count in enumerate(counts):
+        pos = slots[experts == bank].long()
+        if (pos.numel() + 127) // 128 * 128 != count:
+            raise ValueError(RECEIVE_COUNTS_DISAGREE)
+        indices[start : start + len(pos)] = pos // experts.shape[1]
+        sorted_slots[start : start + len(pos)] = pos.int()
+        inv.view(-1)[pos] = torch.arange(start, start + len(pos))
+        live_ends[bank] = start + len(pos)
+        start += count
+    return AlignedPlan(indices, sorted_slots, groups, ends, inv.sort(1).values, live_ends)
+
+
+def build_routing_sort_plan(
+    experts: torch.Tensor, num_local_experts: int, counts: tuple[int, ...] | None
+) -> RoutingSortPlan:
+    # Pass original slot numbers through the stock sort so replay can gather
+    # the live gate weights with exactly the same ordering and -1 handling.
+    slots = torch.arange(experts.numel(), device=experts.device, dtype=torch.int32).view(experts.shape)
+    return RoutingSortPlan(*sort_routing_by_expert(experts, slots, num_local_experts, counts))

@@ -54,6 +54,7 @@ class EPMoELayerBase(
     # Whether the layer adopts a container the frozen loader filled per ``FAMILY.frozen_expert_slots`` as frozen
     # quantized banks; ``roster.frozen_bank_families`` unions the families that do.
     SUPPORTS_FROZEN_BANKS: ClassVar[bool] = False
+    PREFER_LOCAL_EP: ClassVar[bool] = False
 
     # The family's checkpoint name, which becomes the export key in ``replicated_named_params``; resolved per instance
     # from ``FAMILY.shared_expert_attrs`` for a family that declares one.
@@ -151,7 +152,8 @@ class EPMoELayerBase(
         self.fp32_router = ep_config.fp32_router
         self.fp32_experts = ep_config.fp32_experts
 
-        self.dispatcher = DeepEPDispatcher(ep_config, self.num_experts, hidden_dim)
+        self._local_ep = self.PREFER_LOCAL_EP and self.ep_size == 8 and not ep_config.spans_domains
+        self.dispatcher = DeepEPDispatcher(ep_config, self.num_experts, hidden_dim, local_ep=self._local_ep)
         self._grad_sync_hooks = []
 
         self._use_grouped_mm = ep_config.grouped_gemm_enabled
@@ -289,7 +291,7 @@ class EPMoELayerBase(
         if shared_fn is None:
             return self._dispatch_compute_combine(flat, experts, weights, input_dtype).view(*orig_shape)
 
-        if _SHARED_OVERLAP_ENABLED and flat.is_cuda:
+        if (_SHARED_OVERLAP_ENABLED or self._local_ep) and flat.is_cuda:
             idx = flat.device.index if flat.device.index is not None else torch.cuda.current_device()
             if idx not in _shared_overlap_streams:
                 _shared_overlap_streams[idx] = torch.cuda.Stream(device=idx)
@@ -306,6 +308,12 @@ class EPMoELayerBase(
         routed = self._dispatch_compute_combine(flat, experts, weights, input_dtype).view(*orig_shape)
         return routed + shared_fn()
 
+    def _record_routing(self, experts: torch.Tensor) -> None:
+        self._record_expert_load(experts)
+        if self._capture_routing:
+            # Capture global ids before dispatch localizes them or splits the batch into rounds.
+            self._captured_routing_chunks.append(experts.detach().to(torch.int16))
+
     def _dispatch_compute_combine(
         self, flat: torch.Tensor, experts: torch.Tensor, weights: torch.Tensor, input_dtype: torch.dtype
     ) -> torch.Tensor:
@@ -315,11 +323,7 @@ class EPMoELayerBase(
         # stalls every peer in DeepEP's barrier.
         self._warm_expert_kernels(flat.device, input_dtype, flat.shape[-1], experts.shape[1])
 
-        self._record_expert_load(experts)
-
-        if self._capture_routing:
-            # Capture the global expert ids before dispatch localizes them; int16 (num_experts < 32768).
-            self._captured_routing_chunks.append(experts.detach().to(torch.int16))
+        self._record_routing(experts)
 
         if self.expert_tp_size > 1:
             # Both operands need the ETP backward sum; without either, the router and everything
@@ -330,10 +334,27 @@ class EPMoELayerBase(
         flat = self._rank_uniform_dispatch_input(flat, weights)
 
         with self._perf("ep.dispatch"):
-            recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts = self.dispatcher.dispatch(
-                flat, experts, weights, owner=self
+            recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts = self._dispatch_tokens(
+                flat, experts, weights, input_dtype
             )
 
+        combined = self._received_compute_combine(
+            flat, weights, recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts, input_dtype
+        )
+
+        if self.expert_tp_size > 1:
+            # The partners' partial outputs summed in token space: exact because the combine is linear, and the
+            # identity backward is right because SumGradAcrossGroup reduces the input grad before the dispatch.
+            combined = SumAcrossGroup.apply(combined.clone(), self.expert_tp_group)
+
+        return combined
+
+    def _dispatch_tokens(self, flat, experts, weights, input_dtype):
+        return self.dispatcher.dispatch(flat, experts, weights, owner=self)
+
+    def _received_compute_combine(
+        self, flat, weights, recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts, input_dtype
+    ):
         with self._perf("ep.expert_compute"):
             output = self._compute_experts(
                 recv_x, recv_topk_idx, recv_topk_weights, input_dtype, recv_counts=recv_counts
@@ -341,11 +362,6 @@ class EPMoELayerBase(
 
         with self._perf("ep.combine"):
             combined = self.dispatcher.combine(output, recv_topk_weights, handle, owner=self)
-
-        if self.expert_tp_size > 1:
-            # The partners' partial outputs summed in token space: exact because the combine is linear, and the
-            # identity backward is right because SumGradAcrossGroup reduces the input grad before the dispatch.
-            combined = SumAcrossGroup.apply(combined.clone(), self.expert_tp_group)
 
         return combined
 
