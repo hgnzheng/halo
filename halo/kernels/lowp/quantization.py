@@ -409,7 +409,8 @@ class WeightVersionCache:
     per optimizer step: an optimizer step advances the ``_version`` of each of its weights the cache holds an entry
     for. A ``weakref`` finalizer evicts a collected weight's entry, so its reused ``id`` never serves a stale hit."""
 
-    def __init__(self) -> None:
+    def __init__(self, max_entries: int | None = None) -> None:
+        self._max_entries = max_entries
         self._entries: dict[int, tuple[weakref.ref, tuple, object]] = {}
         _version_caches.add(self)
 
@@ -428,6 +429,8 @@ class WeightVersionCache:
         wid = id(weight)
         entries = self._entries
         ref = weakref.ref(weight, lambda _ref, wid=wid: entries.pop(wid, None))
+        if self._max_entries is not None and wid not in entries and len(entries) >= self._max_entries:
+            del entries[next(iter(entries))]
         entries[wid] = (ref, fingerprint, value)
 
     def weights(self) -> list[torch.Tensor]:

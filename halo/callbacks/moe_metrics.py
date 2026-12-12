@@ -291,9 +291,11 @@ class MoEMetricsCallback(MoELoadMetricsBase):
         if model is None:
             return
         cfg = getattr(model, "config", None)
+        self._wiring_declined = False
         if cfg is None:
             if is_global_main_process():
                 logger.warning("MoEMetricsCallback: model has no config; skipping wiring.")
+            self._wiring_declined = True
             return
         if router_logits_forced_off(cfg):
             # Re-enabling here would undo the balancing strategy's decision to leave it off.
@@ -303,6 +305,7 @@ class MoEMetricsCallback(MoELoadMetricsBase):
                     "strategy for this model; skipping wiring (no moe/* metrics from this callback). "
                     "Use moe_balancing=bias_update for load metrics via BalancingBiasCallback."
                 )
+            self._wiring_declined = True
             return
         if not get_config_field(cfg, "output_router_logits", False):
             if not self.enable_router_logits:
@@ -314,6 +317,7 @@ class MoEMetricsCallback(MoELoadMetricsBase):
                         "loss into the total loss). Set output_router_logits=true in model_init_kwargs "
                         "to opt in, or moe_balancing=aux_loss/bias_update for balancing plus metrics."
                     )
+                self._wiring_declined = True
                 return
             set_config_field_run_scoped(cfg, "output_router_logits", True)
 
@@ -340,6 +344,8 @@ class MoEMetricsCallback(MoELoadMetricsBase):
 
     @torch.no_grad()
     def on_step_end(self, args, state, control, **kwargs):
+        if getattr(self, "_wiring_declined", False):
+            return
         counters = self._counters
         self._count_step(state.global_step, counters)
         # The gate reads rank-uniform trainer state, so no rank can skip the collective below.

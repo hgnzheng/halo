@@ -107,8 +107,11 @@ def test_the_kernels_compile_for_every_target(target, top_k, local_experts):
     block = {"TOP_K": top_k, "K_PAD": k_pad, "ROWS": moe_route_sort._BLOCK_SLOTS // k_pad, "E_PAD": e_pad}
     kernels = (
         (moe_route_sort._histogram_kernel, block),
-        (moe_route_sort._scan_kernel, {"E_PAD": e_pad, "CHUNK": max(1, moe_route_sort._SCAN_TILE // e_pad)}),
-        (moe_route_sort._place_kernel, {**block, "LANE_BITS": moe_route_sort._LANE_BITS}),
+        (
+            moe_route_sort._scan_kernel,
+            {"E_PAD": e_pad, "CHUNK": max(1, moe_route_sort._SCAN_TILE // e_pad), "ALIGN": 1, "STATIC": False},
+        ),
+        (moe_route_sort._place_kernel, {**block, "LANE_BITS": moe_route_sort._LANE_BITS, "STORE_SLOT": False}),
     )
     pointer_types = {"experts_ptr": "*i64", "weights_ptr": "*fp32", "sorted_token_ptr": "*i64"}
     pointer_types |= {"sorted_weight_ptr": "*fp32", "sorted_expert_ptr": "*i64", "inv_map_ptr": "*i64"}

@@ -275,10 +275,11 @@ A map's callable is pickled once per map, not per worker task (`_PickledOnceCall
 `halo/data/pipeline/coordinated_map.py`), so a 190-worker bake of `HuggingFaceH4/ultrachat_200k` takes 69 s as chat
 rows and 50 s as packed text.
 
-The pack runs on the `--num_proc` workers too. TRL packs each 1000-row batch on its own, so every worker
-packs whole batches and the artifact holds the same rows at any worker count. Packed rows store no
-`attention_mask` (the packing collator builds its own and drops it), so a packed full-sequence text artifact
-holds `input_ids` and `seq_lengths` alone, about 4 bytes per token.
+For best-fit decreasing packing, a single rank can pack up to 512 MiB of in-memory raw text
+token IDs directly from Arrow buffers. Other inputs use the coordinated worker map. Both paths
+preserve TRL's 1000-document batch boundaries and its ordering of equal-length documents.
+Packed rows store no `attention_mask` (the packing collator builds its own and drops it), so a packed
+full-sequence text artifact holds `input_ids` and `seq_lengths` alone, about 4 bytes per token.
 
 Hub and S3 `--overwrite` both delete the marker first and re-upload it after the payload, so an
 interrupted upload reads as raw (a loud failure) instead of as a silently truncated preprocessed

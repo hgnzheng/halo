@@ -8,6 +8,11 @@ from halo.distributed.expert_parallel.config import EPConfig
 from halo.distributed.expert_parallel.deepep.capacity import register_forward_generation_hook
 from halo.distributed.expert_parallel.families.roster import MOE_LAYER_MAP
 from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase
+from halo.env import env_flag
+from halo.kernels.lowp.gemma4_dense import install_gemma_dense
+from halo.models.gradient_checkpointing import active_recompute_scope
+from halo.models.introspection.module_tree import backbone_with_layers, decoder_layers
+from halo.runtime.device_caps import BF16_TARGETS, capability
 from halo.runtime.ranks import is_global_main_process
 from halo.subclass_registry import swap_registered_modules
 
@@ -64,6 +69,17 @@ def apply_ep_layers(model: nn.Module, ep_config: EPConfig, weights_already_shard
     else:
         # Registered here so every EP-patch entry point gets it. Idempotent.
         register_forward_generation_hook(model)
+        if (
+            getattr(getattr(model, "config", None), "model_type", None) in {"gemma4", "gemma4_text"}
+            and ep_config.expert_tp_size == 1
+        ):
+            graphs = ep_config.ep_size == 8 and env_flag("HALO_OPT_GEMMA4_GRAPH", True) and capability() in BF16_TARGETS
+            if graphs or env_flag("HALO_OPT_GEMMA4_DENSE_FP8", env_flag("HALO_GEMMA4_FP8")):
+                count = install_gemma_dense(
+                    decoder_layers(backbone_with_layers(model)), active_recompute_scope, graphs_enabled=graphs
+                )
+                if is_global_main_process():
+                    logger.info("Installed %d Gemma dense blocks or projections (graphs=%s)", count, graphs)
         logger.info(f"Patched {patched} MoE layers for EP with DeepEP")
 
     return model

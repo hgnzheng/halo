@@ -17,7 +17,16 @@ from halo.distributed.expert_parallel.deepep.settings import (
     EP_CAPACITY_DEDUP,
 )
 from halo.distributed.grad_reduce import GRAD_BUCKET_MB
-from halo.env import fs_probe_timeout, nccl_timeout, store_timeout, weight_sync_gather_ahead
+from halo.env import (
+    cuda_nvrtc_enabled,
+    env_flag,
+    env_int,
+    env_str,
+    fs_probe_timeout,
+    nccl_timeout,
+    store_timeout,
+    weight_sync_gather_ahead,
+)
 from halo.model_loading.dtype import resolved_float32_matmul_precision
 from halo.models.attention.sdpa_flex_sliding import flex_sliding_enabled
 from halo.models.attention.selection import FLASH_ATTENTION_DETERMINISTIC_ENV, flash_attention_deterministic
@@ -34,6 +43,39 @@ def rank_uniform_settings() -> dict[str, object]:
     the head node only still passes. ``EP_DISABLE_GIN`` is DeepEP's raw string; unset or blank, the elastic backend
     derives it from topology identically on every rank of a group."""
     return {
+        "HALO_CUDA_NVRTC": cuda_nvrtc_enabled(),
+        "HALO_OPT_GEMMA4_FLASH512": env_flag("HALO_OPT_GEMMA4_FLASH512", True),
+        "HALO_OPT_GEMMA4_SUPERVISED_CE": env_flag("HALO_OPT_GEMMA4_SUPERVISED_CE", True),
+        "HALO_OPT_GEMMA4_ATTENTION_MODE": env_int("HALO_OPT_GEMMA4_ATTENTION_MODE", 1),
+        "HALO_OPT_GEMMA4_RESIDUAL": env_flag("HALO_OPT_GEMMA4_RESIDUAL", True),
+        "HALO_OPT_GEMMA4_TILED_CE": env_flag("HALO_OPT_GEMMA4_TILED_CE", True),
+        "HALO_OPT_GEMMA4_LONG_REPLAY": env_flag("HALO_OPT_GEMMA4_LONG_REPLAY", True),
+        "HALO_OPT_GEMMA4_RETENTION": env_flag("HALO_OPT_GEMMA4_RETENTION", True),
+        "HALO_OPT_GEMMA4_RETAIN_MIB": env_int("HALO_OPT_GEMMA4_RETAIN_MIB", None),
+        "HALO_OPT_GEMMA4_LL_CAPACITY": env_int("HALO_OPT_GEMMA4_LL_CAPACITY", 4096),
+        "gemma_ll_qp_depth": os.getenv("NVSHMEM_QP_DEPTH", "1024") if env_flag("HALO_OPT_GEMMA4_LL_FP8") else None,
+        "HALO_OPT_GEMMA4_LL_FP8": env_flag("HALO_OPT_GEMMA4_LL_FP8"),
+        "HALO_OPT_GEMMA4_STATIC_EP": env_flag("HALO_OPT_GEMMA4_STATIC_EP"),
+        "HALO_OPT_GEMMA4_QUACK_NORM": env_flag("HALO_OPT_GEMMA4_QUACK_NORM"),
+        "HALO_OPT_GEMMA4_EXPERT_FP8": env_flag("HALO_OPT_GEMMA4_EXPERT_FP8", env_flag("HALO_GEMMA4_FP8")),
+        "HALO_OPT_GEMMA4_EXPERT_FP8_BACKEND": env_str("HALO_OPT_GEMMA4_EXPERT_FP8_BACKEND", "deepgemm"),
+        "HALO_OPT_GEMMA4_FP8_WGRAD": env_flag("HALO_OPT_GEMMA4_FP8_WGRAD"),
+        "HALO_OPT_GEMMA4_RAGGED_DW": env_flag("HALO_OPT_GEMMA4_RAGGED_DW", True),
+        "HALO_OPT_GEMMA4_COMPACT_CE": env_flag("HALO_OPT_GEMMA4_COMPACT_CE", True),
+        "HALO_OPT_GEMMA4_DENSE_FP8": env_flag("HALO_OPT_GEMMA4_DENSE_FP8", env_flag("HALO_GEMMA4_FP8")),
+        "HALO_OPT_GEMMA4_DENSE_FP8_GRAD": env_flag("HALO_OPT_GEMMA4_DENSE_FP8_GRAD", False),
+        "HALO_OPT_GEMMA4_BRANCH_OVERLAP": env_flag("HALO_OPT_GEMMA4_BRANCH_OVERLAP", True),
+        "HALO_OPT_GEMMA4_EARLY_DW": env_flag("HALO_OPT_GEMMA4_EARLY_DW", True),
+        "HALO_OPT_GEMMA4_CACHE_HEAD": env_flag("HALO_OPT_GEMMA4_CACHE_HEAD", True),
+        "HALO_OPT_GEMMA4_GRAPH": env_flag("HALO_OPT_GEMMA4_GRAPH", True),
+        "HALO_OPT_GEMMA4_SAC": env_flag("HALO_OPT_GEMMA4_SAC", True),
+        "HALO_OPT_EP_BWD_DW_OVERLAP": env_flag("HALO_OPT_EP_BWD_DW_OVERLAP", True),
+        "HALO_OPT_FSDP2_PREFETCH": env_flag("HALO_OPT_FSDP2_PREFETCH", True),
+        "HALO_OPT_FSDP2_UNIT_COALESCING": env_flag("HALO_OPT_FSDP2_UNIT_COALESCING", True),
+        "HALO_OPT_FSDP2_ISOLATE_MEDIA_TOWERS": env_flag("HALO_OPT_FSDP2_ISOLATE_MEDIA_TOWERS", False),
+        "HALO_OPT_GEMMA4_FSDP_UNIT_LAYERS": env_int("HALO_OPT_GEMMA4_FSDP_UNIT_LAYERS", 0),
+        "HALO_OPT_GEMMA4_STATIC_TEXT_ONLY": env_flag("HALO_OPT_GEMMA4_STATIC_TEXT_ONLY", False),
+        "HALO_OPT_GEMMA_HOST_PRESENCE": env_flag("HALO_OPT_GEMMA_HOST_PRESENCE", True),
         "HALO_EP_CAPACITY_DEDUP": EP_CAPACITY_DEDUP,
         "HALO_DEEPEP_GPU_TIMEOUT_SECONDS": DEEPEP_GPU_TIMEOUT_S,
         "HALO_DEEPEP_NUM_SMS": DEEPEP_NUM_SMS,

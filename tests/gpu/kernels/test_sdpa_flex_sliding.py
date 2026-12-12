@@ -12,6 +12,7 @@ from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch.nn.attention.flex_attention import flex_attention
 from transformers import Gemma4ForCausalLM, Gemma4TextConfig, GptOssConfig, MistralConfig, MistralForCausalLM
 
+from halo.env import env_flag
 from halo.models.attention import sdpa_flex_sliding
 from halo.models.attention.backend_setup import patch_sdpa_for_wide_heads
 from halo.models.attention.sdpa_flex_sliding import (
@@ -544,7 +545,8 @@ def test_one_warmup_serves_every_later_call():
     graphs = counters["stats"]["unique_graphs"]
     signatures = len(sdpa_flex_sliding.flex_attention_calls(model))
     assert signatures == 2, "premise: a sliding call and the 128-wide global layers' call"
-    assert graphs == 2 * signatures, f"{graphs} compiled graphs; the warm-up compiles two per call"
+    graphs_per_signature = 4 if env_flag("HALO_OPT_BATCHED_SLIDING_FLEX", True) else 2
+    assert graphs == graphs_per_signature * signatures, f"{graphs} compiled graphs for {signatures} signatures"
 
 
 def test_a_warmed_gemma4_model_runs_without_compiling():

@@ -22,6 +22,7 @@ from halo.distributed.parallelism_rules import (
     reject_custom_parallelism_under_accelerate,
 )
 from halo.distributed.rank_uniform_env import agree_rank_uniform_env
+from halo.kernels.gemma4_perf import ledger, nvtx_range
 from halo.model_loading.liger.dispatch import (
     sanitize_liger_config,
     trl_reapplication_config,
@@ -600,7 +601,7 @@ class DistributedTrainerMixin(
         )
         warn_unparallelized_reference(self.parallelism_config, self.REFERENCE_ALTERNATIVES)
 
-    def log(self, logs: dict[str, float], start_time: float | None = None):
+    def log(self, logs: dict[str, float], start_time: float | None = None, *, token_totals=None):
         """COLLECTIVE. After the first step, add the parallelism fields and the world-summed token and FLOPs counts
         (:meth:`_drain_token_counts`). TRL's attended-token counter logs as ``num_attended_tokens_seen``, beside
         ``num_input_tokens_seen`` (padding included) and ``num_unmasked_output_tokens_seen`` (loss tokens)."""
@@ -610,12 +611,13 @@ class DistributedTrainerMixin(
                     mode_metrics["num_attended_tokens_seen"] = mode_metrics.pop("num_tokens")
         if hasattr(self, "state") and self.state.global_step != 0:
             logs.update(_parallelism_log_fields(self.parallelism_config, self._ep_config, bool(self._ep_layers())))
-            self._drain_token_counts()
+            self._drain_token_counts(token_totals)
             total_output_tokens = getattr(self, "_cumulative_unmasked_output_tokens", None)
             if total_output_tokens is not None:
                 logs["num_unmasked_output_tokens_seen"] = total_output_tokens
         super().log(logs, start_time)
 
+    @nvtx_range("gemma4/training_step")
     def training_step(self, model, inputs, num_items_in_batch=None):
         """Arm FSDP2's per-window toggles and complete its post-backward after the inherited step. COLLECTIVE once a
         step's last backward is done, which frees the DeepEP buffers its grows retired."""
@@ -641,6 +643,8 @@ class DistributedTrainerMixin(
             )
             raise
         self._finish_fsdp2_backward(model)
+        if ledger is not None:
+            ledger.record_memory("after_backward")
         if self.accelerator.sync_gradients:
             free_retired_ep_buffers()
         return loss

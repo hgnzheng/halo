@@ -3,6 +3,8 @@ straight-through gradient. Simulated only (no native kernel for dense linears) a
 
 from __future__ import annotations
 
+from typing import TypeGuard
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -15,10 +17,15 @@ from halo.kernels.lowp.spec import QuantFormat
 DENSE_CONTRACTION_AXIS = -1
 
 
+def is_dtensor(t: torch.Tensor) -> TypeGuard[DTensor]:
+    """Check for a distributed operand before choosing a local linear kernel."""
+    return isinstance(t, DTensor)
+
+
 def _fake_quant_contraction_axis(t: torch.Tensor, quant_format: QuantFormat) -> torch.Tensor:
     """Shard-local for a DTensor, as a TP placement leaves the axis whole or splits it on block boundaries, so
     quantizing the shard is bit-identical and skips DTensor dispatch, which has no rule for fp4's ``bucketize``."""
-    if isinstance(t, DTensor):
+    if is_dtensor(t):
         local = fake_quant(t.to_local(), quant_format, axis=DENSE_CONTRACTION_AXIS)
         return DTensor.from_local(local, t.device_mesh, t.placements, run_check=False)
     return fake_quant(t, quant_format, axis=DENSE_CONTRACTION_AXIS)

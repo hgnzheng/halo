@@ -20,6 +20,7 @@ from halo.checkpoint.atomic import DISPLACED_SUFFIX, clear_staging_path
 from halo.data.collators.collator_rules import reject_unpackable_family
 from halo.data.conversation import TEMPLATE_COLUMN_KNOBS
 from halo.data.pipeline.coordinated_map import dataset_num_proc_override, ensure_cache_dir, scratch_dataset_maps
+from halo.data.preprocessed.gemma_bulk import load_local_gemma, local_strings
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.preparation import preprocess_dataset
 from halo.data.render_columns import reject_missing_render_column
@@ -82,8 +83,17 @@ def apply_tokenizer_overrides(tokenizer, config: PreprocessingConfig) -> None:
 
 
 def load_tokenizer(config: PreprocessingConfig) -> PreTrainedTokenizer:
+    if config.mode == "text" and config.pack_sequences and config.tokenizer_backend == "hf":
+        from halo.data.preprocessed import bulk_text  # noqa: PLC0415
+
+        local = bulk_text.load_local(config)
+        if local is not None:
+            apply_tokenizer_overrides(local, config)
+            return local
     logger.info(f"Loading tokenizer from {config.model_name_or_path}")
-    tokenizer = AutoTokenizer.from_pretrained(config.model_name_or_path, trust_remote_code=config.trust_remote_code)
+    tokenizer = load_local_gemma(config)
+    if tokenizer is None:
+        tokenizer = AutoTokenizer.from_pretrained(config.model_name_or_path, trust_remote_code=config.trust_remote_code)
     apply_tokenizer_overrides(tokenizer, config)
 
     logger.info(f"Tokenizer vocab size: {len(tokenizer)}")
@@ -110,8 +120,15 @@ def load_vlm_processor(config: PreprocessingConfig):
 def load_input_dataset(args: PrepareDatasetArguments) -> DatasetDict:
     """A DatasetDict with a ``train`` split, its test split cut by ``test_size`` when set."""
     logger.info(f"Loading dataset from {args.input}")
+    from halo.data.preprocessed.bulk_text import read_local  # noqa: PLC0415
 
-    dataset = load_dataset_from_source(args.input)
+    local = read_local(args)
+    if local is not None:
+        return local
+
+    dataset = local_strings(args.input)
+    if dataset is None:
+        dataset = load_dataset_from_source(args.input)
 
     if isinstance(dataset, Dataset):
         if args.test_size:

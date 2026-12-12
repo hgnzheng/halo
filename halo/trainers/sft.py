@@ -4,6 +4,7 @@ metrics, folded across the world once per log."""
 import inspect
 import logging
 from functools import cached_property
+from importlib.util import find_spec
 from typing import ClassVar
 
 import datasets
@@ -13,6 +14,8 @@ from trl import SFTTrainer
 from trl.trainer.utils import entropy_from_logits
 
 from halo.distributed.context_parallel.sequence_chunks import cp_local_targets, cp_shift_against_full_labels
+from halo.env import env_flag
+from halo.kernels.gemma4_perf import ledger, nvtx_range
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
 from halo.models.attention.tree_plan import TREE_ATTENTION_KEY
@@ -24,9 +27,12 @@ from halo.runtime.ranks import is_global_main_process
 from halo.trainers.construction.ctor_slots import get_ctor_arg, get_ctor_config, resolve_ctor_positions
 from halo.trainers.construction.trainer_rules import reject_cp_packed_collator, reject_multi_document_collator
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
+from halo.trainers.loop.gemma4_targets import CountGemmaTargets
 from halo.trainers.metrics.world_metrics import WorldMetrics
+from halo.trainers.parallelism.gemma4_activations import gemma_activation_budget
 
 logger = logging.getLogger(__name__)
+_HAS_TRITON = find_spec("triton") is not None
 
 _CTOR_POSITIONS = resolve_ctor_positions(SFTTrainer, "model", "args", "data_collator", "train_dataset")
 
@@ -73,7 +79,7 @@ def _replace_chunked_nll_loss_type(training_args) -> None:
 def _record_loss_metrics(
     metrics: WorldMetrics, outputs, inputs, labels, cp_shard: tuple[int, int] | None, *, training: bool
 ) -> None:
-    """No collective and no host read. ``cp_shard`` is ``(cp_rank, cp_size)`` when the forward covers its chunk alone;
+    """No collective. ``cp_shard`` is ``(cp_rank, cp_size)`` when the forward covers its chunk alone;
     a non-final rank's last position then predicts the next chunk's first token, as in the loss."""
     logits = getattr(outputs, "logits", None)
     if labels is not None and logits is not None:
@@ -84,8 +90,18 @@ def _record_loss_metrics(
             shift_logits, shift_labels = logits[:, logits.size(1) - labels.size(1) : -1], labels[:, 1:]
         mask = shift_labels != LABEL_IGNORE_INDEX
         tokens = mask.sum()
-        metrics.fraction("mean_token_accuracy", ((shift_logits.argmax(dim=-1) == shift_labels) & mask).sum(), tokens)
-        metrics.fraction("entropy", (entropy_from_logits(shift_logits) * mask).sum(), tokens)
+        sums = None
+        if shift_logits.is_cuda and _HAS_TRITON:
+            from halo.kernels.sft_metrics import fused_sft_metrics  # noqa: PLC0415 - optional CUDA backend
+
+            sums = fused_sft_metrics(shift_logits, shift_labels, LABEL_IGNORE_INDEX)
+        if sums is None:
+            correct = ((shift_logits.argmax(dim=-1) == shift_labels) & mask).sum()
+            entropy = (entropy_from_logits(shift_logits) * mask).sum()
+        else:
+            entropy, correct = sums
+        metrics.fraction("mean_token_accuracy", correct, tokens)
+        metrics.fraction("entropy", entropy, tokens)
     elif labels is not None and getattr(outputs, "token_accuracy", None) is not None:
         targets = labels[:, 1:] if cp_shard is None else cp_local_targets(labels, *cp_shard)
         tokens = (targets != LABEL_IGNORE_INDEX).sum()
@@ -149,9 +165,29 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
 
         self._loss_metrics = {"train": WorldMetrics(), "eval": WorldMetrics()}
 
+    def train(self, resume_from_checkpoint=None, *args, **kwargs):
+        with gemma_activation_budget(self):
+            return super().train(resume_from_checkpoint, *args, **kwargs)
+
+    def _loader_collate_fn(self, collator):
+        collator = super()._loader_collate_fn(collator)
+        if (
+            self._dataset_presharded
+            and not self.parallelism_config.is_cp_mode
+            and not self.parallelism_config.is_pp_mode
+            and getattr(self.model, "_halo_gemma4_flce_patched", False)
+            and env_flag("HALO_OPT_GEMMA4_COMPACT_CE", True)
+        ):
+            return CountGemmaTargets(collator)
+        return collator
+
+    @nvtx_range("gemma4/forward_and_loss")
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
         """Under CP, the wrapper's loss on this rank's chunk. Metrics are recorded for the once-per-log flush, where
         TRL gathers and reads them per micro-batch."""
+        if ledger is not None and model.training and "input_ids" in inputs:
+            ledger.batches.append(tuple(inputs["input_ids"].shape))
+            ledger.record_memory("before_forward")
         self._warn_once_on_empty_labels(inputs)
         prediction_loss_only = inputs.pop("_prediction_loss_only", None)
         inputs["use_cache"] = False
@@ -176,6 +212,8 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
         _record_loss_metrics(
             self._loss_metrics["train" if training else "eval"], outputs, inputs, labels, cp_shard, training=training
         )
+        if ledger is not None and training:
+            ledger.record_memory("after_forward")
         return (loss, outputs) if return_outputs else loss
 
     def _add_trl_forward_inputs(self, inputs, prediction_loss_only: bool | None) -> None:
@@ -238,24 +276,36 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
 
     def log(self, logs: dict[str, float], start_time: float | None = None):
         """Fold the deferred loss-metric sums into ``_metrics`` before the base trainer averages them."""
-        self._drain_loss_metrics()
-        super().log(logs, start_time)
+        totals = self._drain_loss_metrics(include_counts=bool(getattr(getattr(self, "state", None), "global_step", 0)))
+        super().log(logs, start_time, token_totals=totals)
 
-    def _drain_loss_metrics(self):
+    def _drain_loss_metrics(self, *, include_counts=False):
         """COLLECTIVE outside PP. A window with no loss forward anywhere emits nothing rather than a 0.0 accuracy. PP
         records nothing here, so it skips the flush, as does a subclass with :attr:`RECORDS_LOSS_METRICS` off."""
         if self._pp_runner is not None or not self.RECORDS_LOSS_METRICS:
             return
         mode = "train" if self.model.training else "eval"
-        world = self._loss_metrics[mode].flush()
+        metrics = self._loss_metrics[mode]
+        # These counters use the same world SUM as SFT loss statistics.
+        # Keep data-parallel de-duplication in the trainer's token drain.
+        if include_counts:
+            accum = getattr(self, "_local_unmasked_token_accum", None)
+            metrics.sum("_sft_inputs", self._unsummed_input_tokens)
+            metrics.sum("_sft_outputs", 0 if accum is None else accum)
+            metrics.sum("_sft_flos", self.current_flos)
+        world = metrics.flush()
+        totals = None
+        if include_counts:
+            totals = world.pop("_sft_inputs"), world.pop("_sft_outputs"), world.pop("_sft_flos")
         if not world:
-            return
+            return totals
         # Every rank records its whole batch, which the ranks of a TP/ETP/CP group share.
         attended = int(world.pop("attended_tokens")) // self.parallelism_config.non_dp_replication_factor
         self._total_train_tokens += attended
         self._metrics[mode]["num_attended_tokens_seen"] = [self._total_train_tokens]
         for key, value in world.items():
             self._metrics[mode][key].append(value)
+        return totals
 
     @cached_property
     def _forward_accepts_skip_logits(self) -> bool:

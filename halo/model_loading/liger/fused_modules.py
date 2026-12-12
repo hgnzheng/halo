@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import functools
+import math
 from collections.abc import Callable
 from types import MethodType, ModuleType
 
@@ -12,6 +13,7 @@ from fla.modules import FusedRMSNormGated
 from liger_kernel.transformers import LigerRMSNorm
 from liger_kernel.transformers.rope import liger_rotary_pos_emb
 
+from halo.env import env_flag
 from halo.kernels.fused_glu import resolve_fused_glu_mul
 from halo.model_loading.liger.cross_entropy import build_lce_forward
 from halo.model_loading.liger.family_specs import LigerFamilySpec
@@ -75,11 +77,30 @@ def _norm_epsilon(module: nn.Module) -> float:
     return eps
 
 
+def _quack_norm(x, weight, eps, offset):
+    from quack.rmsnorm import rmsnorm  # noqa: PLC0415 - optional Hopper backend
+
+    return rmsnorm(x, weight, eps=eps, weight_offset=offset, out_dtype=x.dtype)
+
+
+def _quack_gemma_shape(shape):
+    # Bound the BF16 input footprint, irrespective of how the rows are batched.
+    return len(shape) in (2, 3) and min(shape) > 0 and 2 * math.prod(shape) <= 12 << 20
+
+
 def native_rms_norm_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
     """``x * rsqrt(mean(x²) + eps) * w`` through torch's fused kernel. Gemma mode multiplies the weight inside it in
     fp32; llama mode casts the normalized activations back first and multiplies in the activation dtype."""
     weight = self.weight if getattr(self, "with_scale", True) else None
     shape, eps = (hidden_states.shape[-1],), _norm_epsilon(self)
+    if (
+        hidden_states.is_cuda and hidden_states.dtype == torch.bfloat16
+        and type(self).__name__ == "Gemma4RMSNorm" and self.native_rms_casting_mode == "gemma"
+        and env_flag("HALO_OPT_GEMMA4_QUACK_NORM") and _quack_gemma_shape(hidden_states.shape)
+        and torch.cuda.get_device_capability(hidden_states.device) == (9, 0)
+    ):
+        # Gemma 4 stores the multiplier itself. Only zero-centered weights need an offset of one.
+        return _quack_norm(hidden_states, weight, eps, 0.0)
     if self.native_rms_casting_mode == "llama":
         normed = torch.nn.functional.rms_norm(hidden_states, shape, None, eps)
         return normed if weight is None else weight * normed

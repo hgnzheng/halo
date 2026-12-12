@@ -1,0 +1,291 @@
+"""Gemma activation planning, rank consensus and scoped training under CPU autograd."""
+
+from collections import Counter
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+import pytest
+import torch
+from transformers.modeling_layers import GradientCheckpointingLayer
+
+from halo.distributed.expert_parallel.deepep import dispatcher as ep
+from halo.distributed.expert_parallel.moe_layer.backward_overlap import expert_retention
+from halo.distributed.rank_uniform_env import rank_uniform_settings
+from halo.model_loading.liger.fused_modules import _quack_gemma_shape
+from halo.model_loading.liger.gemma4_flce import _gemma4_flce_chunk_mem_const
+from halo.models.gradient_checkpointing import active_recompute_scope
+from halo.trainers.parallelism import gemma4_activations as sac
+from tests.common.ep_stubs import LoopbackBackend
+
+GIB = 1 << 30
+
+
+@pytest.mark.parametrize("fp8", [False, True])
+@pytest.mark.parametrize(
+    "batch,length", [(1, 1024), (1, 2048), (1, 4096), (4, 1024), (2, 2048), (1, 8192), (1, 16384)]
+)
+def test_shape_budget(batch, length, fp8):
+    plan = sac.activation_plan(batch, length, 70 * GIB, fp8=fp8)
+    assert plan.projected_bytes <= 70 * GIB * 31 // 32
+    assert 0 <= plan.retained <= 30
+    assert (plan.retained == 30) == (length <= 4096)
+    assert sac.activation_plan(batch, length, 69 * GIB, fp8=fp8).retained <= plan.retained
+    if batch * length <= 4096:
+        width = 2816
+        rows = batch * length * 8 + (2048 if fp8 else 0)
+        assert expert_retention(rows, width, 704, fp8, (plan.expert_bytes, 70 * GIB), 30 * GIB, 34 * GIB) == (
+            False,
+            False,
+        )
+
+
+@pytest.mark.parametrize("batch,length", [(1, 768), (1, 1536), (1, 3072), (1, 5120), (1, 6144), (5, 1024), (2, 2048)])
+def test_workload_admission(batch, length):
+    assert sac.DenseGraphPool.supports_shape((batch, length, 2816))
+    plan = sac.activation_plan(batch, length, 70 * GIB)
+    assert plan.projected_bytes <= 70 * GIB * 31 // 32
+    assert plan.replay_ep
+    if batch * length <= 5120:
+        assert plan.retained == 30
+        if batch * length * length <= 4096**2:
+            assert plan.head_bytes == batch * length * 262144 * 2
+    small = sac.activation_plan(batch, length, 45 * GIB)
+    assert small.retained <= plan.retained
+    assert small.projected_bytes <= 45 * GIB * 31 // 32 or not small.replay_ep
+
+
+@pytest.mark.parametrize("fp8", [False, True])
+def test_checkpoint_fallback_at_32768(fp8):
+    plan = sac.activation_plan(1, 32768, 70 * GIB, fp8=fp8)
+    assert not plan.replay_ep
+    assert plan.retained == plan.expert_bytes == plan.head_bytes == 0
+    assert plan.projected_bytes < 70 * GIB
+    assert not sac.activation_plan(2, 11117, 50 * GIB, fp8=fp8).replay_ep
+
+
+def test_unsafe_shape_and_static_mode():
+    for fp8, length in ((True, 4096), (False, 1024)):
+        assert not sac.activation_plan(1, length, 70 * GIB, fp8=fp8, static=True).static_tokens
+    plan = sac.activation_plan(1, 2048, 70 * GIB, fp8=True, static=True)
+    assert plan.projected_bytes < 70 * GIB and plan.static_tokens == 2048
+    assert expert_retention(2048 * 64 + 2048, 2816, 704, True, (plan.expert_bytes, 70 * GIB), 0, 0) == (True, True)
+
+
+@pytest.mark.parametrize("fp8", [True, False])
+def test_expert_skew_or_pressure_never_spends_the_replay_reserve(fp8):
+    plan = sac.activation_plan(1, 4096, 70 * GIB, fp8=fp8)
+    budget = plan.expert_bytes, 70 * GIB
+    assert expert_retention(32768, 2816, 704, fp8, budget, 50 * GIB, 69 * GIB) == (False, True)
+    assert expert_retention(32768, 2816, 704, fp8, budget, 65 * GIB, 68 * GIB) == (True, True)
+    assert expert_retention(262144, 2816, 704, fp8, budget, 0, 0) == (True, True)
+
+
+class _Layer(GradientCheckpointingLayer):
+    def __init__(self):
+        super().__init__()
+        self.experts = torch.nn.Linear(4, 4)
+        self.calls = []
+        self.dispatches = 0
+
+    def forward(self, x):
+        scope = active_recompute_scope()
+        self.calls.append(None if scope is None else scope.is_recompute)
+        slot = scope.slot(self, "dispatch") if scope else {}
+        if "handle" not in slot:
+            self.dispatches += 1
+            slot["handle"] = self.dispatches
+        return self.experts(x).sin() * slot["handle"]
+
+
+@pytest.mark.parametrize("retained", [0, 1, 2, 3])
+def test_reentrant_replay_gradient_and_restore(retained):
+    layers = torch.nn.Sequential(*[_Layer() for _ in range(3)])
+    x = torch.randn(3, 4, requires_grad=True)
+    layers(x).sum().backward()
+    expected = [p.grad.clone() for p in [x, *layers.parameters()]]
+    for layer in layers:
+        layer.calls.clear()
+        layer.dispatches = 0
+    x.grad = None
+    layers.zero_grad()
+    with sac.decoder_retention(layers, sac.ActivationPlan(retained, 0, 1), 70 * GIB):
+        layers(x).sum().backward()
+    for i, layer in enumerate(layers):
+        assert layer.calls == ([False, True] if i < 3 - retained else [None])
+        assert layer.dispatches == 1
+        assert not layer.gradient_checkpointing
+        assert not hasattr(layer, "_gradient_checkpointing_func")
+        assert not hasattr(layer.experts, "_gemma_activation_budget")
+    for p, ref in zip([x, *layers.parameters()], expected, strict=True):
+        torch.testing.assert_close(p.grad, ref, atol=0, rtol=0)
+
+
+def test_uncached_exchange_rejects_non_reentrant_recompute():
+    uncached = sac.scoped_checkpoint_func(sac.checkpoint, replay_ep=False)
+    with pytest.raises(RuntimeError, match="reentrant checkpoint"):
+        uncached(torch.sin, torch.ones(3, requires_grad=True), use_reentrant=False)
+    assert active_recompute_scope() is None
+
+
+def test_checkpoint_fallback_rebuilds_both_exchanges():
+    log = []
+    dispatcher = object.__new__(ep.DeepEPDispatcher)
+    dispatcher._noop = dispatcher._live = False
+    dispatcher.num_experts = 1
+    dispatcher.backend = LoopbackBackend(dispatcher, log)
+
+    class Exchange(GradientCheckpointingLayer):
+        def __init__(self):
+            super().__init__()
+            self.experts = torch.nn.Linear(4, 4)
+
+        def forward(self, x):
+            scope = active_recompute_scope()
+            assert not scope.replay_ep
+            assert scope.is_recompute == torch.is_grad_enabled()
+            idx = torch.zeros((len(x), 1), dtype=torch.long)
+            y, _, weights, handle, _ = dispatcher.dispatch(x, idx, x[:, :1], owner=self)
+            out = dispatcher.combine(self.experts(y) * weights, weights, handle, owner=self)
+            assert not scope._slots
+            return out
+
+    layer = Exchange()
+    layer._gemma_counts = Counter()
+    x = torch.randn(32768, 4, requires_grad=True)
+    expected = layer.experts(x) * x[:, :1]
+    expected_grads = torch.autograd.grad(expected.sum(), (x, *layer.parameters()))
+    plan = sac.activation_plan(1, 32768, 70 * GIB)
+    with (
+        sac.decoder_retention([layer], plan, 70 * GIB),
+        patch.object(ep, "deep_ep", return_value=SimpleNamespace(topk_idx_t=torch.long)),
+    ):
+        assert layer.gradient_checkpointing
+        result = layer(x)
+        result.sum().backward()
+    dispatcher.destroy(free_buffer=False)
+    assert layer._gemma_counts["dynamic_dispatch"] == 2 and layer._gemma_counts["dispatch_host_ns"] > 0
+    assert [op for op, _, _ in log] == [
+        "dispatch_forward",
+        "combine_forward",
+        "dispatch_forward",
+        "combine_forward",
+        "combine_backward",
+        "dispatch_backward",
+    ]
+    assert [handle for _, _, handle in log] == ["handle0"] * 2 + ["handle2"] * 4
+    torch.testing.assert_close(result, expected, atol=0, rtol=0)
+    torch.testing.assert_close([p.grad for p in (x, *layer.parameters())], list(expected_grads), atol=0, rtol=0)
+    assert not layer.gradient_checkpointing and not hasattr(layer.experts, "_gemma_activation_budget")
+
+
+@pytest.mark.parametrize("length", [4096, 32768])
+def test_rank_minimum_and_prior_limit_restored_after_failure(length):
+    cfg = SimpleNamespace(
+        hidden_size=2816,
+        num_kv_shared_layers=0,
+        hidden_size_per_layer_input=0,
+        top_k_experts=8,
+        num_experts=128,
+        moe_intermediate_size=704,
+    )
+    layers = [
+        SimpleNamespace(experts=SimpleNamespace(gate_up_proj=SimpleNamespace(requires_grad=True))) for _ in range(30)
+    ]
+    pool = sac.DenseGraphPool()
+    layers[0].mlp = SimpleNamespace(_halo_graph_pool=pool)
+    model = SimpleNamespace(
+        _halo_gemma4_flce_patched=True, layers=layers, config=SimpleNamespace(get_text_config=lambda: cfg)
+    )
+    trainer = SimpleNamespace(
+        model=model,
+        _ep_config=SimpleNamespace(
+            ep_size=8, node_local=True, stage_world_size=8, expert_tp_size=1, use_grouped_gemm=True, fp32_experts=False
+        ),
+        _fsdp_wrapped=True,
+        args=SimpleNamespace(gradient_accumulation_steps=1, max_length=length, per_device_train_batch_size=1),
+    )
+    rank_min = Mock(return_value=[55 * GIB, 1, length, -1, -length, length])
+    with (
+        patch.object(sac, "get_global_world_size", return_value=8),
+        patch.object(sac, "rank_min", rank_min),
+        patch("torch.cuda.is_available", return_value=True),
+        patch("torch.cuda.current_device", return_value=0),
+        patch("torch.cuda.mem_get_info", return_value=(60 * GIB, 80 * GIB)),
+        patch("torch.cuda.memory_reserved", return_value=16 * GIB),
+        patch("torch.cuda.memory_stats", return_value={}),
+        patch("torch.cuda.memory.get_per_process_memory_fraction", return_value=0.9),
+        patch("torch.cuda.memory.set_per_process_memory_fraction") as cap,
+        pytest.raises(RuntimeError, match="interrupted"),
+        sac.gemma_activation_budget(trainer),
+    ):
+        assert sac.capacity_scope.fixed_tokens == length
+        assert pool.capture_ceiling == 55 * GIB * 15 // 16
+        if length == 32768:
+            assert all(layer.gradient_checkpointing for layer in layers)
+            assert all(layer.experts._gemma_activation_budget == (0, 55 * GIB) for layer in layers)
+        else:
+            assert 0 < sum(layer.gradient_checkpointing for layer in layers) < 30
+        raise RuntimeError("interrupted")
+    assert not sac.capacity_scope.fixed_tokens
+    assert pool.capture_ceiling is None and not hasattr(pool, "counts")
+    assert not hasattr(model, "_gemma_counts")
+    assert not any(hasattr(layer.experts, "_gemma_counts") for layer in layers)
+    rank_min.assert_called_once_with([68 * GIB, 1, length, -1, -length, length])
+    assert [c.args for c in cap.call_args_list] == [(55 / 80, 0), (0.9, 0)]
+    assert not any(hasattr(layer, "gradient_checkpointing") for layer in layers)
+
+
+def test_uniform_defaults(monkeypatch):
+    for key in ("SAC", "GRAPH", "EXPERT_FP8", "QUACK_NORM"):
+        monkeypatch.delenv(f"HALO_OPT_GEMMA4_{key}", raising=False)
+    settings = rank_uniform_settings()
+    assert settings["HALO_OPT_GEMMA4_GRAPH"] and settings["HALO_OPT_GEMMA4_SAC"]
+    assert not settings["HALO_OPT_GEMMA4_EXPERT_FP8"] and not settings["HALO_OPT_GEMMA4_QUACK_NORM"]
+
+
+@pytest.mark.parametrize("length", [8192, 16384])
+def test_long_loss_tile_size(length):
+    for n in (length // 2, length - 1, length):
+        c = _gemma4_flce_chunk_mem_const(n, 2816, 262144, total_tokens=length)
+        inc = -(-262144 // (2816 * c))
+        rows = 1 << ((n - 1) // inc).bit_length()
+        assert rows == 1024
+
+
+def test_nonstandard_workloads_follow_byte_budgets():
+    for batch, length in ((3, 509), (1, 1919), (2, 741)):
+        shape = (batch, length, 2816)
+        assert sac.DenseGraphPool.supports_shape(shape)
+        assert _quack_gemma_shape(shape)
+        assert sac.activation_plan(batch, length, 70 * GIB, fp8=True, static=True).retained == 30
+    assert not sac.DenseGraphPool.supports_shape((9, 919, 2816))
+    assert not _quack_gemma_shape((7, 919, 2816))
+    assert not sac.activation_plan(7, 919, 70 * GIB, fp8=True, static=True).static_tokens
+    assert sac.activation_plan(1, 16384, 70 * GIB).retained == 0
+
+
+def test_fp8_is_opt_in(monkeypatch):
+    for key in ("EXPERT_FP8", "DENSE_FP8", "LL_FP8", "FP8_WGRAD", "DENSE_FP8_GRAD"):
+        monkeypatch.delenv(f"HALO_OPT_GEMMA4_{key}", raising=False)
+    monkeypatch.delenv("HALO_GEMMA4_FP8", raising=False)
+    settings = rank_uniform_settings()
+    for key in ("EXPERT_FP8", "DENSE_FP8", "LL_FP8", "FP8_WGRAD", "DENSE_FP8_GRAD"):
+        assert not settings[f"HALO_OPT_GEMMA4_{key}"]
+    monkeypatch.setenv("HALO_GEMMA4_FP8", "1")
+    settings = rank_uniform_settings()
+    assert settings["HALO_OPT_GEMMA4_DENSE_FP8"] and settings["HALO_OPT_GEMMA4_EXPERT_FP8"]
+    assert not settings["HALO_OPT_GEMMA4_LL_FP8"]
+    monkeypatch.setenv("HALO_OPT_GEMMA4_EXPERT_FP8", "0")
+    assert not rank_uniform_settings()["HALO_OPT_GEMMA4_EXPERT_FP8"]
+
+
+def test_automatic_expert_budget_differs_from_explicit_limit(monkeypatch):
+    key = "HALO_OPT_GEMMA4_RETAIN_MIB"
+    monkeypatch.delenv(key, raising=False)
+    assert rank_uniform_settings()[key] is None
+    monkeypatch.setenv(key, "12288")
+    assert rank_uniform_settings()[key] == 12288
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

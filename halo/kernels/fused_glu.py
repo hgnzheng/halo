@@ -14,6 +14,7 @@ import triton.language as tl
 from triton.language.extra.libdevice import tanh
 
 from halo.env import env_flag
+from halo.kernels.cuda_nvrtc.experts import glu
 
 logger = logging.getLogger(__name__)
 
@@ -159,6 +160,7 @@ def _glu_bwd_kernel(
     dout_ptr,
     dgate_ptr,
     dup_ptr,
+    act_ptr,
     n_rows,
     width,
     stride_gate,
@@ -170,6 +172,7 @@ def _glu_bwd_kernel(
     ACTIVATION: tl.constexpr,
     CLAMP_ACTIVATED: tl.constexpr,
     UP_PLUS_ONE: tl.constexpr,
+    STORE_ACT: tl.constexpr,
     BLOCK_M: tl.constexpr,
     ROWS: tl.constexpr,
 ):
@@ -201,6 +204,9 @@ def _glu_bwd_kernel(
             gate_in = tl.where(glu <= limit, 1.0, 0.0) if CLAMP_ACTIVATED else tl.where(gate <= limit, 1.0, 0.0)
             dgate = dout * up_g * dglu * gate_in
             dup = dout * activated * up_in
+        if STORE_ACT:
+            act = activated * up_g if ACTIVATION == 2 else activated * up
+            tl.store(act_ptr + row * width + cols, act, mask=mask)
         tl.store(dgate_ptr + row * stride_dgate + cols, dgate, mask=mask)
         tl.store(dup_ptr + row * stride_dup + cols, dup, mask=mask)
 
@@ -224,6 +230,8 @@ def _kernel_args(combine: GluCombine) -> dict:
 def _glu_forward(gate: torch.Tensor, up: torch.Tensor, combine: GluCombine) -> torch.Tensor:
     n_rows, width = gate.shape
     out = torch.empty((n_rows, width), device=gate.device, dtype=gate.dtype)
+    if combine.activation == _GELU_TANH and glu(gate, up, out):
+        return out
     grid, tile = _glu_launch(n_rows, width)
     _glu_fwd_kernel[grid](gate, up, out, n_rows, width, gate.stride(0), up.stride(0), **_kernel_args(combine), **tile)
     return out
@@ -236,8 +244,11 @@ def _glu_backward(
     dgate: torch.Tensor,
     dup: torch.Tensor,
     combine: GluCombine,
+    act: torch.Tensor | None = None,
 ) -> None:
     n_rows, width = gate.shape
+    if combine.activation == _GELU_TANH and glu(gate, up, act, grad_out, dgate, dup):
+        return
     grid, tile = _glu_launch(n_rows, width)
     _glu_bwd_kernel[grid](
         gate,
@@ -245,12 +256,14 @@ def _glu_backward(
         grad_out.contiguous().view(n_rows, width),
         dgate,
         dup,
+        act if act is not None else dup,
         n_rows,
         width,
         gate.stride(0),
         up.stride(0),
         dgate.stride(0),
         dup.stride(0),
+        STORE_ACT=act is not None,
         **_kernel_args(combine),
         **tile,
     )

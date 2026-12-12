@@ -2,7 +2,10 @@
 
 import functools
 import logging
+import os
 from collections.abc import Callable
+from multiprocessing import get_all_start_methods
+from pathlib import Path
 from typing import Any
 
 import torch
@@ -10,7 +13,7 @@ from datasets import Dataset, Features
 from jinja2 import TemplateError
 from PIL import UnidentifiedImageError
 from PIL.Image import DecompressionBombError
-from transformers import AutoConfig, PreTrainedTokenizer
+from transformers import AutoConfig, GemmaTokenizer, PreTrainedTokenizer
 
 from halo.data.completion_spans import (
     PACKED_SPAN_POLICY,
@@ -21,11 +24,20 @@ from halo.data.completion_spans import (
     resolve_span_bounds,
 )
 from halo.data.conversation import TEMPLATE_COLUMN_KNOBS, reject_unsupported_media_parts, resolve_json_value
-from halo.data.pipeline.coordinated_map import coordinated_filter, coordinated_map, resolve_map_num_proc
+from halo.data.pipeline.coordinated_map import (
+    coordinated_dataset_operation,
+    coordinated_filter,
+    coordinated_map,
+    resolve_map_num_proc,
+)
+from halo.data.pipeline.map_cache_key import map_cache_file_name
 from halo.data.pipeline.rejected_rows import is_valid_example, report_rejected_rows
+from halo.data.pipeline.text_batch import build_text_batch_processor, supports_text_batch, text_batch_pool
 from halo.data.pipeline.text_rows import build_chat_row_processor, build_text_row_processor, text_render_kwargs
 from halo.data.pipeline.vlm_rows import build_vlm_history
+from halo.data.preprocessed import bulk_text
 from halo.data.preprocessed.metadata import PreprocessingConfig
+from halo.data.preprocessed.packed_text import tokenize_packed_text
 from halo.data.turn_markers import resolve_eos_token_ids, tokenize_response_template
 from halo.data.vlm_render import (
     VLM_GRID_COLUMNS,
@@ -42,6 +54,7 @@ from halo.model_loading.tokenizer_setup import (
     reject_unrendered_reasoning_effort,
     resolve_tokenizer,
 )
+from halo.runtime.ranks import launcher_global_world_size
 
 logger = logging.getLogger(__name__)
 
@@ -111,15 +124,17 @@ def _drop_rejected_rows(
     stage: str,
     cause: str,
     context: str,
+    original_len: int | None = None,
 ) -> Dataset:
     """Refuses a split that lost every row: a config error, and ``cause`` names the ones that apply to ``stage``."""
-    original_len = len(tokenized)
-    tokenized = coordinated_filter(
-        tokenized,
-        is_valid_example,
-        desc=f"filtering {split_name}",
-        num_proc=resolve_map_num_proc(config.num_proc),
-    )
+    if original_len is None:
+        original_len = len(tokenized)
+        tokenized = coordinated_filter(
+            tokenized,
+            is_valid_example,
+            desc=f"filtering {split_name}",
+            num_proc=resolve_map_num_proc(config.num_proc),
+        )
     filtered_len = len(tokenized)
 
     if original_len > 0 and filtered_len == 0:
@@ -214,6 +229,42 @@ def _bake_labels(
     )
 
 
+def _map_text_batches(dataset, tokenizer, config, desc, workers):
+    process = build_text_batch_processor(
+        tokenizer, config.max_length, config.text_field, config.append_eos, not config.pack_sequences, workers=workers
+    )
+    kwargs = {"batched": True, "batch_size": 4096, "remove_columns": dataset.column_names}
+    single_rank = launcher_global_world_size() == 1
+    # Equal-length selections can share a backing file. Across ranks HF fingerprints may differ.
+    extras = {"view": dataset._fingerprint} if single_rank else None
+    if (
+        workers <= 1
+        or not single_rank
+        or "fork" not in get_all_start_methods()
+        or os.environ.get("TOKENIZERS_PARALLELISM", "").lower() not in {"false", "off", "no", "0"}
+    ):
+        return coordinated_map(dataset, process, desc=desc, num_proc=workers, cache_key_extras=extras, **kwargs)
+
+    name = map_cache_file_name("map", process, dataset, desc, kwargs, cache_key_extras=extras)
+
+    def map_rows(**operation_kwargs):
+        with text_batch_pool(process, workers) as map_batches:
+            # Halo already hashed the tokenizer and input. Reuse that identity so
+            # datasets needn't serialize the tokenizer (and the live worker pool).
+            return dataset.map(
+                process,
+                fn_kwargs={"map_batches": map_batches},
+                desc=desc,
+                new_fingerprint=Path(name).stem,
+                **kwargs,
+                **operation_kwargs,
+            )
+
+    return coordinated_dataset_operation(
+        map_rows, dataset, f"map operation ({desc})", num_proc=1, cache_file_name=name
+    )
+
+
 def tokenize_dataset(
     dataset: Dataset,
     tokenizer: PreTrainedTokenizer,
@@ -221,35 +272,59 @@ def tokenize_dataset(
     split_name: str = "train",
     *,
     eos_token_ids: frozenset[int] | None = None,
+    include_attention_mask: bool = True,
 ) -> Dataset:
     """Input_ids and attention_mask, plus labels under ``train_on_completions_only``; resolves unset terminators.
     Refuses ``reasoning_effort_field`` under a template that renders no level, as run setup does, since a run training
     the baked rows renders none of them."""
     reject_unrendered_reasoning_effort(tokenizer, config.reasoning_effort_field)
     tokenizer = resolve_tokenizer_backend(tokenizer, config.tokenizer_backend)
+    if config.mode == "text" and config.pack_sequences and config.tokenizer_backend == "hf":
+        rows = bulk_text.encode_text(dataset, tokenizer, config, split_name, include_attention_mask)
+        if rows is not None:
+            return rows
+
     if config.mode != "text" and eos_token_ids is None:
         eos_token_ids = resolve_label_eos_token_ids(config, tokenizer)
 
     logger.info(f"Tokenizing {split_name} split ({len(dataset)} examples)...")
-    tokenized = coordinated_map(
-        dataset,
-        _row_processor(config, tokenizer, eos_token_ids),
-        desc=f"tokenizing {split_name}",
-        num_proc=resolve_map_num_proc(config.num_proc),
-        # Every source column goes, as at runtime: a source `labels` column would otherwise be baked as targets.
-        remove_columns=list(dataset.column_names),
+    batched_text = (
+        config.mode == "text"
+        and config.tokenizer_backend == "hf"
+        and supports_text_batch(tokenizer)
+        # HF's row map preserves existing token-column widths when replacing them.
+        and not {"input_ids", "attention_mask"}.intersection(dataset.column_names)
     )
-    tokenized = _drop_rejected_rows(
-        tokenized,
-        config,
-        split_name,
-        stage="tokenization",
-        cause=(
-            "a wrong field name (check conversation_field / text_field) or an "
-            "assistant_message_template that does not match the rendered assistant turn"
-        ),
-        context=f"tokenization of '{split_name}' (rows over max_length={config.max_length})",
-    )
+    # Preserve single-file cache ownership for other tokenizers. The maskless
+    # packing path has its own schema and still uses the packed batch encoder.
+    packed_batch = isinstance(tokenizer, GemmaTokenizer) or not include_attention_mask
+    if batched_text and config.pack_sequences and packed_batch and len(dataset):
+        tokenized = tokenize_packed_text(dataset, tokenizer, config, split_name, include_attention_mask)
+    else:
+        num_proc = resolve_map_num_proc(config.num_proc)
+        desc = f"tokenizing {split_name}"
+        if batched_text:
+            tokenized = _map_text_batches(dataset, tokenizer, config, desc, num_proc)
+        else:
+            tokenized = coordinated_map(
+                dataset,
+                _row_processor(config, tokenizer, eos_token_ids),
+                desc=desc,
+                num_proc=num_proc,
+                remove_columns=list(dataset.column_names),
+            )
+        tokenized = _drop_rejected_rows(
+            tokenized,
+            config,
+            split_name,
+            stage="tokenization",
+            cause=(
+                "a wrong field name (check conversation_field / text_field) or an "
+                "assistant_message_template that does not match the rendered assistant turn"
+            ),
+            context=f"tokenization of '{split_name}' (rows over max_length={config.max_length})",
+            original_len=len(dataset) if batched_text else None,
+        )
     tokenized = _bake_labels(tokenized, tokenizer, config, split_name, eos_token_ids)
     _reject_fully_masked_labels(tokenized, split_name)
     return tokenized

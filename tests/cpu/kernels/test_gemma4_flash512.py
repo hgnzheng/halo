@@ -1,0 +1,165 @@
+"""Grouped-query attention on the Triton interpreter against PyTorch CPU SDPA."""
+
+import json
+import os
+import subprocess
+import sys
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import pytest
+import torch
+import torch.nn.functional as F
+import triton
+from triton.backends.compiler import GPUTarget
+from triton.compiler import ASTSource
+
+from halo.kernels import gemma4_flash512 as flash
+from halo.models.attention import sdpa_flex_sliding as sliding
+from tests.cpu.kernels.test_gemma4_tiled import _bf16_interpreter
+
+
+@pytest.mark.parametrize("arch", [90, 100, 103, 120])
+def test_flash512_compile(arch):
+    def compile_kernel(fn, operands, constants, warps, stages=1):
+        args = dict(zip(fn.arg_names, [*operands, *constants], strict=True))
+        sig = {k: v if isinstance(v, str) else "constexpr" for k, v in args.items()}
+        const = {k: v for k, v in args.items() if not isinstance(v, str)}
+        attrs = {(i,): [["tt.divisibility", 16]] for i, ty in enumerate(sig.values()) if ty.startswith("*")}
+        source = ASTSource(fn, signature=sig, constexprs=const, attrs=attrs)
+        obj = triton.compile(
+            source, target=GPUTarget("cuda", arch, 32), options={"num_warps": warps, "num_stages": stages}
+        )
+        assert obj.asm["cubin"].startswith(b"\x7fELF") and f".target sm_{arch}" in obj.asm["ptx"]
+        assert obj.metadata.shared <= (101376 if arch == 120 else 227328)
+
+    bf, fp = "*bf16", "*fp32"
+    compile_kernel(flash._delta, (bf, bf, fp, "i32"), (16,), 4, 3)
+    for packed in (False, True):
+        off = "*i32" if packed else None
+        m, n, w = flash._FWD
+        compile_kernel(flash._forward, (bf, bf, bf, bf, fp, off, "i32", "fp32"), (16, 8, packed, m, n), w)
+        for kv, (m, n, w) in zip((False, True), flash._backward_tiles(arch == 120), strict=True):
+            compile_kernel(
+                flash._backward,
+                (bf, bf, bf, bf, fp, fp, bf, bf, off, off, "i32", "fp32"),
+                (16, 8, packed, kv, m, n),
+                w,
+            )
+
+
+def _reference(q, k, v, lengths, scale):
+    group = q.size(1) // k.size(1)
+    chunks = []
+    for qi, ki, vi in zip(*(x.split(lengths, 2) for x in (q, k, v)), strict=True):
+        chunks.append(
+            F.scaled_dot_product_attention(
+                qi,
+                ki.repeat_interleave(group, 1),
+                vi.repeat_interleave(group, 1),
+                is_causal=True,
+                scale=scale,
+            )
+        )
+    return torch.cat(chunks, 2).transpose(1, 2)
+
+
+def _compare(seq, packed, heads=2, kv=1, batch=1, scale=1.0):
+    torch.manual_seed(1963 + seq)
+    q = torch.randn(batch, heads, seq, 512).bfloat16()
+    k = (torch.randn(batch, kv, seq, 512) / 16).bfloat16()
+    v = torch.randn_like(k)
+    lengths = [1, seq // 2 + 3, 1, seq - seq // 2 - 5] if packed else [seq]
+    offsets = torch.tensor([0, *(lengths * batch)]).cumsum(0, dtype=torch.int32) if packed else None
+    grad = torch.randn_like(q).transpose(1, 2)
+    inputs = tuple(x.requires_grad_() for x in (q, k, v))
+    out = flash.flash512_attention(*inputs, offsets, scale)
+    lse = out.grad_fn.saved_tensors[4]
+    assert lse.shape == (batch, seq, heads) and lse.dtype == torch.float32
+    assert torch.isfinite(lse).all()
+    actual = (out.detach(), *torch.autograd.grad(out, inputs, grad))
+    for dtype in (torch.float32, torch.bfloat16):
+        refs = tuple(x.detach().to(dtype).requires_grad_() for x in inputs)
+        ref = _reference(*refs, lengths, scale)
+        expected = (ref.detach(), *torch.autograd.grad(ref, refs, grad.to(dtype)))
+        rel, peak = [], []
+        for a, b in zip(actual, expected, strict=True):
+            diff = a.float() - b.float()
+            rel.append(float(diff.norm() / b.float().norm().clamp_min(1e-8)))
+            peak.append(float(diff.abs().max()))
+        print(
+            json.dumps(
+                {
+                    "seq": seq,
+                    "packed": packed,
+                    "batch": batch,
+                    "heads": heads,
+                    "kv": kv,
+                    "scale": scale,
+                    "reference": str(dtype),
+                    "fwd_tile": flash._FWD,
+                    "rel_l2": rel,
+                    "max_abs": peak,
+                }
+            ),
+            flush=True,
+        )
+        assert all(x < 0.01 for x in rel), rel
+
+
+def _interpret():
+    _bf16_interpreter()
+    _compare(128, False, heads=16, kv=2)
+    _compare(131, True, heads=4, kv=2, batch=2, scale=0.75)
+    with patch.object(flash, "_backward_tiles", return_value=flash._backward_tiles(True)):
+        _compare(128, True)
+    # Two different transformations share one projection. Check the combined leaf gradient.
+    x = torch.randn(1, 1, 39, 512, dtype=torch.bfloat16, requires_grad=True)
+    q = torch.randn_like(x)
+    grad = torch.randn_like(x).transpose(1, 2)
+    result = flash.flash512_attention(q, x * 0.0625, x, None, 1.0)
+    ref = _reference(q.float(), x.float() * 0.0625, x.float(), [39], 1.0)
+    dx = torch.autograd.grad(result, x, grad)[0].float()
+    expected = torch.autograd.grad(ref, x, grad.float())[0].float()
+    assert (dx - expected).norm() < 0.01 * expected.norm()
+
+
+def test_flash512_interpreter():
+    subprocess.run(
+        [sys.executable, "-c", "from tests.cpu.kernels.test_gemma4_flash512 import _interpret; _interpret()"],
+        env=dict(os.environ, TRITON_INTERPRET="1", OPENBLAS_NUM_THREADS="1", CUDA_VISIBLE_DEVICES=""),
+        check=True,
+    )
+
+
+def test_dispatch_only_for_validated_causal_masks(monkeypatch):
+    monkeypatch.delenv("HALO_OPT_GEMMA4_FLASH512", raising=False)
+    module = SimpleNamespace(is_causal=True, config=SimpleNamespace(model_type="gemma4_text"))
+    q = torch.zeros(1, 2, 8, 512, dtype=torch.bfloat16)
+    k = q[:, :1]
+    docs = torch.tensor([0, 0, 0, 1, 1, 2, 2, 2])
+    mask = (docs[:, None] == docs).tril()[None, None]
+    hole = mask.clone()
+    hole[..., 2, 1] = False
+    with (
+        patch.object(torch.cuda, "get_device_capability", return_value=(9, 0)),
+        patch.object(torch.Tensor, "is_cuda", True),
+        patch.object(sliding, "_HAS_TRITON", False),
+        patch.object(sliding, "flash512_attention") as run,
+        patch.object(sliding, "_matmul_global_attention") as fallback,
+    ):
+        sliding.flex_sliding_attention(module, q, k, k, mask, scaling=1.0)
+        assert run.call_args.args[3].tolist() == [0, 3, 5, 8]
+        assert run.call_args.args[4] == 1.0
+        sliding.flex_sliding_attention(module, q, k, k, None)
+        assert run.call_args.args[3] is None
+        sliding.flex_sliding_attention(module, q, k, k, hole)
+        sliding.flex_sliding_attention(module, q, k, k, None, is_causal=False)
+        sliding.flex_sliding_attention(module, q.half(), k.half(), k.half(), None)
+        with patch.dict(os.environ, HALO_OPT_GEMMA4_FLASH512="0"):
+            sliding.flex_sliding_attention(module, q, k, k, None)
+        assert run.call_count == 2 and fallback.call_count == 4
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

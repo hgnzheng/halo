@@ -5,10 +5,18 @@ dispatch within one NVLink domain has no ceiling."""
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 
 from halo.configs.parallelism_arguments import ParallelismArguments, parallelism_config_from_args
-from halo.distributed.expert_parallel.deepep.capacity import GIN_MAX_TOKENS_PER_RANK, ep_dispatch_capacity
+from halo.distributed.expert_parallel.deepep.backends import _ElasticBackend
+from halo.distributed.expert_parallel.deepep.capacity import (
+    GIN_MAX_TOKENS_PER_RANK,
+    capacity_scope,
+    ep_dispatch_capacity,
+    training_token_bound,
+)
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.distributed.pipeline_parallel.runner import resolve_microbatch_count
 from halo.model_loading.parallel.load_rules import reject_unsupported_model
@@ -322,6 +330,22 @@ def test_a_config_that_declares_no_router_width_is_still_judged():
     """The ceiling depends on tokens alone, so a config naming no hidden size or top-k is judged like any other."""
     with pytest.raises(ValueError, match="proxy-GIN ceiling"):
         _reject_unsupported_model(_config(**_CROSS_NODE, budget=2 * GIN_MAX_TOKENS_PER_RANK), _Cfg(128))
+
+
+def test_sft_bound_avoids_a_capacity_read(monkeypatch):
+    args = SimpleNamespace(max_length=768, per_device_train_batch_size=3)
+    bound = training_token_bound(args)
+    assert bound == 2304
+    for key in ("do_eval", "eval_on_start", "auto_find_batch_size", "do_predict"):
+        assert not training_token_bound(SimpleNamespace(**vars(args), **{key: True}))
+    args.max_length -= 1
+    assert not training_token_bound(args)
+    monkeypatch.setattr(capacity_scope, "fixed_tokens", bound)
+    backend = SimpleNamespace(_d=object())
+    for rows in (0, 123, bound):
+        assert _ElasticBackend._resolve_capacity(backend, rows, 4) == bound
+    with pytest.raises(RuntimeError, match="agreed SFT"):
+        _ElasticBackend._resolve_capacity(backend, bound + 1, 4)
 
 
 if __name__ == "__main__":

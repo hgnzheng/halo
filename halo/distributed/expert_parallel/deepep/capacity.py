@@ -34,6 +34,7 @@ class CapacityScope:
 
     def __init__(self):
         self.generation = 0
+        self.fixed_tokens = 0
         # Hooked forwards entered and not yet left, and whether one of them has ended inside another still open:
         # the outermost opens a scope, and so does each one that follows another inside it.
         self.open_forwards = 0
@@ -60,6 +61,16 @@ class CapacityScope:
 
 
 capacity_scope = CapacityScope()
+
+
+def training_token_bound(args):
+    """Upper bound for text-only SFT with fixed row limits and no concurrent evaluation."""
+    length = getattr(args, "max_length", None)
+    if not length or length % EP_CAPACITY_ALIGN or any(
+        getattr(args, flag, False) for flag in ("do_eval", "eval_on_start", "do_predict", "auto_find_batch_size")
+    ):
+        return 0
+    return max(0, length * args.per_device_train_batch_size)
 
 
 def ep_dispatch_capacity(tokens_per_rank: int) -> int:

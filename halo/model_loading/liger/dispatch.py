@@ -16,6 +16,8 @@ from halo.kernels.jit_cache import pin_liger_impls
 from halo.model_loading.liger.applier import LigerApplier, build_liger_appliers
 from halo.model_loading.liger.cross_entropy import patch_loss_utils_cross_entropy
 from halo.model_loading.liger.family_specs import LIGER_FAMILY_SPECS
+from halo.model_loading.liger.gemma4_decoder import patch_gemma4_decoder_opts
+from halo.model_loading.liger.gemma4_flce import patch_gemma4_multimodal_flce
 from halo.model_loading.liger.upstream_outputs import ensure_folded_output_classes
 from halo.models.attention.prefix_lm import has_prefix_lm_attention
 from halo.models.introspection.config_access import set_config_field_run_scoped, text_config
@@ -454,6 +456,18 @@ def apply_liger_kernel(
     requested = frozenset(key for key, value in (liger_kernel_config or {}).items() if value)
     _warn_remote_only_spec_on_native_config(model_type, fallback_type, model_config)
     applied_config = _run_resolved_applier(model_type, user_overrides, fallback_type, requested)
+    if model_type in ("gemma4", "gemma4_text") and applied_config is not None:
+        patch_gemma4_decoder_opts()
+    if (
+        model_type == "gemma4"
+        and applied_config is not None
+        and cp_size == 1
+        and pp_size == 1
+        and tp_size == 1
+        and user_overrides.get("fused_linear_cross_entropy") is not False
+        and not (liger_kernel_config or {}).get("cross_entropy")
+    ):
+        patch_gemma4_multimodal_flce()
     set_config_field_run_scoped(model_config, LIGER_APPLIED_CONFIG_ATTR, applied_config)
     return applied_config
 

@@ -358,6 +358,7 @@ _EMBEDDING_CORE_1GPU_ROWS = (
 )
 
 MANIFEST: dict[str, TestSpec] = {
+    "test_opt_gemma_gpu_parity.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=1200),
     "data/test_cache_isolation.py": TestSpec(nproc=2, markers=("gpu", "core", "2gpu"), timeout=600),
     "data/test_coordinated_processing.py": TestSpec(nproc=2, markers=("gpu", "core", "2gpu"), timeout=600),
     "data/test_padding_free_sft.py": TestSpec(

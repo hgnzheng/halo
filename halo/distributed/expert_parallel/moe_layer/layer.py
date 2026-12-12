@@ -329,14 +329,26 @@ class EPMoELayerBase(
 
         flat = self._rank_uniform_dispatch_input(flat, weights)
 
+        if self._use_backward_overlap(flat, weights):
+            from halo.distributed.expert_parallel.moe_layer.backward_overlap import GemmaExpertBlock
+
+            with self._perf("ep.expert_block"):
+                args = (flat, experts, weights, self.gate_up_proj, self.down_proj, self)
+                if not torch.is_grad_enabled():
+                    return GemmaExpertBlock.apply(*args, True)
+                return GemmaExpertBlock.apply(*args)
+
         with self._perf("ep.dispatch"):
             recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts = self.dispatcher.dispatch(
                 flat, experts, weights, owner=self
             )
 
+        # Only Gemma opts into the short-batch retention budget.
+        budget = getattr(self, "_gemma_output_budget", False) and flat.dtype == torch.bfloat16
+        policy = {"input_tokens": flat.shape[0]} if budget else {}
         with self._perf("ep.expert_compute"):
             output = self._compute_experts(
-                recv_x, recv_topk_idx, recv_topk_weights, input_dtype, recv_counts=recv_counts
+                recv_x, recv_topk_idx, recv_topk_weights, input_dtype, recv_counts=recv_counts, **policy
             )
 
         with self._perf("ep.combine"):
@@ -348,6 +360,9 @@ class EPMoELayerBase(
             combined = SumAcrossGroup.apply(combined.clone(), self.expert_tp_group)
 
         return combined
+
+    def _use_backward_overlap(self, flat, weights) -> bool:
+        return False
 
     def _rank_uniform_dispatch_input(self, flat: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
         """``flat`` as a grad-requiring leaf when the experts train but no dispatch operand needs grad, so every rank

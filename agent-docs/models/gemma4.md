@@ -14,9 +14,23 @@ Per-axis support: [Compatibility matrix](README.md#compatibility-matrix).
 - Norms: `Gemma4RMSNorm` (scaled and weightless) runs torch's fused `F.rms_norm`, which normalizes and multiplies the weight in fp32 and casts once, in Gemma's own order. The Liger spec takes the norm role from upstream with `rms_norm_kernel="native"` and `rms_norm_casting_mode="gemma"`.
 - Liger: every decoder layer keeps a dense `Gemma4TextMLP` beside its experts, which the EP layer never touches. Halo's delegating spec fuses it (`geglu`, probing the activation the same way) so it stays fused under EP, and takes the norms as above; upstream's `gemma4_text` applier serves the fused loss.
 
-    The fused loss is forced off for `Gemma4ForConditionalGeneration` checkpoints, whose own head runs ([Liger Kernels](../optimization/liger-kernels.md#fused-loss-under-a-multimodal-wrapper)).
+    During text SFT on Hopper, the BF16 head can compute the loss over compacted targets in vocabulary tiles. When memory permits, the head saves the rounded BF16 values before the final multiplication by the logit cap. Backward reads 32,768 classes at a time. Otherwise backward recomputes the capped logits in groups of 8,192 classes. Token scaling uses the existing chunked loss. Requests for logits still use the full head.
+
+    The optional supervised head chunks the selected rows before it computes projection statistics. Backward bounds the logit gradient by splitting the vocabulary. Each weight gradient includes all selected rows, and the hidden-state gradient accumulates in FP32 across vocabulary slices. The global token count still normalizes the loss. See [configuration](../reference/configuration-reference.md#environment-variables) for the two opt-in kernels.
 
 - Storage: `gate_up_proj [E, H, 2M]`, `down_proj [E, M, H]` (matmul convention; the HF checkpoint is `[E, 2M, H]` / `[E, H, M]`, transposed on load). Compute via Grouped GEMM.
+
+### Activation memory in full-weight SFT
+
+On a single eight-rank Gemma 26B job the trainer compares the available memory of all ranks once before training. It estimates how many decoder layers can retain their activations through backward. The last layers keep their activations so backward can free them before it recomputes earlier layers. Checkpointed layers reuse the original DeepEP dispatch and combine results when the buffers fit. If the buffers exceed the budget, all ranks checkpoint every layer and repeat both exchanges during backward. Only the new exchange supplies the handles for gradient computation. A genuine allocation failure still propagates.
+
+The fused decoder combines the dense and expert branch norms with the residual addition and layer scale. Outside the rank-wide plan, eligible layers with more than 8,192 tokens can checkpoint their forward pass if the caller has no checkpoint. An existing checkpoint takes precedence over this fallback.
+
+When a BF16 job retains every layer, the trainer first budgets up to 3 GiB for the loss and then divides the remaining allowance equally among the layers. Each layer can retain up to twice the mean number of expert assignments. The planner still leaves 2 GiB in reserve. On Hopper the weight-gradient kernel uses wider output tiles without changing the length of each reduction block.
+
+A rank that receives too many expert assignments can discard the down projection or keep just the received tokens and routing indices. Rebuilding these tensors changes no collective. The allocator limit covers PyTorch memory. CUDA libraries and communication buffers also use device memory. See [configuration](../reference/configuration-reference.md#environment-variables) for the controls.
+
+The dense branch can run on a separate CUDA stream while the router selects experts and DeepEP exchanges tokens. The decoder joins both streams before adding the branches. During backward, the down projection can start its weight gradient as soon as the activation is available. The gate and up projections compute their weight gradients during the reverse exchange. The training log reports execution counts on rank zero. Host time in dispatch includes waits for earlier work and other ranks.
 
 ### Precision flags
 
@@ -83,9 +97,9 @@ MLP spells `gate_proj`/`up_proj`/`down_proj` the same way, so those names collec
 (under EP the expert peel takes them first). `all-linear` resolves to the inner `nn.Linear` and adapts
 the tower too.
 
-Gemma 4's full-attention layers run at `global_head_dim=512`, which every FlashAttention kernel and cuDNN SDPA reject (FA2 caps at 256; FA4's SM100 kernel overflows tensor memory).
+Gemma 4's full-attention layers use 512 channels per head. The optional BF16 kernel accumulates both 256-channel products in FP32 before a single causal softmax. Backward reconstructs each probability tile from one log normalizer per query and sums gradients across the query heads that share each key and value. Packed rows qualify only when the mask gives every query the causal prefix of its own document. Sliding layers keep their windowed FlashAttention or FlexAttention path when eligible.
 
-`load_distributed_model` redirects any FlashAttention impl to SDPA for Gemma 4, then `patch_sdpa_for_wide_heads()` forces the mem-efficient SDPA kernel, the only backend handling this head dim, with manual KV repeat (`use_gqa_in_sdpa → False`). That avoids the math kernel's `[B, heads, S, S]` score matrix, which OOMs at seq 32k. Set `attn_implementation: sdpa` to skip the warning.
+`load_distributed_model` redirects any FlashAttention impl to SDPA for Gemma 4, then `patch_sdpa_for_wide_heads()` forces the mem-efficient SDPA kernel, the fallback for this head width, with manual KV repeat (`use_gqa_in_sdpa → False`). That avoids the math kernel's `[B, heads, S, S]` score matrix, which OOMs at seq 32k. Set `attn_implementation: sdpa` to skip the warning.
 
 On CUDA the model is then built with the attention implementation `sdpa_flex_sliding`, which the frozen reference and teacher loader picks too; how it works is in [Flash Attention](../optimization/flash-attention.md#sliding-window-and-wide-head-layers-on-sdpa). On Gemma 4 26B-A4B (one B300, `tests/gpu/profiling/benchmark_gemma4_attention.py`, fwd+bwd per layer, Blackwell image):
 
@@ -97,7 +111,7 @@ End to end, Gemma 4 26B-A4B full SFT at EP2 on 2× B300 without gradient checkpo
 
 The KV-repeat override is not what makes the global layers legal, since transformers 5.24 disables GQA above head_dim 256 itself. It stays because the patch pins mem-efficient as the *only* enabled backend process-wide, where native `enable_gqa` for the 256-dim sliding layers is unverified; the manual repeat is the one measured path. See [Flash Attention](../optimization/flash-attention.md#model-specific-handling).
 
-Gemma 4 never reaches a varlen kernel, so `select_data_collator` rejects `padding_free` for it. The gate is the resolved `_attn_implementation`, and only `flash_attention_2/_3/_4` qualify. `packing: true` (what the example config uses) still isolates documents through per-document `position_ids`, at the cost of a dense mask over the flattened batch (side up to `per_device_train_batch_size * max_length`) instead of `cu_seqlens` ([Collators](../data/collators.md)).
+Although individual layers can use variable-length kernels, `select_data_collator` rejects `padding_free` for it. The gate is the resolved `_attn_implementation`, and only `flash_attention_2/_3/_4` qualify. `packing: true` (what the example config uses) still isolates documents through per-document `position_ids`, at the cost of a dense mask over the flattened batch (side up to `per_device_train_batch_size * max_length`) instead of `cu_seqlens` ([Collators](../data/collators.md)).
 
 ## Tool-call rows
 

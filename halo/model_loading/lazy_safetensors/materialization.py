@@ -6,8 +6,10 @@ from __future__ import annotations
 import gc
 import logging
 import os
-from collections import defaultdict
+from collections import defaultdict, deque
 from collections.abc import Callable, Iterable
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from dataclasses import dataclass
 from enum import Enum
 from functools import partial
@@ -17,11 +19,13 @@ import torch.nn as nn
 from safetensors import safe_open
 from transformers import PreTrainedModel
 
+from halo.env import env_flag
 from halo.hardware import device_total_bytes
 from halo.log import KEY_PREVIEW_COUNT
 from halo.model_loading.checkpoint_coverage import verify_checkpoint_coverage
 from halo.model_loading.dtype import reject_fp8_tensor
 from halo.model_loading.lazy_safetensors.conversion import FanIn
+from halo.model_loading.lazy_safetensors.staging import staged_tensors
 from halo.models.introspection.param_roles import fp32_pinned_names
 
 logger = logging.getLogger(__name__)
@@ -128,13 +132,15 @@ def assign_tensor_to_model(model: nn.Module, key: str, tensor: torch.Tensor, *, 
 
 class SafetensorsWeightLoader:
     """Materializes weight plans from a checkpoint whose index is ``weight_map``. Plan-named shards open before any
-    read, so a missing one fails first; a shard reached only through a fan-in sibling opens on first use."""
+    read, so a missing one fails first. Staging also indexes any fan-in siblings by shard."""
 
     def __init__(self, model_path: str, weight_map: dict[str, str], device: str = "cpu"):
         self._model_path = model_path
         self._weight_map = weight_map
         self._device = device
         self._handles: dict = {}
+        self._slices: dict = {}
+        self._stage = torch.device(device).type == "cuda" and env_flag("HALO_SAFETENSORS_PREFETCH", True)
 
     def load_into_model(
         self,
@@ -148,13 +154,47 @@ class SafetensorsWeightLoader:
         the family pins it."""
         pinned = fp32_pinned_names(model, include_buffers=True)
         live = [plan for plan in plans if plan.action != WeightAction.IGNORE]
-        try:
+        with ExitStack() as stack:
+            stack.callback(self._handles.clear)
             for shard_file in sorted({plan.shard_file for plan in live}):
                 self._handle(shard_file)
+
+            read = self._read
+            if live and self._stage:
+                # Resolve memory-mapped slices by file, but consume them in the original order.
+                # Moving casts past larger tensors could increase the peak device allocation.
+                stack.callback(self._slices.clear)
+                requests = [(key, plan) for plan in live for key in plan.disk_keys]
+                grouped = defaultdict(dict)
+                for key, _ in requests:
+                    if key in self._weight_map:
+                        grouped[self._weight_map[key]][key] = None
+                for shard_file, keys in grouped.items():
+                    handle = self._handle(shard_file)
+                    self._slices.update((key, handle.get_slice(key)) for key in keys)
+                sources = (self._read(key, plan) for key, plan in requests)
+                staged = staged_tensors(sources, torch.device(self._device))
+                stack.callback(staged.close)
+                expected = iter(requests)
+
+                def read(key, plan):
+                    disk_key, owner = next(expected)
+                    if disk_key != key or owner is not plan:
+                        raise RuntimeError(f"Checkpoint prefetch expected {disk_key!r} but received {key!r}")
+                    return next(staged)
+
+            cpu = torch.device(self._device).type == "cpu" and not self._stage
+            pending = deque()
+            pool = None
+            workers = min(4, os.cpu_count() or 1)
+
+            def install():
+                name, value, future = pending.popleft()
+                assign_tensor_to_model(model, name, future.result() if future is not None else value)
+
             expert_sharded = 0
             for plan in live:
-                # Ops act on non-shard dims (asserted at planning), so the ranged reads stay valid.
-                tensor = materialize_weight_plan(plan, self._read)
+                tensor = materialize_weight_plan(plan, read)
                 sharded = plan.action == WeightAction.EXPERT_SHARD
                 verify_loaded_shape(
                     model,
@@ -164,23 +204,37 @@ class SafetensorsWeightLoader:
                     shard_dim=plan.shard_dim if sharded else None,
                     shard_len=plan.shard_end - plan.shard_start if sharded else None,
                 )
+                target = None
                 if tensor.is_floating_point() and isinstance(_target_tensor(model, plan.model_key), nn.Parameter):
                     reject_fp8_tensor(plan.model_key, tensor, dtype)
                     if dtype is not None:
-                        tensor = tensor.to(torch.float32 if plan.model_key in keep_fp32 else dtype)
+                        target = torch.float32 if plan.model_key in keep_fp32 else dtype
                 elif tensor.is_floating_point() and plan.model_key in pinned:
-                    tensor = tensor.to(torch.float32)
-                assign_tensor_to_model(model, plan.model_key, tensor)
+                    target = torch.float32
+
+                # A CPU load already maps same-dtype tensors without copying. Parallelize only
+                # material casts. All conversions on CUDA retain the original device arithmetic.
+                future = None
+                if target is not None and tensor.dtype != target:
+                    if cpu and tensor.nbytes >= 1 << 20:
+                        if pool is None:
+                            pool = stack.enter_context(ThreadPoolExecutor(max_workers=workers))
+                        future = pool.submit(tensor.to, target)
+                    else:
+                        tensor = tensor.to(target)
+                pending.append((plan.model_key, tensor if future is None else None, future))
+                if pool is None or len(pending) == workers:
+                    install()
                 expert_sharded += sharded
+            while pending:
+                install()
             logger.info(f"Loaded {len(live)} parameters ({expert_sharded} expert-sharded) to device={self._device}")
-        finally:
-            self._handles.clear()
 
     def _handle(self, shard_file: str):
         handle = self._handles.get(shard_file)
         if handle is None:
             handle = self._handles[shard_file] = safe_open(
-                os.path.join(self._model_path, shard_file), framework="pt", device=self._device
+                os.path.join(self._model_path, shard_file), framework="pt", device="cpu" if self._stage else self._device
             )
         return handle
 
@@ -192,7 +246,9 @@ class SafetensorsWeightLoader:
                 f"Lazy load: planned checkpoint key {disk_key!r} (for model tensor {plan.model_key!r}) "
                 f"is absent from the safetensors index at {self._model_path}."
             )
-        s = self._handle(shard_file).get_slice(disk_key)
+        s = self._slices.get(disk_key)
+        if s is None:
+            s = self._handle(shard_file).get_slice(disk_key)
         if plan.action != WeightAction.EXPERT_SHARD:
             return s[...]
 

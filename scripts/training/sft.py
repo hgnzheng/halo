@@ -431,12 +431,22 @@ def main():
         sft_config,
         model_config,
         args,
+        pretokenized_text=metadata is not None and not is_vlm and args.force_chat_template,
         vlm_run=is_vlm,
         attn_default=attn_default,
         init_from_scratch=dist_args.init_from_scratch,
         mtp_head=args.mtp_head_request,
     )
     model = policy.model
+    if (
+        not is_vlm
+        and not model_config.use_peft
+        and parallelism_config.ep_size == 8
+        and getattr(model.config, "model_type", None) == "gemma4"
+    ):
+        # The dataset decision above covers all ranks and both splits. Keep the
+        # multimodal checkpoint intact but let FSDP skip unused encoder gathers.
+        model._halo_gemma4_text_only = True
     if is_vlm:
         mark_processor_rendered_rows(policy.tokenizer)
     tokenizer = apply_max_length(sft_config, args, model, policy.tokenizer)

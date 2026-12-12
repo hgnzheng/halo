@@ -16,6 +16,7 @@ import torch
 import torch.distributed as dist
 
 from halo.distributed.expert_parallel.config import EPBufferBackend
+from halo.distributed.expert_parallel.deepep import gemma4_low_latency as latency
 from halo.distributed.expert_parallel.deepep.capacity import (
     arena_capacity,
     capacity_scope,
@@ -32,6 +33,7 @@ from halo.distributed.expert_parallel.deepep.settings import (
     DEEPEP_NUM_SMS,
     EP_CAPACITY_DEDUP,
 )
+from halo.env import env_flag, env_int
 from halo.log import warn_once
 from halo.runtime.consensus import rank_consensus
 from halo.runtime.ranks import get_local_world_size, has_process_group, is_global_main_process
@@ -309,6 +311,11 @@ class _ElasticBackend(DeepEPBackend):
     def _resolve_capacity(self, num_tokens: int, num_topk: int) -> int:
         """The arena capacity this forward needs: the first MoE layer all-reduces it, the rest reuse it."""
         d = self._d
+        # The training scope agreed a common upper bound before the first dispatch.
+        if capacity_scope.fixed_tokens:
+            if num_tokens > capacity_scope.fixed_tokens:
+                raise RuntimeError("Expert dispatch exceeds the agreed SFT token bound")
+            return capacity_scope.fixed_tokens
         gid = id(d.dispatch_group)
         cached = capacity_scope.lookup(gid, num_topk) if EP_CAPACITY_DEDUP else None
         if cached is not None:
@@ -409,6 +416,18 @@ class _ElasticBackend(DeepEPBackend):
         return t[..., : self._d.hidden_dim]
 
 
+class _ReverseDispatchEvent:
+    """Keep async combine operands live until their allocating stream has enqueued the completion wait."""
+
+    def __init__(self, event, *operands):
+        self.event = event
+        self.operands = operands
+
+    def current_stream_wait(self):
+        self.event.current_stream_wait()
+        self.operands = ()
+
+
 class _LegacyBackend(DeepEPBackend):
     """DeepEP V1 ``Buffer`` (CUDA IPC over NVLink), intranode only: a token-count-independent chunked
     pipeline with no NVLink spin barrier, built once, no hidden padding."""
@@ -458,6 +477,8 @@ class _LegacyBackend(DeepEPBackend):
                     f"(DeepEP V1 splits SMs into send/recv channel pairs)."
                 )
             buffer_cls.set_num_sms(DEEPEP_NUM_SMS)
+        elif d.ep_size == 8 and env_flag("HALO_OPT_INTRANODE_LEGACY_EP", True) and getattr(d, "legacy_sms", 0):
+            buffer_cls.set_num_sms(d.legacy_sms)
         for cfg in (buffer_cls.get_dispatch_config(d.ep_size), buffer_cls.get_combine_config(d.ep_size)):
             num_nvl_bytes = max(num_nvl_bytes, cfg.get_nvl_buffer_size_hint(hidden_bytes, d.ep_size))
         # The byte size is the whole shape: it already folds in hidden, ep_size and the SM pin.
@@ -469,7 +490,7 @@ class _LegacyBackend(DeepEPBackend):
                 f"(token-count-independent buffer)"
             )
 
-    def dispatch_forward(self, x, topk_idx, topk_weights):
+    def dispatch_forward(self, x, topk_idx, topk_weights, *, worst=0):
         n_per_rank, n_per_rdma, n_per_expert, is_in_rank, _ = self.buffer.get_dispatch_layout(
             topk_idx, self._d.num_experts
         )
@@ -481,12 +502,32 @@ class _LegacyBackend(DeepEPBackend):
             num_tokens_per_rdma_rank=n_per_rdma,
             is_token_in_rank=is_in_rank,
             num_tokens_per_expert=n_per_expert,
+            **({"expert_alignment": 128, "num_worst_tokens": worst} if isinstance(x, tuple) else {}),
         )
-        return recv_x, recv_topk_idx, recv_topk_weights, handle, tuple(recv_counts)
+        if worst:
+            # Legacy intranode handles start with the source-by-destination
+            # rank prefix matrix. The last source gives the actual row count.
+            prefix = handle[0]
+            if prefix.shape != (self._d.ep_size, self._d.ep_size) or recv_topk_idx.shape[0] != worst:
+                raise RuntimeError("Unexpected static DeepEP receive layout")
+            received = prefix[-1, self.buffer.rank]
+            torch._assert_async((received >= 0) & (received <= worst), "DeepEP receive exceeds static capacity")
+            rows = torch.arange(worst, device=recv_topk_idx.device, dtype=prefix.dtype)
+            recv_topk_idx.masked_fill_(rows[:, None] >= received, -1)
+        return recv_x, recv_topk_idx, recv_topk_weights, handle, tuple(recv_counts or ())
 
     def dispatch_backward(self, grad_recv_x, grad_recv_topk_weights, handle):
         grad_x, grad_w, _ = self.buffer.combine(grad_recv_x, handle=handle, topk_weights=grad_recv_topk_weights)
         return grad_x, grad_w
+
+    def dispatch_backward_async(self, grad_recv_x, grad_recv_weights, handle):
+        buffer = self.buffer
+        contiguous_x = grad_recv_x.contiguous()
+        ready = buffer.capture()
+        dx, dr, event = buffer.combine(
+            contiguous_x, handle=handle, topk_weights=grad_recv_weights, previous_event=ready, async_finish=True
+        )
+        return dx, dr, _ReverseDispatchEvent(event, contiguous_x, grad_recv_weights, ready)
 
     def combine_forward(self, x, topk_weights, handle):
         combined_x, _, _ = self.buffer.combine(x, handle=handle, topk_weights=topk_weights)
@@ -497,11 +538,90 @@ class _LegacyBackend(DeepEPBackend):
         return grad_x
 
 
+class _LatencyArena(_Arena):
+    def __init__(self, group, key, capacity):
+        super().__init__(group, key)
+        self.capacity = capacity
+
+    def ensure(self):
+        if self.buffer is None:
+            cls = deep_ep().Buffer
+            size = cls.get_low_latency_rdma_size_hint(self.capacity, latency.WIRE, 8, latency.EXPERTS)
+            self.buffer = cls(
+                self.group, num_rdma_bytes=size, low_latency_mode=True, num_qps_per_rank=latency.LOCAL,
+                allow_nvlink_for_low_latency_mode=True, explicitly_destroy=True,
+            )
+            logger.warning("Gemma low-latency FP8 dispatch quantizes BF16 inputs. Arena size %d bytes", size)
+
+
+class _Completed:
+    def current_stream_wait(self):
+        """The synchronous low-latency combine already ordered its output on this stream."""
+
+
+class _GemmaLatencyBackend(DeepEPBackend):
+    def __init__(self, dispatcher):
+        super().__init__(dispatcher)
+        self.capacity = env_int("HALO_OPT_GEMMA4_LL_CAPACITY", 4096)
+        if not 1 <= self.capacity <= 4096 or int(os.getenv("NVSHMEM_QP_DEPTH", "1024")) < 2 * (self.capacity + 1):
+            raise ValueError("Gemma low-latency capacity must be 1..4096 and NVSHMEM_QP_DEPTH >= 2*(capacity+1)")
+
+    def ensure(self, num_tokens, num_topk, *, deterministic):
+        # A peer over capacity must stop the group before the first send.
+        valid = not deterministic and num_topk == 8 and 0 < num_tokens <= self.capacity
+        if not rank_consensus(valid, group=self._d.dispatch_group).all_ok:
+            raise ValueError("Low-latency FP8 requires non-deterministic top-8 EP and a batch within capacity")
+        if self._arena is None:
+            self._arena = _LatencyArena.acquire(self._d.dispatch_group, self.capacity)
+            self._arena.ensure()
+
+    def dispatch_forward(self, x, topk_idx, topk_weights):
+        return latency.dispatch(self.buffer, self.capacity, x, topk_idx, topk_weights)
+
+    def combine_forward(self, x, topk_weights, handle):
+        return latency.combine(self.buffer, x, handle)
+
+    def combine_backward(self, grad_combined_x, handle):
+        dy, handle.reverse = latency.dispatch_grad(self.buffer, grad_combined_x, handle)
+        return dy
+
+    def dispatch_backward(self, grad_recv_x, grad_recv_topk_weights, handle):
+        reverse, handle.reverse = handle.reverse, None
+        if reverse is None or grad_recv_topk_weights is None:
+            raise RuntimeError("Low-latency reverse combine needs both layout and route gradients")
+        return latency.combine(self.buffer, grad_recv_x, handle, reverse=reverse, dr=grad_recv_topk_weights)
+
+    def dispatch_backward_async(self, grad_recv_x, grad_recv_weights, handle):
+        return (*self.dispatch_backward(grad_recv_x, grad_recv_weights, handle), _Completed())
+
+
+def configure_gemma_latency(dispatcher):
+    """Select the training transport before any layer has claimed a legacy arena."""
+    if isinstance(dispatcher.backend, _GemmaLatencyBackend):
+        return
+    if (
+        not isinstance(dispatcher.backend, _LegacyBackend) or dispatcher.backend.buffer is not None
+        or dispatcher.ep_size != 8 or dispatcher.spans_domains
+        or dispatcher.hidden_dim != latency.HIDDEN or dispatcher.num_experts != latency.EXPERTS
+    ):
+        raise ValueError("Gemma low-latency FP8 needs single-node legacy EP8, 128 experts and width 2816")
+    dispatcher.backend = _GemmaLatencyBackend(dispatcher)
+
+
 def build_ep_backend(dispatcher: DeepEPDispatcher, backend: str) -> DeepEPBackend:
     """A legacy one is checked against the dispatch group first, the backstop for a hand-built ``EPConfig``."""
     if backend not in get_args(EPBufferBackend):
         expected = ", ".join(repr(name) for name in sorted(get_args(EPBufferBackend)))
         raise ValueError(f"Unknown ep_buffer_backend={backend!r}; expected one of {expected}.")
+    if (
+        backend == "auto"
+        and env_flag("HALO_OPT_INTRANODE_LEGACY_EP", True)
+        and torch.cuda.is_available()
+        and not dispatcher.spans_domains
+        and dispatcher.ep_size == 8
+        and get_local_world_size() >= 8
+    ):
+        return _LegacyBackend(dispatcher)
     if backend != "legacy":
         return _ElasticBackend(dispatcher)
     reject_legacy_backend_topology(

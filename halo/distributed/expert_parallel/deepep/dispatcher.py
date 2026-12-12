@@ -6,6 +6,7 @@ import contextlib
 import logging
 import sys
 import weakref
+from time import perf_counter_ns
 
 import torch
 import torch.nn as nn
@@ -19,8 +20,11 @@ from halo.distributed.expert_parallel.deepep.backends import (
     free_all_ep_buffers,
 )
 from halo.distributed.expert_parallel.deepep.capacity import capacity_scope
+from halo.distributed.expert_parallel.deepep.collective_ep import CollectiveEP
 from halo.models.gradient_checkpointing import active_recompute_scope, in_backward_pass
 from halo.runtime.collectives import barrier
+from halo.runtime.consensus import rank_max
+from halo.runtime.device_caps import device_caps
 from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
@@ -72,7 +76,8 @@ class DeepEPDispatchFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x: torch.Tensor, topk_idx: torch.Tensor, topk_weights: torch.Tensor, dispatcher):
         x = x.contiguous()
-        topk_idx = topk_idx.contiguous().to(deep_ep().topk_idx_t)
+        index_type = torch.long if isinstance(dispatcher.backend, CollectiveEP) else deep_ep().topk_idx_t
+        topk_idx = topk_idx.contiguous().to(index_type)
         # DeepEP asserts contiguous float32 top-k weights.
         topk_weights = topk_weights.to(dtype=torch.float32).contiguous()
         recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts = dispatcher.backend.dispatch_forward(
@@ -164,10 +169,23 @@ class DeepEPDispatcher:
         self._live = False
         self.backend: DeepEPBackend | None = None
 
+        self.hopper_ep = False
         if self._noop:
             if is_global_main_process():
                 logger.info(f"DeepEPDispatcher (noop): all experts local, ep_size={self.ep_size}")
             return
+        caps = device_caps()
+        if caps.portable and not self.spans_domains:
+            # A single peer veto changes transport for the whole dispatch group.
+            native = caps.native_ep and deep_ep_available()
+            veto, neg_sms, other = rank_max(
+                [int(not native), -caps.legacy_sms(num_experts), int(not caps.hopper)], self.dispatch_group
+            )
+            self.hopper_ep = not (veto or other)
+            self.legacy_sms = -neg_sms
+            if veto:
+                self.backend = CollectiveEP(self)
+                return
         if not deep_ep_available():
             raise ImportError(
                 "DeepEP is required for Expert Parallelism but is not installed. "
@@ -178,8 +196,8 @@ class DeepEPDispatcher:
     def dispatch(self, x: torch.Tensor, topk_idx: torch.Tensor, topk_weights: torch.Tensor, *, owner: nn.Module):
         """Dispatch tokens to their experts' ranks →
         ``(recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts)``; the identity in no-op mode. In a recompute
-        scope the original pass caches its results under ``owner`` and the recompute replays them, since a second
-        DeepEP dispatch invalidates the original backward's handle and corrupts every gradient."""
+        scope with replay, cache results under ``owner`` and reuse the original backward handle. A reentrant
+        checkpoint without replay keeps no handle from the first pass and rebuilds it during recomputation."""
         if self._noop:
             return x, topk_idx, topk_weights, None, None
         scope = active_recompute_scope()
@@ -190,8 +208,8 @@ class DeepEPDispatcher:
                 f"(TRL's disable_gradient_checkpointing context manager re-installs a bare "
                 f"checkpoint on exit). A second DeepEP dispatch here corrupts every gradient."
             )
-        slot = scope.slot(owner, "dispatch") if scope is not None else None
-        if scope is not None and scope.is_recompute:
+        slot = scope.slot(owner, "dispatch") if scope is not None and scope.replay_ep else None
+        if slot is not None and scope.is_recompute:
             replayed = ReplayDispatchFunction.apply(
                 x,
                 topk_idx,
@@ -204,9 +222,16 @@ class DeepEPDispatcher:
             )
             return (*replayed, slot["recv_counts"])
         self._ensure_buffer(x.shape[0], topk_idx.shape[1])
+        counts = getattr(owner, "_gemma_counts", None)
+        if counts is not None:
+            start = perf_counter_ns()
         recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts = DeepEPDispatchFunction.apply(
             x, topk_idx, topk_weights, self
         )
+        if counts is not None:
+            # Inclusive host time also covers waiting for upstream kernels and peers.
+            counts["dispatch_host_ns"] += perf_counter_ns() - start
+            counts["dynamic_dispatch"] += 1
         if slot is not None:
             # Detached aliases, not clones: DeepEP's copy epilogue lands every result in an allocator-owned
             # tensor (never a view of the shared arena) and nothing downstream writes into them in place.
@@ -218,6 +243,31 @@ class DeepEPDispatcher:
                 recv_counts=recv_counts,
             )
         return recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts
+
+    def dispatch_fp8(self, x, topk_idx, topk_weights, *, owner, static):
+        """Collective on the packed Gemma path. The expert block owns both reverse collectives."""
+        from halo.kernels.lowp.gemma4_expert_fp8 import dispatch_operand  # noqa: PLC0415 - optional FP8 dependency
+
+        scope = active_recompute_scope()
+        if scope is None and in_backward_pass():
+            raise RuntimeError("Gemma FP8 dispatch inside backward requires a checkpoint replay scope")
+        slot = scope.slot(owner, "dispatch_fp8") if scope is not None and scope.replay_ep else None
+        if slot is not None and scope.is_recompute:
+            return slot["received"]
+        if self.ep_size != 8 or self.num_experts != 128 or self.spans_domains or topk_idx.shape[1] != 8:
+            raise ValueError("FP8 dispatch requires single-node Gemma EP8 with 128 experts and top-8 routing")
+        self._ensure_buffer(x.shape[0], topk_idx.shape[1])
+        # The agreed upper bound also covers shorter and uneven final batches.
+        bound = getattr(owner, "_gemma_static_tokens", 0) if static else 0
+        if static and x.size(0) > bound:
+            raise ValueError("Gemma input exceeds the configured static dispatch bound")
+        result = self.backend.dispatch_forward(
+            dispatch_operand(x), topk_idx.to(deep_ep().topk_idx_t).contiguous(),
+            topk_weights.float().contiguous(), worst=bound * self.ep_size,
+        )
+        if slot is not None:
+            slot["received"] = result
+        return result
 
     def _ensure_buffer(self, num_tokens: int, num_topk: int) -> None:
         """COLLECTIVE over the EP group."""
@@ -235,7 +285,7 @@ class DeepEPDispatcher:
         if self._noop:
             return x
         scope = active_recompute_scope()
-        if scope is None:
+        if scope is None or not scope.replay_ep:
             return DeepEPCombineFunction.apply(x, topk_weights, handle, self)
         slot = scope.slot(owner, "combine")
         if scope.is_recompute:

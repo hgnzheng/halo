@@ -56,7 +56,17 @@ def _histogram_kernel(
 
 @triton.jit(do_not_specialize=["n_blocks", "n_valid"])
 def _scan_kernel(
-    hist_ptr, offs_ptr, shift_ptr, ok_ptr, n_blocks, n_local, n_valid, E_PAD: tl.constexpr, CHUNK: tl.constexpr
+    hist_ptr,
+    offs_ptr,
+    shift_ptr,
+    ok_ptr,
+    n_blocks,
+    n_local,
+    n_valid,
+    E_PAD: tl.constexpr,
+    CHUNK: tl.constexpr,
+    ALIGN: tl.constexpr = 1,
+    STATIC: tl.constexpr = False,
 ):
     # offs[e] = the end of expert e's group, its slots and every lower expert's summed over the blocks.
     # shift[b, e] = where block b's first expert-e slot lands, minus that slot's position in the block's sorted order.
@@ -67,9 +77,10 @@ def _scan_kernel(
         b = b0 + tl.arange(0, CHUNK)
         h = tl.load(hist_ptr + b[:, None] * E_PAD + e[None, :], mask=(b < n_blocks)[:, None], other=0)
         totals += tl.sum(h, axis=0)
-    end = tl.cumsum(totals, axis=0)
+    sizes = tl.cdiv(totals, ALIGN) * ALIGN
+    end = tl.cumsum(sizes, axis=0)
     tl.store(offs_ptr + e, end, mask=e < n_local)
-    running = end - totals
+    running = end - sizes
     for b0 in range(0, n_blocks, CHUNK):
         b = b0 + tl.arange(0, CHUNK)
         tile = b[:, None] * E_PAD + e[None, :]
@@ -79,7 +90,9 @@ def _scan_kernel(
         first_in_block = tl.cumsum(h, axis=1) - h
         tl.store(shift_ptr + tile, block_start - first_in_block, mask=in_range)
         running += tl.sum(h, axis=0)
-    tl.store(ok_ptr, (tl.sum(totals, axis=0) == n_valid).to(tl.int32))
+    total = tl.sum(sizes, axis=0)
+    ok = total <= n_valid if STATIC else total == n_valid
+    tl.store(ok_ptr, ok.to(tl.int32))
 
 
 @triton.jit(do_not_specialize=["n_rows", "n_valid"])
@@ -100,29 +113,109 @@ def _place_kernel(
     ROWS: tl.constexpr,
     E_PAD: tl.constexpr,
     LANE_BITS: tl.constexpr,
+    STORE_SLOT: tl.constexpr = False,
 ):
     lane, slot, exists, expert, local = _block_slots(experts_ptr, n_rows, n_local, TOP_K, K_PAD, ROWS)
     pid = tl.program_id(0).to(tl.int64)
-    # The block's slots by expert, in slot order within one: (expert, lane) packed in one int64 and sorted, the
-    # non-local slots keyed past every expert. A sorted lane's position is its index ``lane``.
-    key = tl.where(local, expert, n_local).to(tl.int64)
-    packed = tl.sort((key << LANE_BITS) | lane.to(tl.int64))
-    s_key = packed >> LANE_BITS
-    s_lane = packed - (s_key << LANE_BITS)
+    if STORE_SLOT and TOP_K == 8 and E_PAD == 16:
+        # Within a token, ascending (expert, original slot) is also ascending
+        # destination. Carry that rank through the block sort to emit the
+        # inverse map directly. Invalid slots follow the real ones.
+        key = tl.where(local, expert, n_local).to(tl.int32)
+        pairs = tl.reshape((key << 3) | (lane & 7), ROWS, 8)
+        ranked = tl.reshape(tl.sort(pairs, dim=1), ROWS * 8)
+        # 5 expert bits, LANE_BITS for the ranked lane, 3 for the original slot.
+        packed = tl.sort(((ranked >> 3) << (LANE_BITS + 3)) | (lane << 3) | (ranked & 7))
+        s_key = packed >> (LANE_BITS + 3)
+        rank = (packed >> 3) & ((1 << LANE_BITS) - 1)
+        s_lane = (rank & -8) | (packed & 7)
+    else:
+        key = tl.where(local, expert, n_local).to(tl.int64)
+        packed = tl.sort((key << LANE_BITS) | lane.to(tl.int64))
+        s_key = packed >> LANE_BITS
+        s_lane = packed - (s_key << LANE_BITS)
     s_local = s_key < n_local
     shift = tl.load(shift_ptr + pid * E_PAD + s_key, mask=s_local, other=0).to(tl.int64)
     s_dest = tl.where(s_local, shift + lane, n_valid)
     s_row = pid * ROWS + s_lane // K_PAD
     s_slot = s_row * TOP_K + s_lane % K_PAD
-    tl.store(sorted_token_ptr + s_dest, s_row, mask=s_local)
+    tl.store(sorted_token_ptr + s_dest, s_slot if STORE_SLOT else s_row, mask=s_local)
     tl.store(sorted_weight_ptr + s_dest, tl.load(weights_ptr + s_slot, mask=s_local), mask=s_local)
     tl.store(sorted_expert_ptr + s_dest, s_key, mask=s_local)
-    # Back in slot order by a sort on the lane (every lane distinct), then each row's sorted positions ascending, its
-    # non-local slots last as the sentinel n_valid.
-    dest = tl.sort((s_lane << 32) | s_dest) - (lane.to(tl.int64) << 32)
-    tl.store(dest_ptr + slot, dest.to(tl.int32), mask=exists)
-    row_dest = tl.sort(tl.reshape(dest, ROWS, K_PAD), dim=1)
-    tl.store(inv_map_ptr + tl.reshape(slot, ROWS, K_PAD), row_dest, mask=tl.reshape(exists, ROWS, K_PAD))
+    if STORE_SLOT and TOP_K == 8 and E_PAD == 16:
+        tl.store(inv_map_ptr + pid * ROWS * 8 + rank, s_dest, mask=s_row < n_rows)
+    else:
+        # Back in slot order by a sort on the lane (every lane distinct), then each row's sorted positions ascending, its
+        # non-local slots last as the sentinel n_valid.
+        dest = tl.sort((s_lane << 32) | s_dest) - (lane.to(tl.int64) << 32)
+        if not STORE_SLOT:
+            tl.store(dest_ptr + slot, dest.to(tl.int32), mask=exists)
+        row_dest = tl.sort(tl.reshape(dest, ROWS, K_PAD), dim=1)
+        tl.store(inv_map_ptr + tl.reshape(slot, ROWS, K_PAD), row_dest, mask=tl.reshape(exists, ROWS, K_PAD))
+
+
+def route_slots(experts, weights, num_local_experts, counts, *, alignment=1, capacity=None, packed=False):
+    """Return sorted token rows or packed source slots, weights, experts, ends and both inverse maps."""
+    n_rows, top_k = experts.shape
+    device = experts.device
+    k_pad = triton.next_power_of_2(top_k)
+    rows = _BLOCK_SLOTS // k_pad
+    e_pad = triton.next_power_of_2(num_local_experts)
+    n_blocks = triton.cdiv(n_rows, rows)
+    n_valid = n_rows * top_k if counts is None else sum(counts)
+    if capacity is not None:
+        n_valid = capacity
+    experts, weights = experts.contiguous(), weights.contiguous()
+    hist = torch.empty((n_blocks, e_pad), dtype=torch.int32, device=device)
+    shift = torch.empty_like(hist)
+    offs = torch.empty(num_local_experts, dtype=torch.int32, device=device)
+    ok = torch.empty(1, dtype=torch.int32, device=device)
+    packed = packed or alignment > 1
+    dest = torch.empty(0 if packed else n_rows * top_k, dtype=torch.int32, device=device)
+    if alignment > 1:
+        # Keep the source slot so the fused backward can scatter router gradients directly.
+        sorted_token_idx = torch.full((n_valid,), -1, dtype=torch.long, device=device)
+        sorted_weights = torch.zeros(n_valid, dtype=torch.bfloat16, device=device)
+        sorted_expert_ids = torch.full((n_valid,), -1, dtype=torch.int32, device=device)
+    else:
+        sorted_token_idx = torch.empty(n_valid, dtype=torch.long, device=device)
+        sorted_weights = torch.empty(n_valid, dtype=torch.bfloat16 if packed else weights.dtype, device=device)
+        sorted_expert_ids = torch.empty(n_valid, dtype=torch.int32 if packed else experts.dtype, device=device)
+    inv_map = torch.empty((n_rows, top_k), dtype=torch.long, device=device)
+    block = {"TOP_K": top_k, "K_PAD": k_pad, "ROWS": rows, "E_PAD": e_pad}
+    _histogram_kernel[(n_blocks,)](experts, hist, n_rows, num_local_experts, **block)
+    _scan_kernel[(1,)](
+        hist,
+        offs,
+        shift,
+        ok,
+        n_blocks,
+        num_local_experts,
+        n_valid,
+        E_PAD=e_pad,
+        CHUNK=max(1, _SCAN_TILE // e_pad),
+        ALIGN=alignment,
+        STATIC=capacity is not None,
+    )
+    # Before the placement, as a wrong total would write past the outputs the counts sized or leave them short.
+    torch._assert_async(ok, NONLOCAL_EXPERT_ID_MESSAGE if counts is None else RECEIVE_COUNTS_DISAGREE)
+    _place_kernel[(n_blocks,)](
+        experts,
+        weights,
+        shift,
+        dest,
+        sorted_token_idx,
+        sorted_weights,
+        sorted_expert_ids,
+        inv_map,
+        n_rows,
+        num_local_experts,
+        n_valid,
+        LANE_BITS=_LANE_BITS,
+        STORE_SLOT=packed,
+        **block,
+    )
+    return sorted_token_idx, sorted_weights, sorted_expert_ids, offs, inv_map, dest
 
 
 class _CountingSort(torch.autograd.Function):
@@ -132,44 +225,8 @@ class _CountingSort(torch.autograd.Function):
     def forward(
         ctx, weights: torch.Tensor, experts: torch.Tensor, num_local_experts: int, counts: tuple[int, ...] | None
     ):
-        n_rows, top_k = experts.shape
-        device = experts.device
-        k_pad = triton.next_power_of_2(top_k)
-        rows = _BLOCK_SLOTS // k_pad
-        e_pad = triton.next_power_of_2(num_local_experts)
-        n_blocks = triton.cdiv(n_rows, rows)
-        n_valid = n_rows * top_k if counts is None else sum(counts)
-        experts, weights = experts.contiguous(), weights.contiguous()
-        hist = torch.empty((n_blocks, e_pad), dtype=torch.int32, device=device)
-        shift = torch.empty_like(hist)
-        offs = torch.empty(num_local_experts, dtype=torch.int32, device=device)
-        ok = torch.empty(1, dtype=torch.int32, device=device)
-        dest = torch.empty(n_rows * top_k, dtype=torch.int32, device=device)
-        sorted_token_idx = torch.empty(n_valid, dtype=torch.long, device=device)
-        sorted_weights = torch.empty(n_valid, dtype=weights.dtype, device=device)
-        sorted_expert_ids = torch.empty(n_valid, dtype=experts.dtype, device=device)
-        inv_map = torch.empty((n_rows, top_k), dtype=torch.long, device=device)
-        block = {"TOP_K": top_k, "K_PAD": k_pad, "ROWS": rows, "E_PAD": e_pad}
-        _histogram_kernel[(n_blocks,)](experts, hist, n_rows, num_local_experts, **block)
-        _scan_kernel[(1,)](
-            hist, offs, shift, ok, n_blocks, num_local_experts, n_valid, E_PAD=e_pad, CHUNK=max(1, _SCAN_TILE // e_pad)
-        )
-        # Before the placement, as a wrong total would write past the outputs the counts sized or leave them short.
-        torch._assert_async(ok, NONLOCAL_EXPERT_ID_MESSAGE if counts is None else RECEIVE_COUNTS_DISAGREE)
-        _place_kernel[(n_blocks,)](
-            experts,
-            weights,
-            shift,
-            dest,
-            sorted_token_idx,
-            sorted_weights,
-            sorted_expert_ids,
-            inv_map,
-            n_rows,
-            num_local_experts,
-            n_valid,
-            LANE_BITS=_LANE_BITS,
-            **block,
+        sorted_token_idx, sorted_weights, sorted_expert_ids, offs, inv_map, dest = route_slots(
+            experts, weights, num_local_experts, counts
         )
         ctx.save_for_backward(dest)
         ctx.weights_shape = weights.shape

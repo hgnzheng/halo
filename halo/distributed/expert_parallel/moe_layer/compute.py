@@ -11,11 +11,18 @@ from transformers.activations import ACT2FN
 
 from halo.distributed.expert_parallel.config import EPConfig
 from halo.kernels.expert_gemm import expert_gemm
-from halo.kernels.fused_glu import GluCombine, fused_glu_enabled, resolve_fused_glu_mul
+from halo.kernels.fused_glu import GluCombine, _glu_backward, fused_glu_enabled, resolve_fused_glu_mul
+from halo.kernels.gemma4_perf import ledger
 from halo.kernels.grouped_mm import GROUPED_MM_SMALL_TILE_DIM
 from halo.kernels.lowp.deepgemm import warm_fp8_wgrad
 from halo.kernels.lowp.frozen_bank import FrozenExpertBank
 from halo.kernels.lowp.spec import LowpSpec
+from halo.kernels.moe_fused_tail import (
+    expert_output_admission,
+    fused_moe_tail_enabled,
+    fused_packed_glu_down,
+    fused_packed_glu_down_unpermute,
+)
 from halo.kernels.moe_permute import MoEGatherPermute, MoEWeightedUnpermute, warm_permute_kernels
 from halo.kernels.moe_route_sort import RECEIVE_COUNTS_DISAGREE, sort_routing_by_expert, warm_route_sort_kernels
 from halo.models.moe.expert_layout import ExpertLayoutKind
@@ -175,6 +182,13 @@ class EPExpertComputeMixin:
                 if dispatched:
                     gate_up = torch.zeros((_WARMUP_TOKENS, width), device=device, dtype=dtype, requires_grad=True)
                     torch.autograd.grad(self._warm_expert_activation(gate_up).sum(), gate_up)
+                    if getattr(self, "_gemma_output_budget", False) and self._use_backward_overlap(gate_up, gate_up):
+                        # Compile the extra GLU backward variant before DeepEP's first dispatch.
+                        gate, up = gate_up.chunk(2, dim=-1)
+                        act = gate_up.new_zeros((_WARMUP_TOKENS, width // 2))
+                        grad = torch.empty_like(gate_up)
+                        _glu_backward(gate, up, act, *grad.chunk(2, dim=-1), self._fused_glu_mul,
+                                      act=torch.empty_like(act))
             if dispatched:
                 with torch.no_grad():
                     self._warm_expert_activation(torch.zeros((_WARMUP_TOKENS, width), device=device, dtype=dtype))
@@ -226,12 +240,30 @@ class EPExpertComputeMixin:
         output_dtype: torch.dtype,
         *,
         recv_counts: tuple[int, ...] | None,
+        input_tokens: int | None = None,
     ) -> torch.Tensor:
         """Grouped GEMM when enabled and non-empty, else the per-expert loop. ``experts``/``weights`` are
         ``[T, top_k]`` local ids and gate weights; ``recv_counts`` counts per local expert, None at ``ep_size`` 1."""
         if self._use_grouped_mm and tokens.shape[0] > 0:
-            return self._compute_experts_grouped(tokens, experts, weights, output_dtype, recv_counts=recv_counts)
+            return self._compute_experts_grouped(
+                tokens, experts, weights, output_dtype, recv_counts=recv_counts, input_tokens=input_tokens
+            )
         return self._compute_experts_loop(tokens, experts, weights, output_dtype, recv_counts=recv_counts)
+
+    def _can_use_fused_packed_moe_tail(self, tokens: torch.Tensor) -> bool:
+        """Whether this layer runs standard BF16/FP16 packed-GLU grouped GEMM without biases, LoRA, or lowp."""
+        return (
+            fused_moe_tail_enabled()
+            and fused_glu_enabled()
+            and tokens.is_cuda
+            and self._stores_fused_glu
+            and isinstance(self._fused_glu_mul, GluCombine)
+            and (self._lowp is None or not self._lowp.enabled)
+            and not (self._expert_adapters_enabled and self._expert_lora_attrs)
+            and type(self)._grouped_expert_ffn is EPExpertComputeMixin._grouped_expert_ffn
+            and type(self)._glu_ffn is EPExpertComputeMixin._glu_ffn
+            and type(self)._expert_base_proj is EPExpertComputeMixin._expert_base_proj
+        )
 
     def _compute_experts_grouped(
         self,
@@ -241,6 +273,7 @@ class EPExpertComputeMixin:
         output_dtype: torch.dtype,
         *,
         recv_counts: tuple[int, ...] | None,
+        input_tokens: int | None = None,
     ) -> torch.Tensor:
         """Sort -> :meth:`_grouped_expert_ffn` under autocast -> weighted unpermute. ``F.grouped_mm`` does not autocast,
         so the FFN casts its weights to ``output_dtype``."""
@@ -248,12 +281,34 @@ class EPExpertComputeMixin:
             self._sort_tokens_for_grouped_mm(tokens, experts, weights, recv_counts=recv_counts)
         )
 
+        recompute, lease = False, None
+        if self._can_use_fused_packed_moe_tail(sorted_tokens) and sorted_weights.requires_grad:
+            recompute, lease = expert_output_admission(sorted_tokens.numel(), sorted_tokens.element_size(), input_tokens)
+        if ledger is not None:
+            ledger.experts.append(dict(received_rows=tokens.shape[0], assignments=sorted_tokens.shape[0],
+                                       recompute=recompute, overlap=False))
         with torch.amp.autocast("cuda", dtype=output_dtype):
-            expert_out = self._grouped_expert_ffn(sorted_tokens, offs, sorted_expert_ids, output_dtype)
+            if recompute or lease is not None:
+                gate_up = self._expert_base_proj(sorted_tokens, "gate_up_proj", offs, output_dtype)
+                down_w = self.down_proj.to(output_dtype)
+                combine = self._fused_glu_mul
+                assert isinstance(combine, GluCombine)
+                if recompute:
+                    return fused_packed_glu_down_unpermute(
+                        gate_up, down_w, sorted_weights.to(output_dtype), sorted_token_idx, inv_map, offs, combine
+                    )
+                # The lease covers the retained expert output. Regenerate the narrower
+                # GLU activation as in the incumbent recompute path so it costs no extra retention.
+                expert_out = fused_packed_glu_down(gate_up, down_w, offs, combine)
+            else:
+                expert_out = self._grouped_expert_ffn(sorted_tokens, offs, sorted_expert_ids, output_dtype)
 
-        return MoEWeightedUnpermute.apply(
+        output = MoEWeightedUnpermute.apply(
             expert_out.to(output_dtype).contiguous(), sorted_weights.to(output_dtype), sorted_token_idx, inv_map
         )
+        if lease is not None:
+            output.grad_fn._expert_output_lease = lease
+        return output
 
     def _grouped_expert_ffn(
         self,

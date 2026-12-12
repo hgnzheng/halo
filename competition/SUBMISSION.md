@@ -5,8 +5,8 @@ update this file in the same commit as the manifest, and state no number here th
 
 ## Track
 
-- Track: <!-- for example opt-gemma or ft-gpt-oss -->
-- Model: <!-- its Hub ID, for example openai/gpt-oss-20b: the same value as extra.model in submission.yaml -->
+- Track: opt-gemma
+- Model: google/gemma-4-26B-A4B-it
 - Category (optimization tracks): <!-- data-processing | tokenization | sft-step-time | async-rl | weight-sync | other -->
 - Reference row (optimization tracks): <!-- the row ID, the same value as extra.reference_row in submission.yaml -->
 - Best-use tracks: <!-- modal, baseten, nebius, openrouter, firecrawl, lovable, white-circle, or none -->
@@ -15,7 +15,9 @@ update this file in the same commit as the manifest, and state no number here th
 
 ## What changed and why
 
-<!-- Three to six sentences: what you changed, where in Halo, and why it is better. -->
+Text training shards the unused vision modules separately. The BF16 router preserves the original normalization and scaling order before expert selection. The decoder combines normalization with residual addition and reuses communication results when it recomputes activations. The loss processes the vocabulary in tiles and preserves the logit cap.
+
+For supported local text inputs, the native batch encoder reads Arrow strings and preserves document order. Packing keeps the reference document boundaries and tie order.
 
 ## Result
 
@@ -32,7 +34,7 @@ count, model, sequence length, batch size, seed, repeats. Then one line per meas
 
 ## What it builds on
 
-<!-- Anyone else's published work you reused, with links, or "nothing". The same entries as builds_on. -->
+The native batch encoder comes from [gigatoken](https://pypi.org/project/gigatoken/) (MIT).
 
 ## Limits
 

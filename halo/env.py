@@ -181,3 +181,9 @@ def is_accelerate_fsdp_launch() -> bool:
 def is_accelerate_launch() -> bool:
     """``accelerate launch`` sets ``ACCELERATE_MIXED_PRECISION`` for every config; torchrun never does."""
     return env_str("ACCELERATE_MIXED_PRECISION") is not None or is_accelerate_fsdp_launch()
+
+
+def cuda_nvrtc_enabled() -> bool:
+    """Auto permits compilation. Startup still checks device support and arithmetic."""
+    key = "HALO_CUDA_NVRTC"
+    return env_str(key, "auto").strip().lower() == "auto" or env_flag(key, True)

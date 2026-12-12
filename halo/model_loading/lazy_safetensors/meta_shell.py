@@ -127,6 +127,45 @@ def config_only_parameter_bytes(
     return sum(p.numel() * p.element_size() for p in shell.parameters())
 
 
+def _rotary_buffers(model: nn.Module, stranded: list[tuple[str, str]]) -> dict[tuple[str, str], torch.Tensor]:
+    """Restore rotary leaves and scalar embedding scales. Unknown constructors keep the full meta-shell path."""
+    leaves = {}
+    buffers = {}
+    for name, attr in stranded:
+        owner = model.get_submodule(name)
+        cls = type(owner)
+        if not cls.__module__.startswith("transformers.models."):
+            return {}
+        target = owner._buffers[attr]
+        if (
+            attr == "embed_scale"
+            and isinstance(owner, nn.Embedding)
+            and isinstance(getattr(owner, "scalar_embed_scale", None), (int, float))
+            and target.ndim == 0
+        ):
+            buffers[name, attr] = torch.tensor(owner.scalar_embed_scale, dtype=target.dtype, device="cpu")
+            continue
+        if (
+            not (attr == "inv_freq" or attr.endswith("_inv_freq"))
+            or not cls.__name__.endswith("RotaryEmbedding")
+            or getattr(owner, "config", None) is None
+            or any(True for _ in owner.parameters())
+            or any(True for _ in owner.children())
+        ):
+            return {}
+        if name not in leaves:
+            try:
+                with torch.device("cpu"):
+                    leaves[name] = cls(config=owner.config)
+            except (TypeError, AttributeError, ValueError):
+                return {}
+        source = leaves[name]._buffers.get(attr)
+        if source is None or source.is_meta or source.shape != target.shape or source.dtype != target.dtype:
+            return {}
+        buffers[name, attr] = source
+    return buffers
+
+
 def _materialize_nonpersistent_buffers_from_config_twin(
     model: nn.Module, model_class, config, dtype, trust_remote_code: bool, **model_kwargs
 ) -> None:
@@ -139,6 +178,12 @@ def _materialize_nonpersistent_buffers_from_config_twin(
         if buf is not None and buf.is_meta and attr in module._non_persistent_buffers_set
     ]
     if not stranded:
+        return
+    rotary = _rotary_buffers(model, stranded)
+    if rotary:
+        for (name, attr), source in rotary.items():
+            model.get_submodule(name)._buffers[attr] = source.detach().clone()
+        logger.info("Materialized %d rotary and embedding buffers from their modules", len(rotary))
         return
     twin = _instantiate_from_config_on_meta(model_class, config, dtype, trust_remote_code, **model_kwargs)
     grafted = 0

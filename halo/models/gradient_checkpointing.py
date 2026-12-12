@@ -34,9 +34,10 @@ class RecomputeScope:
     slots, the recompute re-reads them positionally. Keyed by checkpoint frame, as a 1F1B pipeline schedule keeps
     several microbatches in flight and the non-reentrant checkpoint runs both passes with grad enabled."""
 
-    __slots__ = ("_slots", "_cursors", "_pass", "grad_enabled")
+    __slots__ = ("_slots", "_cursors", "_pass", "grad_enabled", "replay_ep")
 
-    def __init__(self):
+    def __init__(self, *, replay_ep: bool = True):
+        self.replay_ep = replay_ep
         self._slots: dict[tuple[int, str], list[dict]] = {}
         self._cursors: dict[tuple[int, str], int] = {}
         self._pass = 0
@@ -103,17 +104,21 @@ def counts_toward_expert_load() -> bool:
     return torch.is_grad_enabled()
 
 
-def scoped_checkpoint_func(inner: Callable) -> Callable:
+def scoped_checkpoint_func(inner: Callable, *, replay_ep: bool = True) -> Callable:
     """Wrapping the installed function keeps the checkpoint kwargs the model resolved, ``use_reentrant`` above all."""
     if getattr(inner, "_ep_scoped", False):
         return inner
 
     @functools.wraps(inner)
     def scoped(function: Callable, *args, **kwargs):
-        scope = RecomputeScope()
+        scope = RecomputeScope(replay_ep=replay_ep)
 
         def in_scope(*call_args, **call_kwargs):
+            # Only a reentrant checkpoint discards the first autograd graph. A
+            # second dispatch would invalidate a non-reentrant backward handle.
             with scope:
+                if not replay_ep and not scope.is_recompute and torch.is_grad_enabled():
+                    raise RuntimeError("Uncached expert exchange requires a reentrant checkpoint")
                 return function(*call_args, **call_kwargs)
 
         return inner(in_scope, *args, **kwargs)

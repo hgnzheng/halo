@@ -11,6 +11,7 @@ from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch.nn.attention.flex_attention import flex_attention
 from transformers import Gemma4ForCausalLM, Gemma4TextConfig, Step3p7Config, Step3p7ForConditionalGeneration
 
+from halo.env import env_flag
 from halo.models.attention import sdpa_flex_sliding
 from halo.models.attention.backend_setup import patch_sdpa_for_wide_heads
 from halo.models.attention.sdpa_flex_sliding import register_flex_sliding_attention, warm_flex_sliding_kernels
@@ -75,7 +76,10 @@ def test_step3p7_matches_sdpa(batch: dict, flex_calls: int):
     candidate = _step3p7(name).float()
     candidate.load_state_dict(reference.state_dict())
     calls = []
-    with patch.object(sdpa_flex_sliding, "_compiled_flex", _counting(flex_attention, calls)):
+    with (
+        patch.object(sdpa_flex_sliding, "_compiled_flex", _counting(flex_attention, calls)),
+        patch.object(sdpa_flex_sliding, "_compiled_flex_batched", _counting(flex_attention, calls)),
+    ):
         loss, grads = _loss_and_grads(candidate, batch)
     ref_loss, ref_grads = _loss_and_grads(reference, batch)
     assert len(calls) == flex_calls, f"{len(calls)} FlexAttention calls, want {flex_calls}"
@@ -164,8 +168,7 @@ def test_documents_are_isolated_bitwise():
 
 
 def test_one_warmup_serves_a_step3p7_run():
-    """The warm-up compiles a training and a forward-only graph per call the model's layers make; after it nothing
-    compiles."""
+    """Training and forward-only graphs for each supported batch shape family compile during warm-up."""
     name = register_flex_sliding_attention()
     torch.manual_seed(0)
     model = _step3p7(name).to(torch.bfloat16)
@@ -186,7 +189,8 @@ def test_one_warmup_serves_a_step3p7_run():
                 model(**batch, use_cache=False)
     assert flex, "premise: the run took FlexAttention"
     graphs = counters["stats"]["unique_graphs"]
-    assert graphs == 2 * len(calls), f"{graphs} compiled graphs; the warm-up compiles two per call"
+    graphs_per_signature = 4 if env_flag("HALO_OPT_BATCHED_SLIDING_FLEX", True) else 2
+    assert graphs == graphs_per_signature * len(calls), f"{graphs} compiled graphs for {len(calls)} signatures"
 
 
 def test_an_unwarmed_head_count_compiles_nothing():
@@ -296,7 +300,10 @@ def test_a_warmed_gemma4_past_the_budget_runs_without_compiling():
                 model(**batch, use_cache=False)
     assert len(calls) == 3 * 2 * GEMMA4_GLOBAL_LAYERS, "premise: every global layer ran the per-document kernel"
     graphs = counters["stats"]["unique_graphs"]
-    assert graphs == 2 * len(sdpa_flex_sliding.flex_attention_calls(model)), f"{graphs} compiled graphs"
+    graphs_per_signature = 4 if env_flag("HALO_OPT_BATCHED_SLIDING_FLEX", True) else 2
+    assert graphs == graphs_per_signature * len(sdpa_flex_sliding.flex_attention_calls(model)), (
+        f"{graphs} compiled graphs"
+    )
 
 
 def _rms_normed(*shape, generator) -> torch.Tensor:
@@ -411,11 +418,11 @@ def run(ctx) -> dict:
         "step3p7_single_document_full_layers_keep_sdpa",
         lambda: test_step3p7_matches_sdpa(_packed([300]), flex_calls=LAYERS // 2),
     )
-    # Each row runs alone, so every layer calls FlexAttention once per row.
+    padded_calls = LAYERS if env_flag("HALO_OPT_BATCHED_SLIDING_FLEX", True) else 2 * LAYERS
     record_check(
         checks,
         "step3p7_padded_matches_sdpa",
-        lambda: test_step3p7_matches_sdpa(_padded([260, 140]), flex_calls=2 * LAYERS),
+        lambda: test_step3p7_matches_sdpa(_padded([260, 140]), flex_calls=padded_calls),
     )
     record_check(checks, "real_shapes_match_fp64_no_worse_than_sdpa", test_real_shapes_match_fp64_no_worse_than_sdpa)
     record_check(checks, "documents_are_isolated_bitwise", test_documents_are_isolated_bitwise)

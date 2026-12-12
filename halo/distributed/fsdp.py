@@ -2,8 +2,11 @@
 multi-layer unit's hooks and :func:`complete_fsdp2_post_backward` drive FSDP2 internals of the installed torch."""
 
 import functools
+import inspect
+import json
 import logging
 from collections.abc import Sequence
+from itertools import pairwise
 
 import torch
 import torch.distributed as dist
@@ -24,6 +27,8 @@ from torch.distributed.utils import _apply_to_tensors
 from transformers.modeling_utils import PreTrainedModel
 
 from halo.distributed.mesh import MeshDim, build_dp_mesh, mesh_dim_names
+from halo.env import env_flag, env_str
+from halo.kernels.gemma4_perf import install_decoder_ranges, ledger, nvtx_range, profile_module
 from halo.models.introspection.loops import module_calls
 from halo.models.introspection.modality import config_declares_multimodality
 from halo.models.introspection.module_tree import (
@@ -45,6 +50,154 @@ logger = logging.getLogger(__name__)
 # ZeRO-2 keeps every layer gathered from forward to backward anyway; under ZeRO-3 FSDP2 holds the running group and its
 # prefetch, so units would multiply the gathered window ZeRO-3 exists to bound.
 LAYERS_PER_UNIT = 2
+_COALESCED_LAYERS_PER_UNIT = 6
+_COALESCED_MIN_TRUNK_LAYERS = 12
+_MEDIA_TOWER_ATTRS = (
+    "vision_tower",
+    "embed_vision",
+    "audio_tower",
+    "embed_audio",
+    "visual",
+    "vision_model",
+    "audio_model",
+    "multi_modal_projector",
+)
+_MEDIA_INPUT_KWARGS = (
+    "pixel_values",
+    "pixel_values_videos",
+    "input_features",
+    "image_grid_thw",
+    "video_grid_thw",
+    "audio_values",
+    "mm_encoder_outputs",
+)
+
+
+def _static_text_contract(mesh, *, text_only=False):
+    enabled = env_flag("HALO_OPT_GEMMA4_STATIC_TEXT_ONLY", text_only)
+    if mesh is not None and mesh.size() > 1:
+        votes = torch.tensor(int(enabled), device=mesh.device_type, dtype=torch.int32)
+        for dim in range(mesh.ndim):
+            dist.all_reduce(votes, group=mesh.get_group(dim))
+        count = int(votes.item())
+        if count not in (0, mesh.size()):
+            raise ValueError("Gemma static text-only mode differs across data-parallel ranks")
+    return enabled
+
+
+def gemma4_unit_layers(default):
+    value = int(env_str("HALO_OPT_GEMMA4_FSDP_UNIT_LAYERS") or 0)
+    if value not in (0, 1, 2, 3, 5, 6, 10):
+        raise ValueError(f"Unsupported Gemma FSDP unit size {value}")
+    return value or default
+
+
+def _isolate_media_towers(
+    embed_backbone: nn.Module,
+    underlying_model: nn.Module,
+    dp_mesh: DeviceMesh,
+    shard_fn,
+    root_reserved: "IdentityParamSet",
+    ignored_params: "IdentityParamSet",
+    static_text: bool = False,
+) -> list[nn.Module]:
+    """Shard top-level vision/audio towers into their own FSDP2 groups so text-only batches skip
+    all-gathering gigabytes of untouched encoder weights. On mixed multimodal batches where any rank
+    carries media inputs, a 1-byte rank-max pre-forward hook unshards every tower on all ranks."""
+    isolate = static_text or env_flag("HALO_OPT_FSDP2_ISOLATE_MEDIA_TOWERS", False)
+    if (not isolate and ledger is None) or dp_mesh is None:
+        return []
+    towers: list[nn.Module] = []
+    measured = set()
+    visited_towers = set()
+
+    def reject_tower_call(*args):
+        raise ValueError("Media tower called during Gemma static text-only training")
+
+    for name in _MEDIA_TOWER_ATTRS:
+        sub = getattr(embed_backbone, name, None)
+        if not isinstance(sub, nn.Module) or isinstance(sub, FSDPModule):
+            continue
+        if sub in visited_towers or sub is underlying_model or any(m is underlying_model for m in sub.modules()):
+            continue
+        visited_towers.add(sub)
+        if ledger is not None:
+            for p in sub.parameters():
+                if id(p) not in measured and p not in ignored_params:
+                    ledger.media_bytes += p.numel() * p.element_size()
+                    measured.add(id(p))
+
+            def count_call(module, args, label=name):
+                ledger.media_calls[label] += 1
+
+            sub.register_forward_pre_hook(count_call)
+        if not isolate:
+            continue
+        has_managed = any(
+            p not in ignored_params and p not in root_reserved for p in sub.parameters()
+        )
+        if not has_managed:
+            continue
+        if ledger is not None:
+            ledger.media_isolated_bytes += sum(p.numel() * p.element_size() for p in sub.parameters()
+                                      if p not in ignored_params and p not in root_reserved)
+        shard_fn(sub, reserved=root_reserved)
+        if static_text:
+            sub.register_forward_pre_hook(reject_tower_call, prepend=True)
+        else:
+            _agree_grad_presence_before_reducing(sub)
+        towers.append(sub)
+    if not towers and not static_text:
+        return []
+
+    # Precompute positional indices of media arguments on embed_backbone.forward once.
+    media_pos_indices: tuple[int, ...] = ()
+    positional_count = 0
+    try:
+        params = [p for p in inspect.signature(embed_backbone.forward).parameters.values()
+                  if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)]
+        positional_count = len(params)
+        media_pos_indices = tuple(
+            i for i, p in enumerate(params) if p.name in _MEDIA_INPUT_KWARGS
+        )
+    except (TypeError, ValueError):
+        pass
+
+    dp_groups = (
+        [dp_mesh.get_group()]
+        if dp_mesh.ndim == 1
+        else [dp_mesh.get_group(dim) for dim in range(dp_mesh.ndim)]
+    )
+
+    def _sync_media_unshard(module: nn.Module, args: tuple, kwargs: dict):
+        if is_bw():
+            return None
+        has_local_media = any(kwargs.get(k) is not None for k in _MEDIA_INPUT_KWARGS) or any(
+            idx < len(args) and args[idx] is not None for idx in media_pos_indices
+        )
+        if static_text:
+            if has_local_media or len(args) > positional_count:
+                raise ValueError("Media inputs passed to a Gemma static text-only training job")
+            return None
+        if dp_mesh.size() > 1:
+            dev = next((p.device for p in towers[0].parameters()), torch.device("cuda"))
+            flag = torch.tensor([1 if has_local_media else 0], dtype=torch.uint8, device=dev)
+            for grp in dp_groups:
+                dist.all_reduce(flag, op=dist.ReduceOp.MAX, group=grp)
+            any_media = bool(flag.item())
+        else:
+            any_media = has_local_media
+        if any_media:
+            for tower in towers:
+                if isinstance(tower, FSDPModule):
+                    tower.unshard()
+        return None
+
+    embed_backbone.register_forward_pre_hook(_sync_media_unshard, prepend=True, with_kwargs=True)
+    if is_global_main_process():
+        names = [n for n in _MEDIA_TOWER_ATTRS if getattr(embed_backbone, n, None) in towers]
+        logger.info(f"    - Isolated multimodal tower FSDP2 group(s) (lazy on text-only): {names}")
+    return towers
 
 
 class IdentityParamSet:
@@ -279,7 +432,7 @@ def _install_unit_hooks(unit: list[nn.Module]) -> None:
     last.register_forward_hook(last_post_forward)
 
 
-def _agree_unsharded_grad_presence(group: FSDPParamGroup) -> None:
+def _agree_unsharded_grad_presence(group: FSDPParamGroup, host_group=None) -> None:
     """COLLECTIVE over the group's reduce: a rank whose batch holds no image reaches no tower parameter, so its
     reduce-scatter would take a smaller list than its peers' and fault or hang. Zero-filled where another rank holds a
     gradient; what no rank reached keeps ``grad is None``, so a text-only run never writes its tower."""
@@ -290,12 +443,18 @@ def _agree_unsharded_grad_presence(group: FSDPParamGroup) -> None:
         fsdp_param.unsharded_param.grad is not None or fsdp_param.unsharded_accumulated_grad is not None
         for fsdp_param in trainable
     ]
-    present = torch.tensor(local, dtype=torch.uint8, device=group.device)
-    # MAX along the shard dim, then along the replicate dim, is the MAX over every rank of an HSDP mesh.
-    if isinstance(group.mesh_info, FSDPMeshInfo):
-        dist.all_reduce(present, op=dist.ReduceOp.MAX, group=group._reduce_scatter_process_group)
-    if isinstance(group.mesh_info, DDPMeshInfo):
-        dist.all_reduce(present, op=dist.ReduceOp.MAX, group=group._all_reduce_process_group)
+    if host_group is not None:
+        # Only the whole-world 1D shard mesh gets a companion group. The
+        # mask originates on the host and the zero-fill decision is also Python.
+        present = torch.tensor(local, dtype=torch.uint8, device="cpu")
+        dist.all_reduce(present, op=dist.ReduceOp.MAX, group=host_group)
+    else:
+        present = torch.tensor(local, dtype=torch.uint8, device=group.device)
+        # MAX along the shard dim, then along the replicate dim, is the MAX over every rank of an HSDP mesh.
+        if isinstance(group.mesh_info, FSDPMeshInfo):
+            dist.all_reduce(present, op=dist.ReduceOp.MAX, group=group._reduce_scatter_process_group)
+        if isinstance(group.mesh_info, DDPMeshInfo):
+            dist.all_reduce(present, op=dist.ReduceOp.MAX, group=group._all_reduce_process_group)
     for fsdp_param, here, anywhere in zip(trainable, local, present.tolist(), strict=True):
         if anywhere and not here:
             fsdp_param.unsharded_param.grad = torch.zeros_like(fsdp_param.unsharded_param)
@@ -306,7 +465,7 @@ def _agree_unsharded_grad_presence(group: FSDPParamGroup) -> None:
             fsdp_param.to_accumulated_grad_if_needed()
 
 
-def _agree_grad_presence_before_reducing(module: nn.Module) -> None:
+def _agree_grad_presence_before_reducing(module: nn.Module, host_group=None) -> None:
     """On a composite's embedding and root groups, the ones holding what only an image row reaches."""
     group = module._get_fsdp_state()._fsdp_param_group if isinstance(module, FSDPModule) else None
     if group is None:
@@ -317,7 +476,7 @@ def _agree_grad_presence_before_reducing(module: nn.Module) -> None:
         # Both flags are rank-uniform, so every rank enters together: a backward leaves a group resharded or, held
         # gathered, still gathered everywhere, and an accumulating one reduces nothing yet.
         if group.reduce_grads and group.is_unsharded:
-            _agree_unsharded_grad_presence(group)
+            _agree_unsharded_grad_presence(group, host_group)
         post_backward(*unused)
 
     group.post_backward = agreeing_post_backward
@@ -347,6 +506,13 @@ def apply_fsdp2_per_layer(
     # severs the tie, leaving each half with half the gradient.
     root_reserved = _tied_parameters(model) if model is not embed_backbone else IdentityParamSet()
 
+    # FSDP replaces individual parameters while installing the groups. Capture their
+    # original owners (including aliases) before the first wrapping operation.
+    audit = None
+    if ledger is not None:
+        owners = {module: name for name, module in model.named_modules()}
+        audit = []
+
     def _left_out(modules: tuple[nn.Module, ...], reserved: "IdentityParamSet") -> "IdentityParamSet":
         return IdentityParamSet(
             p for module in modules for p in module.parameters() if p in ignored_params or p in reserved
@@ -362,10 +528,40 @@ def apply_fsdp2_per_layer(
             **({"ignored_params": scoped} if scoped else {}),
         )
 
+        if ledger is not None:
+            first = modules[0]
+            role = next((name for name in _MEDIA_TOWER_ATTRS if getattr(embed_backbone, name, None) is first), None)
+            if role is None:
+                role = "root" if first is model else "embeddings" if first is embed_backbone else "decoder"
+            ledger.record_fsdp_group(first, role)
+            group = first._get_fsdp_state()._fsdp_param_group
+            if group is not None:
+                parameters = []
+                for param in group.fsdp_params:
+                    info = param._module_info
+                    weight = param.sharded_param
+                    aliases = [(info.module, info.param_name), *zip(info.shared_modules, info.shared_param_names, strict=True)]
+                    parameters.append({
+                        "names": [".".join(filter(None, (owners[mod], name))) for mod, name in aliases],
+                        "shape": list(weight.shape),
+                        "managed_bytes": weight.numel() * weight.element_size(),
+                        "storage_dtype": str(weight.dtype),
+                        "requires_grad": weight.requires_grad,
+                    })
+                audit.append({
+                    "role": role, "modules": [owners[mod] for mod in modules],
+                    "parameter_count": len(parameters),
+                    "managed_bytes": sum(param["managed_bytes"] for param in parameters),
+                    "compute_dtype": str(mp_policy.param_dtype), "reduce_dtype": str(mp_policy.reduce_dtype),
+                    "reshard_after_forward": reshard_after_forward, "parameters": parameters,
+                })
+
     layers = decoder_layers(underlying_model)
     if layers is None:
         _reject_unreachable_decoder_layers(model)
 
+    gemma = getattr(getattr(model, "config", None), "model_type", None) in {"gemma4", "gemma4_text"}
+    static_text = False
     sharded = 0
     split_off: list[str] = []
     if layers is not None:
@@ -374,8 +570,21 @@ def apply_fsdp2_per_layer(
         layers = trunk if head is None else [*trunk, head]
         left_out = [_left_out((layer,), root_reserved) for layer in layers]
         splits = [_uniform_dtype_split(layer, scoped) for layer, scoped in zip(layers, left_out, strict=True)]
-        per_unit = layers_per_shard_group(reshard_after_forward) if layers_per_unit is None else layers_per_unit
         layer_calls = module_calls(model)
+        has_looped_layers = any(layer_calls.get(id(layer), 1) > 1 for layer in trunk)
+        if layers_per_unit is not None:
+            per_unit = layers_per_unit
+        elif (
+            not reshard_after_forward
+            and not has_looped_layers
+            and len(trunk) >= _COALESCED_MIN_TRUNK_LAYERS
+            and env_flag("HALO_OPT_FSDP2_UNIT_COALESCING", True)
+        ):
+            per_unit = _COALESCED_LAYERS_PER_UNIT
+        else:
+            per_unit = layers_per_shard_group(reshard_after_forward)
+        if gemma and not reshard_after_forward and not has_looped_layers and layers_per_unit is None:
+            per_unit = gemma4_unit_layers(per_unit)
         units = _layer_units(trunk, splits, left_out, per_unit, [layer_calls.get(id(layer), 1) for layer in trunk])
         if head is not None:
             units.append([len(trunk)])
@@ -392,6 +601,14 @@ def apply_fsdp2_per_layer(
                 if splits[index]:
                     _unshard_with_layer(layers[index], splits[index])
             sharded += 1 + sum(len(splits[index]) for index in unit)
+        if config_declares_multimodality(getattr(model, "config", None)):
+            static_text = gemma and _static_text_contract(
+                dp_mesh, text_only=getattr(model, "_halo_gemma4_text_only", False)
+            )
+            isolated_towers = _isolate_media_towers(
+                embed_backbone, underlying_model, dp_mesh, _shard, root_reserved, ignored_params, static_text=static_text
+            )
+            sharded += len(isolated_towers)
         _shard(embed_backbone, reserved=root_reserved)
         sharded += 1
         if split_off and is_global_main_process():
@@ -405,9 +622,66 @@ def apply_fsdp2_per_layer(
         _shard(model, reserved=IdentityParamSet())
         sharded += 1
 
-    if config_declares_multimodality(getattr(model, "config", None)):
+    if layers is not None:
+        prefetched = 0
+        if (
+            gemma
+            and not reshard_after_forward
+            and not has_looped_layers
+            and head is None
+            and env_flag("HALO_OPT_FSDP2_PREFETCH", True)
+        ):
+            # Start the text backbone gather as soon as the tied vocabulary weights are available.
+            chain = [embed_backbone, *(layers[unit[0]] for unit in units)]
+            if static_text and model is not embed_backbone:
+                chain.insert(0, model)
+            for previous, following in pairwise(chain):
+                if (
+                    isinstance(previous, FSDPModule)
+                    and isinstance(following, FSDPModule)
+                    and previous._get_fsdp_state() is not following._get_fsdp_state()
+                ):
+                    previous.set_modules_to_forward_prefetch([following])
+                    prefetched += 1
+        if is_global_main_process():
+            logger.info(
+                "    - FSDP2 decoder unit sizes %s, forward prefetch links %d, static text %s",
+                [len(unit) for unit in units],
+                prefetched,
+                static_text,
+            )
+
+    # All ranks in a static text job reject media and isolate their towers. Only mixed jobs
+    # need to exchange presence masks before reducing the embedding and root gradients.
+    if not static_text and config_declares_multimodality(getattr(model, "config", None)):
+        host_group = None
+        if (
+            getattr(model.config, "model_type", None) == "gemma4"
+            and env_flag("HALO_OPT_GEMMA_HOST_PRESENCE", True)
+            and dist.is_initialized()
+            and dist.is_gloo_available()
+            and dp_mesh.device_type == "cuda"
+            and dp_mesh.ndim == 1
+            and dp_mesh.size() == dist.get_world_size() == 8
+        ):
+            # Construct during rank-uniform setup, outside autograd. Preserve
+            # the GPU path for subgroups, replicated meshes and other models.
+            host_group = dist.new_group(backend="gloo")
         for module in {embed_backbone, model}:
-            _agree_grad_presence_before_reducing(module)
+            if host_group is None:
+                _agree_grad_presence_before_reducing(module)
+            else:
+                _agree_grad_presence_before_reducing(module, host_group)
+    if ledger is not None:
+        install_decoder_ranges(model)
+        get_embeddings = getattr(model, "get_input_embeddings", None)
+        embedding = get_embeddings() if callable(get_embeddings) else None
+        if isinstance(embedding, nn.Module):
+            profile_module(embedding, "gemma4/embeddings")
+        model.zero_grad = nvtx_range("gemma4/zero_grad")(model.zero_grad)
+    if audit is not None:
+        ledger.directory.mkdir(parents=True, exist_ok=True)
+        (ledger.directory / f"fsdp-rank-{ledger.rank}.json").write_text(json.dumps(audit) + "\n")
     return sharded
 
 
@@ -433,7 +707,6 @@ def _apply_fsdp2(
         logger.info(f"    - DP group size: {dp_mesh.size()}")
         logger.info(f"    - Mixed precision: {mp_policy.param_dtype}")
         logger.info(f"    - reshard_after_forward: {reshard_after_forward}")
-        logger.info(f"    - Decoder layers per shard group: {layers_per_shard_group(reshard_after_forward)}")
         if not mp_policy.cast_forward_inputs:
             logger.info("    - cast_forward_inputs: False (model maintains an fp32 inter-layer residual)")
         if ignored_params:

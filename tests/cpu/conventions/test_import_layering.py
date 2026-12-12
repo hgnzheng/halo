@@ -38,7 +38,7 @@ _TYPE_CHECKING_GUARDS = ("TYPE_CHECKING", "typing.TYPE_CHECKING")
 _LAYERS = (
     ("env",),
     ("log",),
-    ("hardware", "config_validation", "subclass_registry", "cli"),
+    ("hardware", "runtime.device_caps", "config_validation", "subclass_registry", "cli"),
     ("runtime", "kernels", "inference", "checkpoint.model_free"),
     ("models", "diagnostics", "rewards"),
     ("model_loading", "optimizers", "weight_sync"),
@@ -53,7 +53,7 @@ _LEVEL = {unit: level for level, row in enumerate(_LAYERS) for unit in row}
 _MODEL_FREE_CHECKPOINT_MODULES = frozenset({"format", "atomic", "reading", "model_card"})
 # What the standalone tools load, and what it may not reach: no process group, collective or rollout sync.
 _TOOL_SAFE = frozenset(
-    {"models", "model_loading", "checkpoint.model_free", "checkpoint.model_aware", "kernels", "inference"}
+    {"runtime.device_caps", "models", "model_loading", "checkpoint.model_free", "checkpoint.model_aware", "kernels", "inference"}
 )
 _TOOL_UNSAFE = frozenset({"runtime", "distributed", "weight_sync", "model_loading.parallel", "checkpoint.parallel"})
 # The one torch.distributed import a tool-safe module makes: the DTensor type a low-precision Linear checks for.
@@ -81,9 +81,15 @@ _MEMBER_ORDERS = {
         ("families",),
         ("parallelize",),
     ),
-    "distributed.expert_parallel.deepep": (("settings",), ("capacity",), ("backends",), ("dispatcher",)),
+    "distributed.expert_parallel.deepep": (
+        ("settings", "gemma4_low_latency"),
+        ("capacity",),
+        ("backends",),
+        ("collective_ep",),
+        ("dispatcher",),
+    ),
     "distributed.expert_parallel.moe_layer": (
-        ("compute", "routing", "grad_sync", "expert_lora", "gather", "balancing_bias"),
+        ("compute", "routing", "grad_sync", "expert_lora", "gather", "balancing_bias", "backward_overlap"),
         ("layer", "frozen_banks"),
         ("shared_experts_layer",),
     ),
@@ -97,7 +103,7 @@ _DEEP_EP_IMPORTER = "distributed.expert_parallel.deepep.backends"
 # Modules only their own package imports; everything else reaches their behavior through a layer instance.
 _PACKAGE_INTERNAL = {
     f"distributed.expert_parallel.moe_layer.{name}": "distributed.expert_parallel"
-    for name in ("compute", "routing", "grad_sync", "gather", "balancing_bias")
+    for name in ("compute", "routing", "grad_sync", "gather", "balancing_bias", "backward_overlap")
 }
 
 
@@ -252,6 +258,8 @@ def _cycles(graph: Mapping[str, Iterable[str]]) -> list[list[str]]:
 
 
 def _unit(module: str) -> str:
+    if module == "runtime.device_caps":
+        return module
     top, _, rest = module.partition(".")
     member = rest.partition(".")[0]
     if top in ("checkpoint", "model_loading") and member == "parallel":
