@@ -47,7 +47,6 @@ from halo.data.vlm_render import (
     run_vlm_processor,
 )
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
-from halo.model_loading.model_preparation import find_generation_config
 from halo.model_loading.tokenizer_backend import install_processor_backend, resolve_tokenizer_backend
 from halo.model_loading.tokenizer_setup import (
     record_special_token_id,
@@ -107,6 +106,8 @@ def resolve_label_eos_token_ids(config: PreprocessingConfig, tokenizer: PreTrain
     :func:`~halo.data.turn_markers.resolve_eos_token_ids` reads off the checkpoint's model and generation configs, as
     a run reads them off its model once it has recorded an ``eos_token`` override on both. An unreadable model config
     raises: GLM-4's turn terminators are listed only there."""
+    from halo.model_loading.model_preparation import find_generation_config  # noqa: PLC0415 - chat only
+
     hf_config = AutoConfig.from_pretrained(config.model_name_or_path, trust_remote_code=config.trust_remote_code)
     generation_config = find_generation_config(config.model_name_or_path)
     if config.eos_token:

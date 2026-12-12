@@ -15,6 +15,7 @@ from datasets import DatasetDict
 from halo.data.pipeline.arrow_table import table_dataset
 from halo.data.pipeline.coordinated_map import dataset_num_proc_override, resolve_map_num_proc
 from halo.data.pipeline.rejected_rows import report_rejected_rows
+from halo.data.preprocessed.dense_batches import encode_batches
 from halo.data.preprocessed.parquet_strings import read_strings
 from halo.model_loading import tokenizer_backend as backends
 from halo.runtime.ranks import is_multi_rank_run, launcher_global_world_size
@@ -162,7 +163,12 @@ def _encode(column, encoder, eos, include_mask, workers, byte_fallback):
             return pa.array([], type=pa.list_(pa.int32()))
         return _finish(_native_ids(encoder, strings, parallel=not byte_fallback), eos)
 
-    if byte_fallback:
+    dense = None
+    if not byte_fallback and column.nbytes >= 16 << 20:
+        dense = encode_batches(column, encoder, eos, workers)
+    if dense is not None:
+        arrays = [dense]
+    elif byte_fallback:
         with ThreadPoolExecutor(max_workers=workers) as pool:
             arrays = list(pool.map(encode, batches()))
     else:

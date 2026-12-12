@@ -3,12 +3,12 @@
 import inspect
 from bisect import bisect_left, insort
 from collections import defaultdict, deque
+from concurrent.futures import Future, ThreadPoolExecutor
 
 import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 from datasets import Dataset
-from trl.data_utils import _pack_bfd
 
 from halo.data.pipeline.arrow_table import table_dataset
 from halo.runtime.ranks import is_multi_rank_run
@@ -33,21 +33,33 @@ def pack_in_memory(rows, config):
     ):
         return None
     source = rows.data.table
-    tables = [
-        pack_bfd(source.slice(start, PACK_BATCH_ROWS), config.max_length)
-        for start in range(0, len(rows), PACK_BATCH_ROWS)
-    ]
+    starts = range(0, len(rows), PACK_BATCH_ROWS)
+    workers = min(8, getattr(config, "num_proc", None) or 1, len(starts))
+    if workers <= 1:
+        tables = [pack_bfd(source.slice(i, PACK_BATCH_ROWS), config.max_length) for i in starts]
+    else:
+        # Plan bins in order on this thread. Only Arrow's large buffer
+        # copies run concurrently, keeping Python's bin queues uncontended.
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            jobs = [pack_bfd(source.slice(i, PACK_BATCH_ROWS), config.max_length, pool=pool) for i in starts]
+            tables = [job.result() if isinstance(job, Future) else job for job in jobs]
     return table_dataset(pa.concat_tables(tables))
 
 
-def pack_bfd(examples, seq_length):
+def _truncate(examples, seq_length):
+    from trl.data_utils import _pack_bfd  # noqa: PLC0415
+
+    return _pack_bfd(examples, seq_length, on_seq_length_overflow="truncate")
+
+
+def pack_bfd(examples, seq_length, *, pool=None):
     # General training examples can carry labels, parallel columns or nulls.
     if examples.column_names != ["input_ids"] or examples["input_ids"].type != pa.list_(pa.int32()):
-        return _pack_bfd(examples, seq_length, on_seq_length_overflow="truncate")
+        return _truncate(examples, seq_length)
     column = examples["input_ids"]
     ids = column.chunk(0) if column.num_chunks == 1 else column.combine_chunks()
     if ids.null_count or ids.flatten().null_count or seq_length < 1:
-        return _pack_bfd(examples, seq_length, on_seq_length_overflow="truncate")
+        return _truncate(examples, seq_length)
 
     offsets = ids.offsets.to_numpy()
     lengths = np.minimum(np.diff(offsets), seq_length)
@@ -78,7 +90,7 @@ def pack_bfd(examples, seq_length):
             by_space[remaining].append(slot)
 
     if not bins:
-        return _pack_bfd(examples, seq_length, on_seq_length_overflow="truncate")
+        return _truncate(examples, seq_length)
 
     # Copy each retained prefix directly into its final bin. Overlength tails
     # never enter a temporary flattened or reordered token buffer.
@@ -88,8 +100,15 @@ def pack_bfd(examples, seq_length):
     starts[0] = 0
     np.cumsum(sizes, out=starts[1:])
     # Offsets still refer to the original child array, including for a sliced input.
-    packed = pa.ListViewArray.from_arrays(offsets[indices], sizes, ids.values).flatten()
+    spans = pa.ListViewArray.from_arrays(offsets[indices], sizes, ids.values)
     boundaries = np.cumsum([0] + [len(slot) for slot in bins], dtype=np.int32)
+    if pool is not None:
+        return pool.submit(_materialize, spans, boundaries, starts, sizes)
+    return _materialize(spans, boundaries, starts, sizes)
+
+
+def _materialize(spans, boundaries, starts, sizes):
+    packed = spans.flatten()
     return pa.table(
         {
             "input_ids": pa.ListArray.from_arrays(starts[boundaries].astype(np.int32), packed),
