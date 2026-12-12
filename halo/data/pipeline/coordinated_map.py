@@ -19,7 +19,6 @@ import pyarrow.compute as pc
 from datasets import Dataset, DatasetDict, load_from_disk
 from datasets import fingerprint as hf_fingerprint
 from multiprocess.reduction import ForkingPickler
-from trl.data_utils import _pack_bfd, _pack_wrapped
 
 from halo.data.pipeline.map_cache_key import (
     map_cache_file_name,
@@ -55,6 +54,8 @@ PACK_BATCH_ROWS = inspect.signature(Dataset.map).parameters["batch_size"].defaul
 def _pack_wrapped_with_document_lengths(examples: pa.Table, seq_length: int) -> pa.Table:
     """TRL's wrapped pack plus the ``seq_lengths`` its chunks lack: each row's pieces of the source documents, cut at
     document ends and at the chunk edge, summing to the row length."""
+    from trl.data_utils import _pack_wrapped  # noqa: PLC0415
+
     packed = _pack_wrapped(examples, seq_length)
     document_ends = np.cumsum(pc.list_value_length(examples["input_ids"]).to_numpy(zero_copy_only=False))
     total = int(document_ends[-1]) if len(document_ends) else 0
@@ -66,6 +67,13 @@ def _pack_wrapped_with_document_lengths(examples: pa.Table, seq_length: int) -> 
     offsets = np.concatenate(([0], np.cumsum(np.bincount(row_of_piece, minlength=len(chunk_starts))))).astype(np.int32)
     lengths = pa.ListArray.from_arrays(offsets, pa.array(pieces, type=pa.int32()))
     return packed.append_column("seq_lengths", lengths)
+
+
+def _pack_bfd(examples, seq_length, *, on_seq_length_overflow):
+    # In-memory text bakes can finish without loading TRL and its model stack.
+    from trl import data_utils  # noqa: PLC0415
+
+    return data_utils._pack_bfd(examples, seq_length, on_seq_length_overflow=on_seq_length_overflow)
 
 
 _TRL_PACKERS = {
