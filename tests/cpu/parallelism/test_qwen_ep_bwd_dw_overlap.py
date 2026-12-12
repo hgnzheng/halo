@@ -428,6 +428,39 @@ def test_legacy_async_combine_captures_the_producer_and_returns_the_completion()
     assert grad_x is x and grad_weights is weights
 
 
+@pytest.mark.parametrize("threshold", ["1", "1000000"])
+def test_serial_gate_replay_uses_one_projection_and_preserves_gradients(monkeypatch, threshold):
+    monkeypatch.setattr("halo.distributed.expert_parallel.moe_layer.layer.EXPERT_CHECKPOINT_INPUT_BUDGET", 1)
+    monkeypatch.setenv("HALO_OPT_MOE_RECOMPUTE_EXPERT_OUT_ELEMS", threshold)
+    ids = torch.tensor(MIXED_ROUTES)
+    price = int((ids < LOCAL_EXPERTS).sum()) * 2 * INTERMEDIATE * 2
+
+    def run(cap, expected):
+        log = []
+
+        def forward(layer, checkpointed, routed, hidden, routing, grad_out):
+            layer._halo_gate_byte_cap = cap
+            product = F.grouped_mm
+
+            def count(a, b, *, offs):
+                if b.ndim == 3 and b.shape[-2:] == (HIDDEN, 2 * INTERMEDIATE):
+                    log.append("gate_up")
+                return product(a, b, offs=offs)
+
+            monkeypatch.setattr(F, "grouped_mm", count)
+            return checkpointed(routed, hidden, routing)
+
+        step = _checkpointed_layer(monkeypatch, ids, log, run_checkpoint=forward)
+        step.output.backward(step.grad_out)
+        assert log.count("gate_up") == expected
+        assert log.count("dispatch") == log.count("combine") == log.count("reverse_combine") == 1
+        return step.output, *(p.grad for p in step.inputs)
+
+    reference = run(0, 2)
+    for actual in (run(price, 1), run(price - 1, 2)):
+        assert all(torch.equal(x, y) for x, y in zip(reference, actual, strict=True))
+
+
 def test_step_two_prices_gate_and_step_three_consumes_it(monkeypatch, tmp_path):
     """Real reentrant EP forward/replay over three steps; the CPU fixture supplies the backend and allocator readings."""
     monkeypatch.setenv("HALO_OPT_EP_BWD_DW_OVERLAP", "1")

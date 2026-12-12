@@ -207,4 +207,6 @@ Both serve like the Qwen3.6 file, with the family's tool parser
 
 The fixed-NB FLA norm warms at load by default; set `HALO_FLA_L2NORM_FIXED_NB=0` to disable it. Warm-up uses constant inputs and does not consume training RNG state.
 
+For fixed-length EP training the planner prices every count of retained decoder layers. It fills gaps between strided policies with successive layers from the end of the decoder. If any rank lacks a complete storage measurement, all layers stay checkpointed. The two-chunk path charges the extra storage for those layers even when decoder graphs are unavailable. On a single dispatch, both serial and overlapped backward paths can reuse a saved gate and up projection when they replay the same receive permutation. Checkpoint replay already reuses the original dispatch and combine results.
+
 The packed expert tail uses the checkpoint activation, including SiLU, under `HALO_OPT_FUSED_MOE_TAIL`. Both ordinary and large routed-token batches avoid retaining the GLU activation. Large batches can also recompute the expert output for router gradients. Set the flag to `0` for ablation. Eligible local FP32 expert banks can share their BF16 cast between forward and checkpoint recomputation as described in the [environment variable reference](../reference/configuration-reference.md#environment-variables).

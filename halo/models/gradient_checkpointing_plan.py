@@ -170,10 +170,12 @@ def ep_activation_budget(step, total_device_bytes, resident, fraction):
 
 
 def ep_policies(num_layers):
-    """Strided policies, then progressively shorter unchecked suffixes down to one layer."""
-    strides = [(stride, 0) for stride in candidate_policies(num_layers)]
-    half = num_layers - checkpointed_layer_count(num_layers, 2)
-    return strides[:-1] + [(1, tail) for tail in range(half - 1, 0, -1)] + strides[-1:]
+    """One policy per checkpoint count. Keep the recorded strides and fill gaps with suffixes."""
+    strides = {checkpointed_layer_count(num_layers, k): k for k in candidate_policies(num_layers)}
+    return [
+        (strides[count], 0) if count in strides else (1, num_layers - count)
+        for count in range(num_layers + 1)
+    ]
 
 
 def ep_policy_peaks(step, costs, replay_end, policies=None):

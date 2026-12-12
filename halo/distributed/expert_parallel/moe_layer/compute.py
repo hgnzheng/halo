@@ -21,7 +21,7 @@ from halo.kernels.expert_gemm import expert_gemm
 from halo.kernels.expert_shadow import expert_shadow
 from halo.kernels.fp8_expert import fp8_expert_mm, fp8_wire_operand, prepare_fp8_segments, route_fp8
 from halo.kernels.fused_glu import GluCombine, fused_glu_enabled, resolve_fused_glu_mul
-from halo.kernels.grouped_mm import GROUPED_MM_SMALL_TILE_DIM
+from halo.kernels.grouped_mm import GROUPED_MM_SMALL_TILE_DIM, grouped_mm
 from halo.kernels.lowp.deepgemm import warm_fp8_wgrad
 from halo.kernels.lowp.frozen_bank import FrozenExpertBank
 from halo.kernels.lowp.spec import LowpSpec
@@ -41,7 +41,7 @@ from halo.kernels.moe_route_sort import (
     warm_route_sort_kernels,
 )
 from halo.kernels.moe_route_weights import route_weights
-from halo.models.expert_gate_checkpointing import retain_gate_up
+from halo.models.expert_gate_checkpointing import retain_gate_up, take_gate_up
 from halo.models.gradient_checkpointing import active_recompute_scope
 from halo.models.moe.expert_layout import ExpertLayoutKind
 from halo.runtime.device_caps import memory_snapshot
@@ -477,6 +477,21 @@ class EPExpertComputeMixin:
         self, x: torch.Tensor, weight_attr: str, offs: torch.Tensor, out_dtype: torch.dtype
     ) -> torch.Tensor:
         """``x @ W[weight_attr]`` over the base weight alone; a layer whose base is no parameter overrides it."""
+        # Serial replay shares the original offsets only for a cached dispatch and sort.
+        if (
+            weight_attr == "gate_up_proj"
+            and getattr(self, "_halo_gate_byte_cap", 0)
+            and torch.is_grad_enabled()
+            and out_dtype == torch.bfloat16
+            and not self._hf_fp8_moe
+            and (self._lowp is None or not self._lowp.enabled)
+        ):
+            scope = active_recompute_scope()
+            if scope is not None and scope.is_recompute:
+                saved = take_gate_up(self, offs)
+                if saved is not None:
+                    weight = self._cast_expert_weight(weight_attr, out_dtype)
+                    return grouped_mm(x, weight, offs=offs, saved_output=saved)
         if self._hf_fp8_moe and (self._lowp is None or not self._lowp.enabled):
             out = fp8_expert_mm(x, getattr(self, weight_attr), offs)
         else:

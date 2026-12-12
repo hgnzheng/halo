@@ -127,13 +127,15 @@ class _ActivationBytes:
 
 
 def retention_floor(fingerprint, floor, free, saved, complete):
-    """COLLECTIVE. Require measured storage on every rank before retaining the full stack."""
+    """COLLECTIVE. Require a complete storage measurement on every rank for fine-grained retention."""
     cost = sum(saved)
     measured = complete and bool(saved) and len(saved) == fingerprint.get("num_layers", len(saved)) and all(saved)
-    slack = free - cost if measured else -1
-    worst = rank_min([slack])[0]
-    logger.info("EP retention: free=%d activation_bytes=%d measured=%s minimum_slack=%d", free, cost, complete, worst)
-    return floor if worst >= 0 else max(1, floor)
+    required = int(not measured or free < cost)
+    if fingerprint.get("ep_tail_planning") and not measured:
+        required = fingerprint["num_layers"]  # Only the fully checkpointed step was priced reliably.
+    agreed = -rank_min([-required])[0]
+    logger.info("EP retention: free=%d activation_bytes=%d measured=%s minimum_policy=%d", free, cost, measured, agreed)
+    return max(floor, agreed)
 
 
 
@@ -165,7 +167,7 @@ class StepMemoryProbe:
             if price_layers:
                 layer._halo_price_eager_activations = True
                 if (mlp := getattr(layer, "mlp", None)) is not None:
-                    if measure_saved and segment_graphs.trial is not None:
+                    if measure_saved:
                         mlp._halo_split_extra_bytes = 0
                     mlp._halo_measured_gate_bytes = 0
                     mlp._halo_gate_byte_cap = 0

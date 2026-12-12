@@ -25,17 +25,40 @@ def _compare_worker(rank):
     assert not planner.agree_replay(eager, 700, rank == 0)
     assert not planner.agree_replay(eager, 700 * rank, True)
 
+    fp = {"ep_tail_planning": True, "num_layers": 40}
+    assert planner.retention_floor(fp, 0, 100, [1] * 40, rank == 0) == 40
+    assert planner.retention_floor(fp, 0, 100, [1] * (40 - rank), True) == 40
+    assert planner.retention_floor(fp, 0, 100, [1] * 40, True) == 0
+    assert planner.retention_floor(fp, 6, 100, [1] * 40, True) == 6
+
 
 def test_worst_rank_strict_margin_and_veto():
     run_gloo_ranks(_compare_worker, 2)
 
 
-def test_layer_probe_separates_shared_pool_and_direct_expert_storage(monkeypatch):
+@pytest.mark.parametrize("depth", [1, 5, 17, 40])
+def test_retention_fills_stride_gaps_and_recovers_from_unfinished_plans(depth):
+    fp = {"ep_tail_planning": True}
+    choices = policies.ep_policies(depth)
+    assert len(choices) == depth + 1
+    assert all((k, 0) in choices for k in policies.candidate_policies(depth))
+    step = StepMemory(10, 10, 10, 4, 1, 10, 0)
+    peaks = policies.ep_policy_peaks(step, [4] * depth, [10] * depth, choices)
+    for i, (stride, tail) in enumerate(choices):
+        plan = policies.GradientCheckpointingPlan(stride, fp, unchecked_tail=tail)
+        assert policies.recompute_floor_index(plan, fp, depth) == min(i + 1, depth)
+        assert peaks[i] == 10 + 3 * (depth - i)
+        index, _, _, _ = planner.resolve_ep_allocation(choices, peaks, peaks[i], 0, [], prefer_gates=False)
+        assert index == i
+
+
+@pytest.mark.parametrize("trial", [None, "capture"])
+def test_layer_probe_separates_shared_pool_and_direct_expert_storage(monkeypatch, trial):
     layer = torch.nn.Module()
     layer.mlp = torch.nn.Module()
     layer._gradient_checkpointing_func = lambda func, x: func(x)
     cache = DecoderReplayGraphs(segments=True)
-    cache.trial = "capture"
+    cache.trial = trial
     monkeypatch.setattr(planner, "segment_graphs", cache)
     monkeypatch.setattr(planner, "plan_layers", lambda model: [layer])
     allocations = iter([50, 70, 214])
@@ -44,6 +67,7 @@ def test_layer_probe_separates_shared_pool_and_direct_expert_storage(monkeypatch
     x = torch.ones(4, requires_grad=True)
 
     def capture(x):
+        assert hasattr(layer.mlp, "_halo_split_extra_bytes")
         cache.stats["capture_allocated"] = 128
         cache.pool_bytes["cpu"] = 160
         layer.mlp._halo_split_extra_bytes = 24
@@ -56,10 +80,10 @@ def test_layer_probe_separates_shared_pool_and_direct_expert_storage(monkeypatch
         layer._gradient_checkpointing_func(capture, x)
     finally:
         reading = probe.close()
-    assert reading.layer_recompute_bytes == 16
-    assert probe.pool_at_end == [160]
+    assert reading.layer_recompute_bytes == (16 if trial else 144)
+    assert probe.pool_at_end == [160 if trial else 0]
     assert probe.saved_bytes == [16 + 24]
-    assert probe.costs == [16 + 24 + x.nbytes]
+    assert probe.costs == [16 + 24 + x.nbytes if trial else 144]
     assert not hasattr(layer.mlp, "_halo_split_extra_bytes")
 
 
