@@ -16,6 +16,17 @@ logger = logging.getLogger(__name__)
 _SOURCES = Path(__file__).parent
 _warmed_modules = {}
 _candidate = ContextVar("cuda_candidate", default=None)
+_reserved_sms_provider = None
+
+
+def register_reserved_sms_provider(provider) -> None:
+    """Register a zero-arg callable returning SMs reserved for concurrent comm kernels (e.g., DeepEP)."""
+    global _reserved_sms_provider
+    _reserved_sms_provider = provider
+
+
+def reserved_sms() -> int:
+    return max(0, int(_reserved_sms_provider())) if _reserved_sms_provider is not None else 0
 
 
 def _check(result):
@@ -110,6 +121,7 @@ class Module:
         self.module = _check(driver.cuModuleLoadData(binary))
         self._functions = {}
         self._capacities = {}
+        self._sm_count = None
 
     def function(self, name):
         if name in self._functions:
@@ -120,18 +132,26 @@ class Module:
             return fn
 
     def capacity(self, name, threads):
-        if (name, threads) in self._capacities:
-            return self._capacities[name, threads]
-        d = self.driver
-        with torch.cuda.device(self.device):
-            dev = _check(d.cuCtxGetDevice())
-            attr = d.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_COOPERATIVE_LAUNCH
-            if not _check(d.cuDeviceGetAttribute(attr, dev)):
-                return 0
-            per_sm = _check(d.cuOccupancyMaxActiveBlocksPerMultiprocessor(self.function(name), threads, 0))
-            value = per_sm * torch.cuda.get_device_properties(self.device).multi_processor_count
-            self._capacities[name, threads] = value
-            return value
+        key = (name, threads)
+        per_sm = self._capacities.get(key)
+        if per_sm is None:
+            d = self.driver
+            with torch.cuda.device(self.device):
+                dev = _check(d.cuCtxGetDevice())
+                attr = d.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_COOPERATIVE_LAUNCH
+                if not _check(d.cuDeviceGetAttribute(attr, dev)):
+                    return 0
+                per_sm = _check(d.cuOccupancyMaxActiveBlocksPerMultiprocessor(self.function(name), threads, 0))
+            self._capacities[key] = per_sm
+        if not per_sm:
+            return 0
+        sm_count = getattr(self, "_sm_count", None)
+        if sm_count is None:
+            sm_count = torch.cuda.get_device_properties(self.device).multi_processor_count
+            self._sm_count = sm_count
+        if sm_count <= 0:
+            return 0
+        return per_sm * max(1, sm_count - reserved_sms())
 
     def launch(self, name, blocks, threads, args, *, cooperative=False):
         if blocks <= 0:
@@ -171,14 +191,27 @@ def load_module(name, device):
     return _load(name, device)
 
 
-def check_and_publish(name, device, module, verify):
+def check_module(name, device, module, verify):
     """Limit probe access to this context until the numerical check succeeds."""
     token = _candidate.set((name, device, module))
     try:
         verify(name, device, module)
     finally:
         _candidate.reset(token)
+
+
+def publish(name, device, module):
     _warmed_modules[name, device] = module
+
+
+def unpublish(name, device):
+    _warmed_modules.pop((name, device), None)
+
+
+def check_and_publish(name, device, module, verify):
+    """Limit probe access to this context until the numerical check succeeds."""
+    check_module(name, device, module, verify)
+    publish(name, device, module)
 
 
 def warmed(name, tensor):

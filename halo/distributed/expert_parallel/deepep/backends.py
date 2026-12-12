@@ -34,6 +34,7 @@ from halo.distributed.expert_parallel.deepep.settings import (
     EP_CAPACITY_DEDUP,
 )
 from halo.env import env_flag, env_int
+from halo.kernels.cuda_nvrtc.runtime import register_reserved_sms_provider
 from halo.log import warn_once
 from halo.runtime.consensus import rank_consensus
 from halo.runtime.ranks import get_local_world_size, has_process_group, is_global_main_process
@@ -87,6 +88,7 @@ class _Arena:
         self.key = key
         self.buffer = None
         self._users = 0
+        self.num_sms = 0
 
     @classmethod
     def is_shared(cls) -> bool:
@@ -273,6 +275,7 @@ class _ElasticBackend(DeepEPBackend):
 
     def __init__(self, dispatcher: DeepEPDispatcher):
         super().__init__(dispatcher)
+        self._resolved_num_sms = 0
         self._num_topk = 0
         self._resolved_num_sms = 0
         self._padded_hidden = padded_wire_hidden(dispatcher.hidden_dim)
@@ -305,6 +308,7 @@ class _ElasticBackend(DeepEPBackend):
         built = self._arena.ensure(target)
         self._num_topk = num_topk
         self._resolved_num_sms = self._resolve_num_sms(num_topk)
+        self._arena.num_sms = self._resolved_num_sms
         if built:
             self._log_built(self._arena.capacity, deterministic)
 
@@ -436,6 +440,7 @@ class _LegacyBackend(DeepEPBackend):
 
     def __init__(self, dispatcher: DeepEPDispatcher):
         super().__init__(dispatcher)
+        self._resolved_num_sms = 0
         if DEEPEP_NUM_QPS:
             warn_once(
                 logger,
@@ -477,12 +482,18 @@ class _LegacyBackend(DeepEPBackend):
                     f"(DeepEP V1 splits SMs into send/recv channel pairs)."
                 )
             buffer_cls.set_num_sms(DEEPEP_NUM_SMS)
+            resolved_sms = DEEPEP_NUM_SMS
         elif d.ep_size == 8 and env_flag("HALO_OPT_INTRANODE_LEGACY_EP", True) and getattr(d, "legacy_sms", 0):
             buffer_cls.set_num_sms(d.legacy_sms)
+            resolved_sms = d.legacy_sms
+        else:
+            resolved_sms = int(getattr(buffer_cls, "num_sms", 0) or 0)
         for cfg in (buffer_cls.get_dispatch_config(d.ep_size), buffer_cls.get_combine_config(d.ep_size)):
             num_nvl_bytes = max(num_nvl_bytes, cfg.get_nvl_buffer_size_hint(hidden_bytes, d.ep_size))
         # The byte size is the whole shape: it already folds in hidden, ep_size and the SM pin.
         self._arena = _LegacyArena.acquire(d.dispatch_group, num_nvl_bytes)
+        self._resolved_num_sms = resolved_sms
+        self._arena.num_sms = resolved_sms
         if self._arena.ensure():
             logger.info(
                 f"DeepEP legacy Buffer (intranode CUDA-IPC, shared by every MoE layer): "
@@ -647,6 +658,14 @@ def free_retired_ep_buffers() -> int:
     Call on every rank once a step's backwards are done, when no handle names a retired buffer. A grow reaches the
     group's all-reduced capacity, so every rank retired the same buffers."""
     return sum(arena.free_retired() for arena in list(_Arena._registry.values()))
+
+
+def resolved_deepep_sms() -> int:
+    """Return SMs reserved by active DeepEP arenas (or explicit HALO_DEEPEP_NUM_SMS pin)."""
+    return max((arena.num_sms for arena in _Arena._registry.values()), default=0) or DEEPEP_NUM_SMS
+
+
+register_reserved_sms_provider(resolved_deepep_sms)
 
 
 def free_all_ep_buffers() -> None:

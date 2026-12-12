@@ -17,6 +17,7 @@ from halo.env import env_flag, env_str
 from halo.kernels.cuda_nvrtc.startup import warm_experts
 from halo.models.gradient_checkpointing import active_recompute_scope
 from halo.models.moe.family_specs import GEMMA4
+from halo.runtime.consensus import rank_min
 
 
 class EPGemma4MoELayer(EPMoELayerBase):
@@ -40,7 +41,7 @@ class EPGemma4MoELayer(EPMoELayerBase):
 
     def _warm_expert_gemm(self, device, dtype, hidden):
         if dtype == torch.bfloat16:
-            warm_experts(device)
+            warm_experts(device, agree=rank_min)
         if (
             self.training
             and (

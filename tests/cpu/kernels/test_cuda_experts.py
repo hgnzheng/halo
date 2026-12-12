@@ -1,9 +1,11 @@
 """Run the same vector loads, stores and arithmetic on CPU. One host thread per CUDA lane."""
 
+from contextlib import nullcontext
 import ctypes
 import shutil
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -336,6 +338,205 @@ def test_residual_and_norm_gradients(monkeypatch, host, pair):
     expected = torch.autograd.grad(ref, params, dy)
     for out, target in zip((y, *actual), (ref, *expected), strict=True):
         torch.testing.assert_close(out, target, rtol=0.016, atol=0.002)
+
+
+def test_startup_cross_rank_min_vote_declines_divergent_unit(monkeypatch, host):
+    from halo.distributed.expert_parallel.families import gemma4 as gemma4_family
+    from halo.runtime.consensus import rank_min
+
+    device = torch.device("cpu")
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _: (9, 0))
+    monkeypatch.setattr(runtime, "_warmed_modules", {})
+    monkeypatch.setattr(runtime, "load_module", lambda name, _: host)
+    monkeypatch.setattr(host, "function", lambda name: None, raising=False)
+    monkeypatch.setattr(startup, "_verify_adam", lambda *_: None)
+
+    votes = []
+
+    def peer_declines_adamw(local):
+        votes.append(list(local))
+        return [local[0], 0]
+
+    startup._warm.__wrapped__(device, agree=peer_declines_adamw)
+    x = torch.empty(1)
+    assert votes == [[1, 1]]
+    assert runtime.warmed("experts", x) is host
+    assert runtime.warmed("adamw", x) is None
+    assert runtime._candidate.get() is None
+
+    # Non-BF16 rank must still join the collective vote so multi-rank startup cannot hang.
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _: (8, 0))
+    startup._warm.__wrapped__(device, agree=peer_declines_adamw)
+    assert votes == [[1, 1], [0, 0]]
+    assert runtime.warmed("experts", x) is None
+    assert runtime.warmed("adamw", x) is None
+
+    # EPGemma4MoELayer passes rank_min into warm_experts.
+    seen = []
+
+    def fake_warm(dev, *, agree=None):
+        seen.append((dev, agree))
+
+    monkeypatch.setattr(gemma4_family, "warm_experts", fake_warm)
+    monkeypatch.setattr(gemma4_family.EPMoELayerBase, "_warm_expert_gemm", lambda *a, **kw: None)
+    layer = gemma4_family.EPGemma4MoELayer.__new__(gemma4_family.EPGemma4MoELayer)
+    layer.training = False
+    layer.dispatcher = SimpleNamespace(hopper_ep=False)
+    layer.ep_size = 1
+    layer.experts_per_rank = 16
+    layer._warm_expert_gemm(torch.device("cpu"), torch.bfloat16, 2816)
+    assert seen == [(torch.device("cpu"), rank_min)]
+
+
+def test_cooperative_capacity_respects_deepep_reserved_sms(monkeypatch):
+    occupancy_calls = []
+    launched = []
+
+    class _FakeDriver:
+        class CUdevice_attribute:
+            CU_DEVICE_ATTRIBUTE_COOPERATIVE_LAUNCH = 1
+
+        @staticmethod
+        def cuModuleLoadData(binary):
+            return (0, "mod")
+
+        @staticmethod
+        def cuModuleGetFunction(mod, name):
+            return (0, name)
+
+        @staticmethod
+        def cuCtxGetDevice():
+            return (0, 0)
+
+        @staticmethod
+        def cuDeviceGetAttribute(attr, dev):
+            return (0, 1)
+
+        @staticmethod
+        def cuOccupancyMaxActiveBlocksPerMultiprocessor(fn, threads, smem):
+            occupancy_calls.append((fn, threads))
+            return (0, 4)
+
+        @staticmethod
+        def CUstream(s):
+            return s
+
+        @staticmethod
+        def cuLaunchCooperativeKernel(fn, gx, gy, gz, bx, by, bz, smem, stream, params):
+            launched.append((fn, gx, bx))
+            return (0,)
+
+    monkeypatch.setattr(torch.cuda, "device", lambda _: nullcontext())
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda _: SimpleNamespace(cuda_stream=0))
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _: SimpleNamespace(multi_processor_count=132))
+
+    module = runtime.Module.__new__(runtime.Module)
+    module.driver = _FakeDriver
+    module.device = torch.device("cpu")
+    module.module = "mod"
+    module._functions = {}
+    module._capacities = {}
+    module._sm_count = None
+
+    reserved = [0]
+    monkeypatch.setattr(runtime, "_reserved_sms_provider", lambda: reserved[0])
+
+    assert module.capacity("route", 256) == 4 * 132
+    reserved[0] = 24
+    assert module.capacity("route", 256) == 4 * (132 - 24)
+    reserved[0] = 80
+    assert module.capacity("route", 256) == 4 * (132 - 80)
+    reserved[0] = 132
+    assert module.capacity("route", 256) == 4
+    reserved[0] = 200
+    assert module.capacity("route", 256) == 4
+    # per_sm occupancy is queried once and cached while SM reservation stays live.
+    assert occupancy_calls == [(b"route", 256)]
+
+    reserved[0] = 80
+    with pytest.raises(ValueError, match="Grid exceeds cooperative launch capacity"):
+        module.launch("route", 4 * 52 + 1, 256, (), cooperative=True)
+    module.launch("route", 4 * 52, 256, (), cooperative=True)
+    assert launched == [(b"route", 208, 256)]
+
+
+def test_deepep_backends_drive_cooperative_sm_reservation(monkeypatch):
+    from halo.distributed.expert_parallel.deepep import backends as backends_mod
+
+    class _FakeElastic:
+        def __init__(self, group, *, num_max_tokens_per_rank, **kwargs):
+            self.capacity = num_max_tokens_per_rank
+
+        def get_theoretical_num_sms(self, num_experts, num_topk):
+            return 24
+
+        def destroy(self):
+            pass
+
+    class _FakeLegacy:
+        num_sms = 20
+
+        @classmethod
+        def set_num_sms(cls, n):
+            cls.num_sms = n
+
+        @classmethod
+        def get_dispatch_config(cls, ep_size):
+            return SimpleNamespace(get_nvl_buffer_size_hint=lambda h, ep: 1024)
+
+        @classmethod
+        def get_combine_config(cls, ep_size):
+            return SimpleNamespace(get_nvl_buffer_size_hint=lambda h, ep: 1024)
+
+        def __init__(self, group, **kwargs):
+            pass
+
+        def destroy(self):
+            pass
+
+    monkeypatch.setattr(backends_mod, "deep_ep", lambda: SimpleNamespace(ElasticBuffer=_FakeElastic, Buffer=_FakeLegacy))
+    monkeypatch.setattr(backends_mod._Arena, "_registry", {})
+    monkeypatch.setattr(backends_mod, "DEEPEP_NUM_SMS", 0)
+    monkeypatch.setattr(backends_mod, "has_process_group", lambda: False)
+    monkeypatch.setattr(backends_mod, "_deepep_env_configured", True)
+    monkeypatch.setattr(backends_mod._ElasticBackend, "_resolve_capacity", lambda self, n, k: n)
+    monkeypatch.setattr(runtime, "_reserved_sms_provider", backends_mod.resolved_deepep_sms)
+
+    assert runtime.reserved_sms() == 0
+
+    elastic_disp = SimpleNamespace(
+        hidden_dim=2816,
+        dispatch_group=object(),
+        spans_domains=False,
+        ep_size=8,
+        num_experts=128,
+        ep_config=SimpleNamespace(expert_tp_size=1),
+    )
+    elastic = backends_mod._ElasticBackend(elastic_disp)
+    elastic.ensure(256, 8, deterministic=False)
+    assert elastic._resolved_num_sms == 24
+    assert runtime.reserved_sms() == 24
+
+    backends_mod.free_all_ep_buffers()
+    assert runtime.reserved_sms() == 0
+
+    legacy_disp = SimpleNamespace(
+        hidden_dim=2816,
+        dispatch_group=object(),
+        spans_domains=False,
+        ep_size=8,
+        num_experts=128,
+        legacy_sms=80,
+        ep_config=SimpleNamespace(expert_tp_size=1),
+    )
+    legacy = backends_mod._LegacyBackend(legacy_disp)
+    monkeypatch.setenv("HALO_OPT_INTRANODE_LEGACY_EP", "1")
+    legacy.ensure(256, 8, deterministic=False)
+    assert legacy._resolved_num_sms == 80
+    assert runtime.reserved_sms() == 80
+
+    backends_mod.free_all_ep_buffers()
+    assert runtime.reserved_sms() == 0
 
 
 if __name__ == "__main__":

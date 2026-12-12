@@ -93,30 +93,44 @@ def verify(name, device, module):
         _verify_adam(device, module)
 
 
+_UNITS = (
+    ("experts", ("route", "combine", "scatter_grad", "glu", "residual"), "route"),
+    ("adamw", ("clip_adamw",), "clip_adamw"),
+)
+
+
 @cache
-def _warm(device):
-    if torch.cuda.get_device_capability(device) not in BF16_TARGETS:
-        return
-    for name, entries, cooperative in (
-        ("experts", ("route", "combine", "scatter_grad", "glu", "residual"), "route"),
-        ("adamw", ("clip_adamw",), "clip_adamw"),
-    ):
-        try:
-            module = runtime.load_module(name, device)
-            if module is None:
-                continue
-            for entry in entries:
-                module.function(entry)
-            if not module.capacity(cooperative, 256):
-                raise RuntimeError("Cooperative launch unavailable")
-            runtime.check_and_publish(name, device, module, verify)
-        except (ImportError, OSError, RuntimeError, ValueError, TypeError, AttributeError, AssertionError) as exc:
-            logger.warning("Keeping native operations for %s on %s (%s)", name, device, exc)
+def _warm(device, agree=None):
+    candidates = {}
+    if torch.cuda.get_device_capability(device) in BF16_TARGETS:
+        for name, entries, cooperative in _UNITS:
+            try:
+                module = runtime.load_module(name, device)
+                if module is None:
+                    continue
+                for entry in entries:
+                    module.function(entry)
+                if not module.capacity(cooperative, 256):
+                    raise RuntimeError("Cooperative launch unavailable")
+                runtime.check_module(name, device, module, verify)
+                candidates[name] = module
+            except (ImportError, OSError, RuntimeError, ValueError, TypeError, AttributeError, AssertionError) as exc:
+                logger.warning("Keeping native operations for %s on %s (%s)", name, device, exc)
+    names = tuple(name for name, _, _ in _UNITS)
+    local = [int(name in candidates) for name in names]
+    agreed = local if agree is None else agree(local)
+    for name, enabled in zip(names, agreed, strict=True):
+        if enabled:
+            runtime.publish(name, device, candidates[name])
+        else:
+            runtime.unpublish(name, device)
+            if name in candidates:
+                logger.warning("Keeping native operations for %s on %s (declined by a peer rank)", name, device)
 
 
-def warm_experts(device):
+def warm_experts(device, agree=None):
     device = torch.device(device)
     if device.type == "cuda" and torch.cuda.is_available() and cuda_nvrtc_enabled():
         if device.index is None:
             device = torch.device("cuda", torch.cuda.current_device())
-        _warm(device)
+        _warm(device, agree)

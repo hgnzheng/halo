@@ -174,10 +174,12 @@ class _SharedGeGLU(torch.autograd.Function):
             # Keep the autograd node on the caller's stream. FSDP consumes and frees the
             # parameter gradients there. The decoder joins the forward before the residual.
             current = torch.cuda.current_stream(x.device)
-            # Allocate both long-lived outputs on the consumer. The decoder owns x
-            # and the weights until its unconditional join, also on transport errors.
+            # Allocate both long-lived outputs on the consumer and pin them to dense_stream
+            # so checkpointed no_grad passes cannot recycle gu before dense_stream finishes.
             live = (torch.empty_like(flat), x.new_empty((2, flat.size(0), gate.size(0))))
             dense_stream.wait_stream(current)
+            for tensor in live:
+                tensor.record_stream(dense_stream)
             try:
                 with torch.cuda.stream(dense_stream):
                     y, gu = pool.run(_mlp_forward, flat, gate, up, down, live=live)

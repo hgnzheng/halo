@@ -3,6 +3,7 @@
 from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import patch
+import weakref
 
 import pytest
 import torch
@@ -100,9 +101,65 @@ def test_dense_fork_joins_after_experts_even_on_error(streams, monkeypatch, fail
                 decoder._decoder(*args)
         else:
             assert torch.equal(decoder._decoder(*args), gold)
-    assert streams == ["fork", "enter", "exit", "experts", "join"] + (
+    assert streams == ["fork", "side", "side", "enter", "exit", "experts", "join"] + (
         [] if fail else ["residual"]
     )
+
+
+@pytest.mark.parametrize("grad_enabled", [True, False])
+def test_shared_geglu_records_dense_stream_on_all_live_tensors(monkeypatch, grad_enabled):
+    """Every tensor in live (both y and gu) must record dense_stream, including under no_grad checkpointing."""
+    mlp = _MLP().bfloat16()
+    x = torch.randn((1, 3, 8), dtype=torch.bfloat16, requires_grad=grad_enabled)
+    gold = mlp(x).detach()
+    layer = SimpleNamespace(mlp=mlp)
+
+    monkeypatch.setenv("HALO_OPT_GEMMA4_GRAPH", "1")
+    monkeypatch.setenv("HALO_OPT_GEMMA4_DENSE_FP8", "0")
+    scope = SimpleNamespace(grad_enabled=True)
+    assert dense.install_gemma_dense([layer], checkpoint_scope=lambda: scope) == 1
+    monkeypatch.setattr(dense, "capability", lambda device: (9, 0))
+    monkeypatch.setattr(dense, "_glu_forward", lambda g, u, combine: gelu_tanh_mul_eager(g, u))
+
+    parent = SimpleNamespace(wait_stream=lambda other: None)
+    side = SimpleNamespace(wait_stream=lambda other: None)
+    recorded = []
+    live_info = {}
+
+    @contextmanager
+    def activate(stream):
+        assert stream is side
+        yield
+
+    def record(tensor, stream):
+        recorded.append((tensor.data_ptr(), tuple(tensor.shape), stream))
+
+    def run_pool(op, *args, **kwargs):
+        live = kwargs["live"]
+        live_info["ptrs"] = [t.data_ptr() for t in live]
+        live_info["shapes"] = [tuple(t.shape) for t in live]
+        live_info["gu_ref"] = weakref.ref(live[1])
+        live_info["recorded_before_run"] = list(recorded)
+        return op(*args, **kwargs)
+
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: parent)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(torch.cuda, "stream", activate)
+    monkeypatch.setattr(torch.Tensor, "record_stream", record)
+    monkeypatch.setattr(mlp._halo_graph_pool, "run", run_pool)
+
+    with patch.object(torch.Tensor, "is_cuda", True), torch.set_grad_enabled(grad_enabled):
+        out = mlp(x, dense_stream=side)
+
+    assert torch.equal(out.detach(), gold)
+    assert live_info["shapes"] == [(3, 8), (2, 3, 4)]
+    expected = list(zip(live_info["ptrs"], live_info["shapes"], (side, side), strict=True))
+    assert live_info["recorded_before_run"] == expected
+    assert recorded == expected
+    if grad_enabled:
+        assert live_info["gu_ref"]() is not None
+    else:
+        assert live_info["gu_ref"]() is None
 
 
 @pytest.mark.parametrize("early", [True, False])
