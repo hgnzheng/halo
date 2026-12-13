@@ -614,5 +614,32 @@ def test_combined_table_upload(monkeypatch, width):
     assert len(transfers) == 1
 
 
+def test_release_cache_before_first_state_flushes_only_once_on_high_fragmentation(monkeypatch):
+    p = torch.nn.Parameter(torch.zeros(16, dtype=torch.bfloat16))
+    opt = adamw_bf16.AdamWBF16([{"params": [p], "param_names": ["w"]}])
+    flushes = []
+    mem = {"reserved": 60 << 30, "allocated": 10 << 30}
+    monkeypatch.setattr(adamw_bf16.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(adamw_bf16.torch.cuda, "memory_reserved", lambda dev: mem["reserved"])
+    monkeypatch.setattr(adamw_bf16.torch.cuda, "memory_allocated", lambda dev: mem["allocated"])
+    monkeypatch.setattr(adamw_bf16.torch.cuda, "empty_cache", lambda: flushes.append(1))
+
+    # CPU device: never flushes.
+    opt._release_cache_before_first_state(torch.device("cpu"))
+    assert flushes == []
+    # CUDA with low unallocated cache (<= 4 GiB): never flushes.
+    mem["reserved"] = 14 << 30
+    opt._release_cache_before_first_state(torch.device("cuda:0"))
+    assert flushes == []
+    # CUDA on step 1 (empty state) with > 4 GiB unallocated cache: flushes.
+    mem["reserved"] = 60 << 30
+    opt._release_cache_before_first_state(torch.device("cuda:0"))
+    assert len(flushes) == 1
+    # Steps 2+ (non-empty state): never flushes.
+    opt.state[p] = {"step": 1}
+    opt._release_cache_before_first_state(torch.device("cuda:0"))
+    assert len(flushes) == 1
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

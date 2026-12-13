@@ -86,5 +86,61 @@ def test_peer_pressure_rollback_survives_replan(monkeypatch):
     assert callback.retained == 24
 
 
+def test_step_end_cache_flush_on_shrink_and_long_seq_fragmentation(monkeypatch):
+    layers = [SimpleNamespace(_gradient_checkpointing_func=SimpleNamespace(_ep_scoped=True)) for _ in range(24)]
+    model = SimpleNamespace(config=SimpleNamespace(), parameters=lambda: ())
+    flushes = []
+    alloc = {"value": 15 * GIB}
+    monkeypatch.setattr(memory, "plan_layers", lambda model: layers)
+    monkeypatch.setattr(memory, "rank_min", lambda limits: limits)
+    monkeypatch.setattr(memory.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(memory.torch.cuda, "empty_cache", lambda: flushes.append(1))
+    monkeypatch.setattr(memory.torch.cuda, "memory_allocated", lambda: alloc["value"])
+
+    # 8k stays untouched even if reserved is close to ceiling.
+    monkeypatch.setattr(memory, "memory_snapshot", lambda: Memory(80 * GIB, 2 * GIB, reserved=74 * GIB))
+    monkeypatch.setattr(memory.torch.cuda, "max_memory_allocated", lambda: 50 * GIB)
+    cb8 = memory.GptOssMemory(8192)
+    cb8.on_train_begin(None, None, None, model)
+    cb8.on_step_end(None, None, None, model)
+    cb8.on_step_end(None, None, None, model)
+    cb8.on_step_end(None, None, None, model)
+    assert flushes == []
+
+    # 32k flushes when step-2 replan shrinks retained (3 -> 2) and when fragmentation threatens ceiling.
+    snap = {"value": Memory(round(79.22 * GIB), round(77.01 * GIB))}
+    peak = {"value": 67701480448}
+    alloc["value"] = 19 * GIB  # Matches resident + 3x pending at train_begin when model.parameters() is empty.
+    monkeypatch.setattr(memory, "memory_snapshot", lambda: snap["value"])
+    monkeypatch.setattr(memory.torch.cuda, "max_memory_allocated", lambda: peak["value"])
+    cb32 = memory.GptOssMemory(32768)
+    cb32.on_train_begin(None, None, None, model)
+    assert cb32.retained == 3
+    alloc["value"] = 15 * GIB
+    # Step 1: high fragmentation (fresh < 2 GiB, reserved - allocated > 4 GiB) triggers flush.
+    snap["value"] = Memory(round(79.22 * GIB), round(2.6 * GIB), reserved=round(71.94 * GIB))
+    cb32.on_step_end(None, None, None, model)
+    assert len(flushes) == 1
+    # Step 2: replan shrinks 3 -> 2 and flushes even when fresh >= 2 GiB.
+    snap["value"] = Memory(round(79.22 * GIB), round(14.54 * GIB), reserved=round(60.0 * GIB))
+    cb32.on_step_end(None, None, None, model)
+    assert cb32.retained == 2
+    assert len(flushes) == 2
+    # Step 3: healthy fresh >= 2 GiB does NOT flush.
+    cb32.on_step_end(None, None, None, model)
+    assert len(flushes) == 2
+    # Step 4: fragmentation hits ceiling (fresh < 2 GiB) -> flushes.
+    snap["value"] = Memory(round(79.22 * GIB), round(2.6 * GIB), reserved=round(71.94 * GIB))
+    cb32.on_step_end(None, None, None, model)
+    assert len(flushes) == 3
+    # Step 5: pressure rollback to retained == 0 flushes, and subsequent fragmentation still flushes at retained == 0.
+    monkeypatch.setattr(memory, "rank_min", lambda limits: [0])
+    cb32.on_step_end(None, None, None, model)
+    assert cb32.retained == 0
+    assert len(flushes) == 4
+    cb32.on_step_end(None, None, None, model)
+    assert len(flushes) == 5
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

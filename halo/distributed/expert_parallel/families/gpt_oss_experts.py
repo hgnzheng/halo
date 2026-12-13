@@ -5,7 +5,7 @@ import torch.nn.functional as F
 from torch.autograd.function import once_differentiable
 
 from halo.kernels.cuda_nvrtc.experts import permute
-from halo.kernels.fused_glu import _glu_backward, _glu_forward, _gptoss_launch
+from halo.kernels.fused_glu import _glu_backward, _glu_forward, _gptoss_launch, _shares_storage
 from halo.kernels.grouped_mm import grouped_product
 from halo.kernels.lowp.deepgemm import ensure_contiguous_alignment
 from halo.kernels.lowp.routed_fp8 import Received, fp8_down, fp8_gate_up, pack_rows, unpack_rows
@@ -49,12 +49,20 @@ def _projections(owner, x, idx, groups, ends, received, gate, up, down, bg, bu):
     return g, u, y
 
 
-def _activation_backward(g, u, da, combine, bg, bu, groups):
+def _activation_backward(g, u, da, combine, bg, bu, groups, *, inplace=False):
     # Interleaved fused gate_up passes u=None; separate projections pass both halves.
     if u is None:
         if g.dtype == torch.bfloat16:
-            act = g.new_empty((g.size(0), g.size(1) // 2))
-            dgu, _ = _gptoss_launch(g, None, combine, (bg, None, groups), da, activation=act)
+            width = g.size(1) // 2
+            reuse_da = (
+                inplace
+                and da.is_contiguous()
+                and da.dtype == g.dtype
+                and da.shape == (g.size(0), width)
+                and not _shares_storage(da, g, bg, groups)
+            )
+            act = da if reuse_da else g.new_empty((g.size(0), width))
+            dgu, _ = _gptoss_launch(g, None, combine, (bg, None, groups), da, activation=act, inplace=inplace)
             return dgu, None, act
         gh, uh = g[:, ::2].contiguous(), g[:, 1::2].contiguous()
         dg, du, act = torch.empty_like(gh), torch.empty_like(uh), torch.empty_like(gh)
@@ -74,8 +82,15 @@ def _activation_backward(g, u, da, combine, bg, bu, groups):
         )
         return torch.stack((dg, du), dim=-1).flatten(-2), None, act
     if g.dtype == torch.bfloat16:
-        act = g.new_empty(g.shape)
-        dg, du = _gptoss_launch(g, u, combine, (bg, bu, groups), da, activation=act)
+        reuse_da = (
+            inplace
+            and da.is_contiguous()
+            and da.dtype == g.dtype
+            and da.shape == g.shape
+            and not _shares_storage(da, g, u, bg, bu, groups)
+        )
+        act = da if reuse_da else g.new_empty(g.shape)
+        dg, du = _gptoss_launch(g, u, combine, (bg, bu, groups), da, activation=act, inplace=inplace)
         return dg, du, act
     dg = torch.empty_like(g, memory_format=torch.contiguous_format)
     du, act = torch.empty_like(dg), torch.empty_like(dg)
@@ -172,6 +187,11 @@ class GptOssExperts(torch.autograd.Function):
 
         x, gate, up, down, bg, bu, bd, g, u, y, idx, sw, groups, ends, inverse, dest = ctx.saved_tensors
         ctx.maybe_clear_saved_tensors()
+        saved_cleared = False
+        try:
+            _ = ctx.saved_tensors
+        except RuntimeError:
+            saved_cleared = True
         counts = ctx.counts
         if ctx.replay_owner is None:
             recv = ctx.backend.combine_backward(grad.contiguous(), ctx.handle)
@@ -188,7 +208,8 @@ class GptOssExperts(torch.autograd.Function):
             recv_w = F.pad(ds.float(), (0, 1)).gather(0, dest).view(ctx.weight_shape)
         del recv, y
         da = grouped_product(dy, down.mT, offs=ends, counts=counts)
-        dg, du, act = _activation_backward(g, u, da, ctx.combine, bg, bu, groups)
+        inplace = ctx.replay_owner is not None or saved_cleared
+        dg, du, act = _activation_backward(g, u, da, ctx.combine, bg, bu, groups, inplace=inplace)
         del g, u, da
         dx_sorted = grouped_product(dg, gate.mT, offs=ends, counts=counts)
         if du is not None:
@@ -241,5 +262,5 @@ def warm_gpt_oss_experts(owner, device, hidden):
     output = gather_reduce_rows(y, inverse, sw, bias=owner.down_proj_bias, groups=groups)
     weighted_unpermute_grads(output, y, sw, idx, bias=owner.down_proj_bias, groups=groups)
     _activation_backward(
-        g, u, torch.zeros_like(g, memory_format=torch.contiguous_format), owner._gptoss_glu, bg, bu, groups
+        g, u, torch.zeros_like(y, memory_format=torch.contiguous_format), owner._gptoss_glu, bg, bu, groups, inplace=True
     )

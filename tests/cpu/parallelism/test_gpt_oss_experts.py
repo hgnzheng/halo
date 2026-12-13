@@ -14,7 +14,7 @@ from transformers.models.gpt_oss.modeling_gpt_oss import GptOssConfig, GptOssTop
 from halo.distributed.expert_parallel.deepep import backends, dispatcher
 from halo.distributed.expert_parallel.families import gpt_oss_experts as experts
 from halo.distributed.expert_parallel.families.gpt_oss import EPGptOssMoELayer
-from halo.kernels.fused_glu import ExpertBiasedGLU, GluCombine
+from halo.kernels.fused_glu import ExpertBiasedGLU, GluCombine, _gptoss_launch
 from halo.kernels.grouped_mm import segmented_product
 from halo.kernels.lowp.routed_fp8 import Received, _cast_nt
 from halo.kernels.moe_permute import _gather_reduce_kernel, _weighted_unpermute_bwd_kernel
@@ -367,6 +367,97 @@ _fused_interleaved_experts_uses_six_grouped_mm()
 print('FUSED_INTERLEAVED_OK:')
 """
     assert probe_findings(script, "FUSED_INTERLEAVED_OK:") == []
+
+
+def _inplace_activation_backward_parity():
+    torch.manual_seed(17)
+    combine = GluCombine.gptoss(1.702, 7.0)
+    # Cover width > BLOCK (2880) and non-multiple tail (130), plus values outside +/-limit.
+    for rows, width in ((5, 2880), (7, 130)):
+        pair = (torch.randn(rows, width * 2, dtype=torch.bfloat16) * 6.0).contiguous()
+        bg_packed = torch.randn(4, width * 2, dtype=torch.bfloat16)
+        dy = torch.randn(rows, width, dtype=torch.bfloat16)
+        for dtype in (torch.int32, torch.int64):
+            ids = torch.arange(rows, dtype=dtype) % 4
+            # Packed interleaved [g0, u0, g1, u1, ...]
+            ref_dgu, ref_du, ref_act = experts._activation_backward(
+                pair.clone(), None, dy.clone(), combine, bg_packed, None, ids, inplace=False
+            )
+            g_in = pair.clone()
+            da_in = dy.clone()
+            dgu, du, act = experts._activation_backward(
+                g_in, None, da_in, combine, bg_packed, None, ids, inplace=True
+            )
+            assert du is None and ref_du is None
+            assert dgu is g_in and act is da_in
+            assert torch.equal(dgu, ref_dgu)
+            assert torch.equal(act, ref_act)
+
+            # Separate contiguous (g, u)
+            g_sep = pair[:, ::2].contiguous()
+            u_sep = pair[:, 1::2].contiguous()
+            bg = bg_packed[:, ::2].contiguous()
+            bu = bg_packed[:, 1::2].contiguous()
+            ref_dg, ref_du, ref_act = experts._activation_backward(
+                g_sep.clone(), u_sep.clone(), dy.clone(), combine, bg, bu, ids, inplace=False
+            )
+            g_in, u_in, da_in = g_sep.clone(), u_sep.clone(), dy.clone()
+            dg, du, act = experts._activation_backward(g_in, u_in, da_in, combine, bg, bu, ids, inplace=True)
+            assert dg is g_in and du is u_in and act is da_in
+            assert torch.equal(dg, ref_dg) and torch.equal(du, ref_du) and torch.equal(act, ref_act)
+
+            # Stride-2 interleaved views share storage: dg/du stay out-of-place, da still reuses in-place.
+            shared = pair.clone()
+            g_v, u_v = shared[:, ::2], shared[:, 1::2]
+            da_in = dy.clone()
+            dg_v, du_v, act_v = experts._activation_backward(g_v, u_v, da_in, combine, bg, bu, ids, inplace=True)
+            assert dg_v is not g_v and du_v is not u_v and act_v is da_in
+            assert torch.equal(shared, pair)
+            assert torch.equal(dg_v, ref_dg) and torch.equal(du_v, ref_du) and torch.equal(act_v, ref_act)
+
+    # Aliasing guard: non-contiguous grad cannot be overwritten in place as activation.
+    g_small = torch.randn(4, 32, dtype=torch.bfloat16)
+    bad_grad = torch.randn(16, 4, dtype=torch.bfloat16).t()
+    with pytest.raises(ValueError, match="Cannot overwrite grad in place"):
+        _gptoss_launch(g_small, None, combine, grad=bad_grad, activation=bad_grad, inplace=True)
+
+
+def _retain_graph_preserves_saved_gate_up():
+    log = []
+    owner = _owner(log, False)
+    gen = torch.Generator().manual_seed(29)
+    ids = torch.tensor([[0, 2], [2, -1], [0, 1], [1, -1]])
+    x = torch.randn(len(ids), 16, generator=gen, dtype=torch.bfloat16, requires_grad=True)
+    w = torch.randn(*ids.shape, generator=gen, dtype=torch.float32, requires_grad=True)
+    gu = torch.randn(4, 16, 32, generator=gen, dtype=torch.bfloat16, requires_grad=True)
+    down = torch.randn(4, 16, 16, generator=gen, dtype=torch.bfloat16, requires_grad=True)
+    bg = torch.randn(4, 32, generator=gen, dtype=torch.bfloat16, requires_grad=True)
+    bd = torch.randn(4, 16, generator=gen, dtype=torch.bfloat16, requires_grad=True)
+    with (
+        patch.object(dispatcher, "deep_ep", lambda: SimpleNamespace(topk_idx_t=torch.int64)),
+        patch.object(experts, "grouped_product", segmented_product),
+    ):
+        out = experts.GptOssExperts.apply(x, ids, w, gu, None, down, bg, None, bd, owner)
+        grad = torch.randn(out.shape, generator=gen, dtype=torch.bfloat16)
+        first = torch.autograd.grad(out, (x, w, gu, down, bg, bd), grad, retain_graph=True)
+        second = torch.autograd.grad(out, (x, w, gu, down, bg, bd), grad, retain_graph=False)
+    for a, b in zip(first, second, strict=True):
+        assert torch.equal(a, b)
+
+
+def test_inplace_activation_backward_is_bit_exact_and_retain_graph_safe():
+    script = """
+import os
+os.environ['TRITON_INTERPRET']='1'
+from tests.cpu.parallelism.test_gpt_oss_experts import (
+    _inplace_activation_backward_parity,
+    _retain_graph_preserves_saved_gate_up,
+)
+_inplace_activation_backward_parity()
+_retain_graph_preserves_saved_gate_up()
+print('INPLACE_GLU_OK:')
+"""
+    assert probe_findings(script, "INPLACE_GLU_OK:") == []
 
 
 if __name__ == "__main__":

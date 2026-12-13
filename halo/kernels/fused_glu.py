@@ -356,6 +356,8 @@ def _gptoss_swiglu(
     BLOCK: tl.constexpr,
     PACKED: tl.constexpr,
     STEP: tl.constexpr,
+    IN_PLACE_G: tl.constexpr = False,
+    IN_PLACE_Y: tl.constexpr = False,
 ):
     # One contiguous tile per program, even across row boundaries. A packed
     # projection owns both halves, whereas two stride-two views need separate gradients.
@@ -385,29 +387,68 @@ def _gptoss_swiglu(
         g = round_bf16(g + bg_v).to(tl.float32)
         u = round_bf16(u + bu_v).to(tl.float32)
     a, b, c, sig, _ = _clamped_glu_terms(g, u, alpha, limit, False, True)
-    # Backward can also reconstruct the input for the down-projection weight gradient.
-    if Y is not None:
-        tl.store(Y + i, round_bf16(a * b), mask)
     if DY is not None:
         dy = tl.load(DY + i, mask, other=0).to(tl.float32)
+    # Backward can also reconstruct the input for the down-projection weight gradient.
+    if IN_PLACE_Y:
+        tl.store(DY + i, round_bf16(a * b), mask)
+    elif Y is not None:
+        tl.store(Y + i, round_bf16(a * b), mask)
+    if DY is not None:
         dg = round_bf16(tl.where(g <= limit, dy * b * (sig + c * alpha * sig * (1.0 - sig)), 0.0))
         du = round_bf16(tl.where((u >= -limit) & (u <= limit), dy * a, 0.0))
         if PACKED:
-            tl.store(DG + j, tl.reshape(tl.join(dg, du), (BLOCK * 2,)), j < 2 * size)
+            pair_grad = tl.reshape(tl.join(dg, du), (BLOCK * 2,))
+            if IN_PLACE_G:
+                tl.store(G + j, pair_grad, j < 2 * size)
+            else:
+                tl.store(DG + j, pair_grad, j < 2 * size)
         else:
-            tl.store(DG + i, dg, mask)
-            tl.store(DU + i, du, mask)
+            if IN_PLACE_G:
+                tl.store(G + i, dg, mask)
+                tl.store(U + i, du, mask)
+            else:
+                tl.store(DG + i, dg, mask)
+                tl.store(DU + i, du, mask)
 
 
-def _gptoss_launch(gate, up, combine, biases=(None, None, None), grad=None, *, activation=None):
+def _shares_storage(tensor: torch.Tensor, *others: torch.Tensor | None) -> bool:
+    ptr = tensor.untyped_storage().data_ptr()
+    if ptr == 0:
+        return False
+    return any(other is not None and other.untyped_storage().data_ptr() == ptr for other in others)
+
+
+def _gptoss_launch(gate, up, combine, biases=(None, None, None), grad=None, *, activation=None, inplace=False):
     packed = up is None
     rows, width = gate.shape
     if packed:
         width //= 2
     bg, bu, ids = biases
-    y = gate.new_empty((rows, width)) if grad is None else activation
-    dg = gate.new_empty(gate.shape) if grad is not None else None
-    du = gate.new_empty(up.shape) if grad is not None and not packed else None
+    if grad is None:
+        y = gate.new_empty((rows, width))
+        dg = du = grad_arg = None
+        in_place_g = in_place_y = False
+    else:
+        grad_arg = grad.contiguous()
+        in_place_y = bool(
+            activation is grad
+            and grad.is_contiguous()
+            and grad.dtype == gate.dtype
+            and grad.shape == (rows, width)
+            and not _shares_storage(grad, gate, up, bg, bu, ids)
+        )
+        if activation is grad and not in_place_y:
+            raise ValueError("Cannot overwrite grad in place when it is non-contiguous, mismatched or aliased")
+        y = None if in_place_y else activation
+        in_place_g = bool(
+            inplace
+            and gate.is_contiguous()
+            and not _shares_storage(gate, grad_arg, y, bg, bu, ids)
+            and (packed or (up.is_contiguous() and not _shares_storage(up, gate, grad_arg, y, bg, bu, ids)))
+        )
+        dg = None if in_place_g else gate.new_empty(gate.shape)
+        du = None if (packed or in_place_g) else gate.new_empty(up.shape)
     block = 1024
     # Use the same Triton sigmoid and gradient rounding during replay.
     if rows and width:
@@ -418,7 +459,7 @@ def _gptoss_launch(gate, up, combine, biases=(None, None, None), grad=None, *, a
             bu,
             ids,
             y,
-            None if grad is None else grad.contiguous(),
+            grad_arg,
             dg,
             du,
             rows,
@@ -428,8 +469,12 @@ def _gptoss_launch(gate, up, combine, biases=(None, None, None), grad=None, *, a
             block,
             packed,
             gate.stride(1),
+            IN_PLACE_G=in_place_g,
+            IN_PLACE_Y=in_place_y,
         )
-    return y if grad is None else (dg, du)
+    if grad is None:
+        return y
+    return (gate if in_place_g else dg, None if packed else (up if in_place_g else du))
 
 
 class _InterleavedSwiGLU(torch.autograd.Function):

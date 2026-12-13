@@ -427,6 +427,17 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         self._use_triton = use_triton
         self._grad_scale: Tensor | None = None
 
+    def _release_cache_before_first_state(self, device: torch.device) -> None:
+        # Flush transient step-1 activation segments before allocating permanent moments so they do not
+        # split and permanently pin multi-GiB segments under the non-expandable CUDA allocator.
+        if (
+            not self.state
+            and device.type == "cuda"
+            and torch.cuda.is_available()
+            and torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device) > (4 << 30)
+        ):
+            torch.cuda.empty_cache()
+
     def _cuda_step(self, scale, skip, expert_ids=(), divisor=1):
         """Prepare a single descriptor table. Commit counters only after a successful launch."""
         first = next((p for g in self.param_groups for p in g["params"]), None)
@@ -445,6 +456,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         except ValueError:
             return False
         pipeline = self.update_pipeline
+        self._release_cache_before_first_state(first.device)
         updates, owners, states, wrappers = [], [], [], []
         for group in groups:
             for p, name in zip(group["params"], group["param_names"], strict=True):
@@ -529,6 +541,9 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         # The paths below run on the caller's stream and read state a pipelined update may still write.
         self.drain_updates()
         # A full launch goes out at once, so the GPU starts on it while the host builds the rest.
+        first = next((p for g in self.param_groups for p in g["params"]), None)
+        if first is not None:
+            self._release_cache_before_first_state(first.device)
         pending: dict[tuple, list[_FusedUpdate]] = defaultdict(list)
         fused_params = []
         for group in self.param_groups:

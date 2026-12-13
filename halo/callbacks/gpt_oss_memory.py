@@ -75,15 +75,29 @@ class GptOssMemory(TrainerCallback):
 
     def on_step_end(self, args, state, control, model=None, **kwargs):
         self.steps += 1
+        snap = None
+        flushed = False
         if self.steps == 2 and not self.pressure_rollback:
+            previous = self.retained
             self._plan(model, initial=False)
+            if self.retained < previous and torch.cuda.is_available():
+                torch.cuda.empty_cache()
+                flushed = True
         elif self.retained:
             # No local retry after an EP exchange. Evict between complete steps on every peer.
-            remaining = memory_snapshot().remaining(torch.cuda.max_memory_allocated())
+            snap = memory_snapshot()
+            remaining = snap.remaining(torch.cuda.max_memory_allocated())
             if not rank_min([remaining])[0]:
                 logger.warning("GPT-OSS activation reserve reached, restoring scoped checkpoints")
                 self.pressure_rollback = True
                 self._apply(model, 0)
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                flushed = True
+        if not flushed and self.tokens >= 16384 and torch.cuda.is_available():
+            snap = memory_snapshot() if snap is None else snap
+            if snap.fresh < (2 << 30) and snap.reserved - torch.cuda.memory_allocated() > (4 << 30):
+                torch.cuda.empty_cache()
 
     def _plan(self, model, *, initial):
         layers = plan_layers(model)
