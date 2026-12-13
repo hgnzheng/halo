@@ -60,6 +60,24 @@ def activation_budget(total, free, reserved, peak, inactive_split=0, *, peak_res
     return memory.remaining(max(peak, peak_reserved))
 
 
+def _alloc_retries():
+    return int((torch.cuda.memory_stats() or {}).get("num_alloc_retries", 0))
+
+
+def _plan_cost(options, modes):
+    return sum(cost for row, selected in zip(options, modes, strict=True) for m, cost, _ in row if m == selected)
+
+
+def _shed_budget(budget, used, retries, reserve):
+    """Reduce the active SAC budget monotonically after an allocator retry."""
+    effective = min(budget, used)
+    if effective <= 0:
+        return 0
+    unit = max(32 << 20, reserve // 2)
+    drop = max(effective // (4 if retries >= 2 else 8), unit)
+    return max(0, effective - drop)
+
+
 def prices(layer, kind, shape, live):
     batch, length = shape
     tokens = batch * length
@@ -127,6 +145,7 @@ def select_graphs(kinds, modes, options, budget, tokens):
 
 def plan_caches(shape, kinds, options, budget, *, hybrid, blocks):
     """Keep the original plan if every mixer saves state or the net measured saving is zero."""
+
     def solve(candidates):
         if hybrid:
             return hybrid_modes(shape, kinds, candidates, budget), []
@@ -138,8 +157,7 @@ def plan_caches(shape, kinds, options, budget, *, hybrid, blocks):
     baseline = [[choice for choice in row if choice[0] != STATE_ONLY] for row in options]
     modes, graphs = solve(baseline)
     if not budget or all(
-        mode in (3, 4) or len(row) == len(old)
-        for mode, row, old in zip(modes, options, baseline, strict=True)
+        mode in (3, 4) or len(row) == len(old) for mode, row, old in zip(modes, options, baseline, strict=True)
     ):
         return modes, graphs
 
@@ -288,6 +306,7 @@ class NemotronCheckpointing(TrainerCallback):
         self.overlap = False
         self.shape_token = None
         self.allocator_start = None
+        self.last_retries = 0
         self.profile = small_shape(shape)
         self.hopper = False
         self.native = False
@@ -427,23 +446,31 @@ class NemotronCheckpointing(TrainerCallback):
             return
         # A zero budget is final. The step-three call census is still useful,
         # but there are no optional caches left to evict on later steps.
-        # Sample all peers together after the initial plan and first cached step.
-        if self.steps > 3 and (not self.budget or self.steps % 4):
+        # Check every warmup step through step 5 so retry shedding finishes before measured steps,
+        # then sample periodically every four steps.
+        if self.steps > 3 and not self.budget:
+            return
+        if self.steps > 5 and self.steps % 4:
             return
         memory = memory_snapshot()
+        peak_alloc = torch.cuda.max_memory_allocated()
+        peak_reserved = torch.cuda.max_memory_reserved()
         headroom = activation_budget(
             memory.total,
             memory.free,
             memory.reserved,
-            torch.cuda.max_memory_allocated(),
+            peak_alloc,
             memory.inactive,
             fraction=memory.fraction,
-            peak_reserved=torch.cuda.max_memory_reserved() if self.hybrid else 0,
+            peak_reserved=peak_reserved if self.hybrid else 0,
         )
         if self.steps == 2:
             if len(self.samples) != len(self.original):
                 headroom = 0
-            self.budget, ceiling = rank_min([headroom, memory.ceiling])
+            reserved_headroom = memory.remaining(peak_reserved) if not self.hybrid and peak_reserved > 0 else headroom
+            self.budget, res_budget, ceiling = rank_min([headroom, reserved_headroom, memory.ceiling])
+            if not res_budget:
+                self.budget = 0
             if self.hopper and self.native and not self.hybrid and env_flag("HALO_NEMOTRON_LOW_LATENCY"):
                 if nemotron_fp8_enabled():
                     raise ValueError("Low-latency dispatch and FP8 transport are mutually exclusive")
@@ -468,7 +495,16 @@ class NemotronCheckpointing(TrainerCallback):
             self.overlap = not self.latency and 0 < workspace < self.budget
             if self.overlap:
                 self.budget -= workspace
-            logger.info("Nemotron expert overlap enabled=%s workspace=%d", self.overlap, workspace)
+            if not self.hybrid:
+                self.budget = min(self.budget, 2 * res_budget)
+            logger.info(
+                "Nemotron expert overlap enabled=%s workspace=%d reserved_headroom=%d peak_alloc=%d peak_reserved=%d",
+                self.overlap,
+                workspace,
+                res_budget,
+                peak_alloc,
+                peak_reserved,
+            )
             torch.cuda.synchronize()
             options = []
             layers = list(self.original)
@@ -499,25 +535,55 @@ class NemotronCheckpointing(TrainerCallback):
                     "attention": (0, projection, attention, 0, us),
                     "expert": (0, 1, 1 + up, 1 + up + down, us + 1),
                 }[kind]
-                options.append([(m, cost, 2 * state if m == STATE_ONLY else savings[m]) for m, cost in choices.items()])
+                options.append(
+                    [(m, cost, 2 * state if m == STATE_ONLY else savings[m]) for m, cost in choices.items()]
+                )
             logger.info(
                 "Nemotron SAC samples=%d/%d memory=%s replay_us=%s", len(self.samples), len(layers), sizes, times
             )
             self.options = options
             self.samples.clear()
+            self.last_retries = _alloc_retries()
         else:
+            retries = _alloc_retries()
+            retry_delta = max(0, retries - self.last_retries)
+            self.last_retries = retries
             if self.steps == 3:
-                headroom, *seen = rank_min(
-                    [headroom, *(getattr(layer, "_nemotron_sac_calls", 0) for layer in self.original)]
+                headroom, neg_retries, reserve, *seen = rank_min(
+                    [
+                        headroom,
+                        -retry_delta,
+                        memory.reserve,
+                        *(getattr(layer, "_nemotron_sac_calls", 0) for layer in self.original),
+                    ]
                 )
                 logger.info("Nemotron SAC observed block calls %s", seen)
             else:
-                headroom = rank_min([headroom])[0]
-            if headroom > 0 or not self.budget:
+                headroom, neg_retries, reserve = rank_min([headroom, -retry_delta, memory.reserve])
+            retry_delta = -neg_retries
+            if not self.budget:
                 return
-            # A peer reached the safety reserve. Drop all optional caches on every rank.
-            self.budget = 0
-            self.overlap = False
+            if headroom <= 0:
+                # A peer reached the safety reserve. Drop all optional caches on every rank.
+                self.budget = 0
+                self.overlap = False
+                self.latency = False
+            elif retry_delta > 0:
+                used = _plan_cost(self.options, self.modes)
+                self.budget = _shed_budget(self.budget, used, retry_delta, reserve)
+                if not self.budget:
+                    self.overlap = False
+                    self.latency = False
+                logger.info(
+                    "Nemotron SAC shedding step=%d alloc_retries=%d used=%d new_budget=%d overlap=%s",
+                    self.steps,
+                    retry_delta,
+                    used,
+                    self.budget,
+                    self.overlap,
+                )
+            else:
+                return
         # Set aside graph memory before filling the budget with partial checkpoint caches.
         blocks = (
             self.hopper
@@ -571,6 +637,7 @@ class NemotronCheckpointing(TrainerCallback):
             self.shape_token = None
         self.original.clear()
         self.graphs.clear()
+        self.last_retries = 0
         clear_graphs()
         for module, original in self.forwards.items():
             module.forward = original
