@@ -207,7 +207,12 @@ def test_down_gradient_overlaps_input_grad_and_reverse_dispatch(streams, monkeyp
         maybe_clear_saved_tensors=lambda: None,
         saved_tensors=(x, None, up, down, gu, y, None, slots, slots, slots, None, None, act if retained else None),
     )
-    monkeypatch.setattr(block, "packed_route_grads", lambda dy, y, sw, idx: (dy, (dy * y).sum()))
+
+    def route(dy, y, sw, idx, *, reuse_output):
+        assert not reuse_output
+        return dy, (dy * y).sum()
+
+    monkeypatch.setattr(block, "packed_route_grads", route)
     monkeypatch.setattr(block, "gather_reduce_rows", lambda rows, inv: rows)
     monkeypatch.setattr(block, "_project", project)
     monkeypatch.setattr(block, "_wgrad", wgrad)

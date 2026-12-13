@@ -171,14 +171,17 @@ class MoEWeightedUnpermute(torch.autograd.Function):
         return dx, dw, None, None
 
 
-def packed_route_grads(grad_out, expert_out, weights, slots):
-    """One launch for sorted expert gradients and the original top-8 router gradient."""
-    result = scatter(grad_out, expert_out, weights, slots, packed_k=8)
+def packed_route_grads(grad_out, expert_out, weights, slots, *, reuse_output=False):
+    """Return expert and top-8 router gradients. Only a private recomputation may donate expert_out."""
+    result = scatter(grad_out, expert_out, weights, slots, packed_k=8, reuse_output=reuse_output)
     if result is not None:
         return result
     rows, hidden = expert_out.shape
+    # Triton stores the expert gradient before reading the output for the router dot product.
     de = torch.empty_like(expert_out)
     dr = grad_out.new_zeros((grad_out.shape[0], 8), dtype=torch.float32)
+    if not rows:
+        return de, dr
     _weighted_unpermute_bwd_kernel[(rows,)](
         grad_out,
         expert_out,

@@ -509,6 +509,18 @@ def _interpret():
     ref = torch.zeros_like(dr)
     ref.flatten()[[8, 12, 31]] = 256
     assert torch.equal(ref, dr)
+    # Missing NVRTC, odd widths and a misaligned input must all leave Triton's two buffers distinct.
+    for width, offset, module in ((128, 0, None), (7, 0, object()), (1025, 0, object()), (128, 1, object())):
+        grad = torch.ones((6, width), dtype=torch.bfloat16)
+        y = torch.full((4 * width + offset,), 2.0, dtype=grad.dtype)[offset:].view(4, width).detach()
+        with patch("halo.kernels.cuda_nvrtc.experts.warmed", return_value=module):
+            expected = moe_permute.packed_route_grads(grad, y, weights, slots)
+            actual = moe_permute.packed_route_grads(grad, y, weights, slots, reuse_output=True)
+        assert actual[0].data_ptr() != y.data_ptr() and (y == 2).all()
+        for got, want in zip(actual, expected, strict=True):
+            assert torch.equal(got.view(torch.uint8), want.view(torch.uint8))
+        assert torch.equal(actual[0], weights[:, None].expand_as(y))
+        assert (actual[1].flatten()[slots[slots >= 0]] == torch.tensor(2 * width).bfloat16()).all()
     small = torch.ones((128, 128), dtype=torch.bfloat16)
     rec = fp.restore_rows(*fp.dispatch_operand(small))
     assert torch.equal(rec, small)

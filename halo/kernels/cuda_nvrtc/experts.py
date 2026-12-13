@@ -110,7 +110,29 @@ def combine(y, inverse, gates=None, bias=None, groups=None):
     return out
 
 
-def scatter(grad, y, gates, idx, *, packed_k=0, bias=None, groups=None):
+def _can_reuse_output(y, grad, gates, idx):
+    # scatter_grad loads each pack before storing it. The read and write pitches must match.
+    if (
+        y.requires_grad
+        or y._base is not None
+        or y.stride() != (y.size(1), 1)
+        or y.untyped_storage().nbytes() != y.nbytes
+        or grad.size(1) != y.size(1)
+        or gates.dtype != torch.bfloat16
+        or (y.is_cuda and torch.cuda.is_current_stream_capturing())
+    ):
+        return False
+    start = y.data_ptr()
+    end = start + y.nbytes
+    for tensor in (grad, gates, idx):
+        storage = tensor.untyped_storage()
+        base = storage.data_ptr()
+        if base < end and start < base + storage.nbytes():
+            return False
+    return True
+
+
+def scatter(grad, y, gates, idx, *, packed_k=0, bias=None, groups=None, reuse_output=False):
     module = warmed("experts", grad)
     if (
         module is None
@@ -121,7 +143,10 @@ def scatter(grad, y, gates, idx, *, packed_k=0, bias=None, groups=None):
         or (bias is not None and (groups is None or not bias.is_contiguous()))
     ):
         return None
-    de = y.new_empty(y.shape)
+    reuse = (
+        reuse_output and packed_k == 8 and bias is None and groups is None and _can_reuse_output(y, grad, gates, idx)
+    )
+    de = y if reuse else y.new_empty(y.shape)
     dw = (
         grad.new_zeros((len(grad), packed_k), dtype=torch.float32)
         if packed_k

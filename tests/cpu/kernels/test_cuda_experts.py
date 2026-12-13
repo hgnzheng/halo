@@ -12,8 +12,9 @@ import torch
 
 from halo.distributed.expert_parallel.deepep import backends as backends_mod
 from halo.distributed.expert_parallel.families import gemma4 as gemma4_family
+from halo.distributed.expert_parallel.moe_layer import backward_overlap as block
 from halo.env import cuda_nvrtc_enabled
-from halo.kernels import gemma4_residual
+from halo.kernels import fused_glu, gemma4_residual, moe_permute
 from halo.kernels.cuda_nvrtc import experts, runtime, startup
 from halo.optimizers import adamw_bf16
 from halo.runtime.consensus import rank_min
@@ -260,6 +261,131 @@ def test_scatter_preserves_four_channel_sums_and_tail(monkeypatch, host, offset)
     de, dw = experts.scatter(grad, y, torch.ones(2), torch.tensor([1, 2]), packed_k=2)
     assert torch.equal(de, grad)
     assert torch.equal(dw, torch.tensor([[0.0, 1.0], [1.0, 0.0]]))
+
+
+@pytest.mark.parametrize("width", [4, 12, 1020, 1024, 1028, 2052, 2816, 2820])
+def test_packed_scatter_reuses_only_the_expert_output(monkeypatch, host, width):
+    monkeypatch.setattr(experts, "warmed", lambda *_: host)
+    torch.manual_seed(113)
+    # Pairs of distinct router slots read the same token. Negative slots read neither input.
+    slots = torch.tensor([7, -1, 16, 0, 9, -2, 23])
+    gates = torch.tensor([-0.0, 0, 0.25, 0.625, -0.375, 0, 0.125], dtype=torch.bfloat16)
+    grad = torch.randn(3, width + 4).bfloat16()[:, 4:]
+    y = torch.randn(len(slots), width).bfloat16()
+    y[slots < 0] = float("nan")
+    original = y.clone()
+    expected_de, expected_dr = moe_permute.packed_route_grads(grad, y, gates, slots)
+    assert expected_de.data_ptr() != y.data_ptr()
+    assert torch.equal(y.view(torch.int16), original.view(torch.int16))
+    de, dr = moe_permute.packed_route_grads(grad, y, gates, slots, reuse_output=True)
+    assert de is y
+    assert torch.equal(de.view(torch.int16), expected_de.view(torch.int16))
+    assert torch.equal(dr.view(torch.int32), expected_dr.view(torch.int32))
+    assert not de[slots < 0].count_nonzero()
+    assert dr.count_nonzero() == (slots >= 0).sum()
+
+
+@pytest.mark.parametrize("tokens", [0, 3])
+def test_empty_packed_scatter_skips_both_kernels(monkeypatch, tokens):
+    monkeypatch.setattr(experts, "warmed", lambda *_: object())
+    grad = torch.empty(tokens, 12, dtype=torch.bfloat16)
+    y = grad.new_empty((0, 12))
+    for reuse in (False, True):
+        de, dr = moe_permute.packed_route_grads(
+            grad, y, y.new_empty(0), torch.empty(0, dtype=torch.long), reuse_output=reuse
+        )
+        assert de is not y and de.shape == y.shape and de.dtype == y.dtype
+        assert torch.equal(dr, torch.zeros(tokens, 8)) and dr.dtype == torch.float32
+
+
+@pytest.mark.parametrize(
+    "case", ["grad", "gates", "idx", "view", "offset", "pitch", "requires_grad", "unpacked", "bias", "fp32"]
+)
+def test_scatter_rejects_unsafe_reuse(monkeypatch, host, case):
+    monkeypatch.setattr(experts, "warmed", lambda *_: host)
+    y = torch.ones(3, 16, dtype=torch.bfloat16)
+    grad = y.new_full((2, 16), 3)
+    gates = y.new_full((3,), 0.5)
+    idx = torch.tensor([0, 1, 0] if case == "unpacked" else [0, 1, 8])
+    bias = groups = None
+    # Offset and retyped inputs defeat a comparison of the tensors' first element pointers.
+    if case == "grad":
+        grad = y[1:]
+    elif case == "gates":
+        gates = y[1, :3]
+    elif case == "idx":
+        idx = y.view(torch.long)[1, :3].copy_(idx)
+    elif case == "view":
+        y = y.view_as(y)
+    elif case == "offset":
+        y = y.new_ones((4, 16))[1:].detach()
+    elif case == "pitch":
+        y = y.new_ones((3, 20))[:, :16].detach()
+    elif case == "requires_grad":
+        y.requires_grad_()
+    elif case == "bias":
+        bias, groups = y.new_ones((1, 16)), torch.zeros(3, dtype=torch.long)
+    elif case == "fp32":
+        gates = gates.float()
+    original = y.clone()
+    de, _ = experts.scatter(
+        grad, y, gates, idx, packed_k=0 if case == "unpacked" else 8, bias=bias, groups=groups, reuse_output=True
+    )
+    assert de.data_ptr() != y.data_ptr() and torch.equal(y, original)
+
+
+@pytest.mark.parametrize("budget,leased", [(1 << 20, False), (192, False), (1, False), (192, True)])
+def test_expert_block_reuses_only_private_recomputation(monkeypatch, host, budget, leased):
+    monkeypatch.setattr(experts, "warmed", lambda *_: host)
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _: 0)
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _: 0)
+    aliases = []
+    launch = host.launch
+
+    def observe(name, blocks, threads, args, **kwargs):
+        if name == "scatter_grad":
+            aliases.append(args[1] is args[6])
+        launch(name, blocks, threads, args, **kwargs)
+
+    monkeypatch.setattr(host, "launch", observe)
+    done = SimpleNamespace(current_stream_wait=lambda: None)
+    backend = SimpleNamespace(
+        combine_backward=lambda grad, handle: grad,
+        dispatch_backward_async=lambda dx, dr, handle: (dx, dr, done),
+    )
+    owner = SimpleNamespace(
+        dispatcher=SimpleNamespace(
+            hopper_ep=False,
+            backend=backend,
+            dispatch=lambda x, ids, w, owner: (x, ids, w, None, (3,)),
+            combine=lambda out, *args, **kwargs: out,
+        ),
+        experts_per_rank=1,
+        _require_recv_counts=lambda counts: counts,
+        _fused_glu_mul=fused_glu.GluCombine.gelu_tanh(),
+        _gemma_activation_budget=(budget, 1 << 30),
+    )
+    torch.manual_seed(31)
+    ids = torch.full((2, 8), -1, dtype=torch.long)
+    ids[0, :2] = ids[1, 3] = 0
+    x = torch.randn(2, 16, dtype=torch.bfloat16, requires_grad=True)
+    weights = torch.rand(2, 8, requires_grad=True)
+    up = torch.randn(1, 16, 16, dtype=x.dtype, requires_grad=True)
+    down = torch.randn(1, 8, 16, dtype=x.dtype, requires_grad=True)
+    result = block.GemmaExpertBlock.apply(x, ids, weights, up, down, owner)
+    # Three packed inputs and gate/up pairs cost 192 bytes. Saving y costs another 96.
+    saved = result.grad_fn.saved_tensors[5]
+    assert (saved is None) == (budget < 288)
+    if leased:
+        result.grad_fn._expert_output_lease = object()
+    grad = torch.randn_like(result)
+    inputs = (x, weights, up, down)
+    reference = torch.autograd.grad(result, inputs, grad, retain_graph=True)
+    for retain in (True, False):
+        actual = torch.autograd.grad(result, inputs, grad, retain_graph=retain)
+        for got, want in zip(actual, reference, strict=True):
+            assert torch.equal(got.view(torch.uint8), want.view(torch.uint8))
+    assert aliases == [False, False, saved is None and not leased]
 
 
 @pytest.mark.parametrize("clamp,interleaved", [(None, False), ((1.702, 2.0), False), ((1.702, 2.0), True)])

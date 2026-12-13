@@ -371,7 +371,9 @@ class GemmaExpertBlock(torch.autograd.Function):
         weight_stream = None
         if idx.numel():
             halves = gu.chunk(2, dim=-1)
-            if y is None:
+            reuse = not torch._C._autograd._get_current_graph_task_keep_graph()
+            recompute = y is None
+            if recompute:
                 with _span("expert_output_recompute"):
                     act = _glu_forward(*halves, ctx.activation)
                     y = _project(ctx, act, down, ends)
@@ -386,7 +388,9 @@ class GemmaExpertBlock(torch.autograd.Function):
             with _span("expert_input_grad"):
                 with _span("route_backward"):
                     if ctx.packed:
-                        de, ds = packed_route_grads(dy, y, sw, idx)
+                        # Only the BF16 down projection built in this backward owns a fresh output.
+                        private = recompute and reuse and not ctx.fp8 and ctx._expert_output_lease is None
+                        de, ds = packed_route_grads(dy, y, sw, idx, reuse_output=private)
                     else:
                         de, ds = weighted_unpermute_grads(dy, y, sw, idx)
                 del y
@@ -396,7 +400,6 @@ class GemmaExpertBlock(torch.autograd.Function):
                 with _span("down_dx"):
                     da = _project(ctx, de, down, ends, dgrad=True)
                 # Each thread reads its gate/up pair before replacing it with the two derivatives.
-                reuse = not torch._C._autograd._get_current_graph_task_keep_graph()
                 dg = gu if reuse else torch.empty_like(gu)
                 with _span("glu_backward"):
                     _glu_backward(*halves, da, *dg.chunk(2, dim=-1), ctx.activation, act=emit_act)
