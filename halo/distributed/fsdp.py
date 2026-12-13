@@ -4,6 +4,7 @@ multi-layer unit's hooks and :func:`complete_fsdp2_post_backward` drive FSDP2 in
 import functools
 import logging
 from collections.abc import Sequence
+from itertools import pairwise
 
 import torch
 import torch.distributed as dist
@@ -394,6 +395,22 @@ def apply_fsdp2_per_layer(
             sharded += 1 + sum(len(splits[index]) for index in unit)
         _shard(embed_backbone, reserved=root_reserved)
         sharded += 1
+        if (
+            not reshard_after_forward
+            and head is None
+            and getattr(getattr(model, "config", None), "model_type", None) == "gpt_oss"
+            and all(layer_calls.get(id(layer), 1) == 1 for layer in trunk)
+        ):
+            # Every group stays gathered until its backward, so a unit that starts the next unit's all-gather holds
+            # nothing longer: the collective runs beside the unit's own layers instead of ahead of the next one's.
+            chain = [embed_backbone, *(layers[unit[0]] for unit in units)]
+            for previous, following in pairwise(chain):
+                if (
+                    isinstance(previous, FSDPModule)
+                    and isinstance(following, FSDPModule)
+                    and previous._get_fsdp_state() is not following._get_fsdp_state()
+                ):
+                    previous.set_modules_to_forward_prefetch([following])
         if split_off and is_global_main_process():
             logger.info(
                 f"    - {len(split_off)} submodule(s) sharded as their own group for a uniform trainable "

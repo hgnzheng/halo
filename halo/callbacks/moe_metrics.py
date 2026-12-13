@@ -8,12 +8,14 @@ import json
 import logging
 from collections.abc import Sequence
 from functools import partial
+from pathlib import Path
 
 import torch
 import torch.distributed as dist
 from transformers import TrainerCallback
 
 from halo.checkpoint.format import MOE_EXPERT_TOKEN_COUNTS_FILE
+from halo.env import env_str
 from halo.hardware import current_device
 from halo.kernels.histogram import accumulate_bincount
 from halo.log import warn_once
@@ -285,6 +287,7 @@ class MoEMetricsCallback(MoELoadMetricsBase):
         self._model_type: str | None = None
         self._warned_logits_only: set = set()
         self._warned_empty = False
+        self._dump_started = False
 
     def on_train_begin(self, args, state, control, **kwargs):
         model = kwargs.get("model")
@@ -318,6 +321,7 @@ class MoEMetricsCallback(MoELoadMetricsBase):
             set_config_field_run_scoped(cfg, "output_router_logits", True)
 
         self._model_type = getattr(cfg, "model_type", type(cfg).__name__)
+        self._dump_started = False
         # A second train() on the same callback would stack another hook per router and double every count.
         self._remove_hooks()
         routers = declared_routers(model)
@@ -378,6 +382,26 @@ class MoEMetricsCallback(MoELoadMetricsBase):
             dist.all_reduce(stacked, op=dist.ReduceOp.SUM, group=self.reduce_group)
 
         self._pending = compute_moe_load_metrics(stacked, exclude_last_slot=self.exclude_last_slot)
+
+        if is_global_main_process() and 1 <= state.global_step <= 25:
+            dump_path = env_str("HALO_OPT_GPTOSS_DUMP_EXPERT_LOADS", "").strip()
+            if dump_path:
+                dumped = stacked[:, :-1] if self.exclude_last_slot and stacked.shape[-1] > 1 else stacked
+                target = Path(dump_path)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                mode = "a" if self._dump_started else "w"
+                with target.open(mode, encoding="utf-8") as handle:
+                    json.dump(
+                        {
+                            "step": int(state.global_step),
+                            "num_layers": int(dumped.shape[0]),
+                            "num_experts": int(dumped.shape[1]),
+                            "counts": dumped.detach().round().to(torch.int64).cpu().tolist(),
+                        },
+                        handle,
+                    )
+                    handle.write("\n")
+                self._dump_started = True
 
         if self._first_log and is_global_main_process():
             logger.info(f"MoEMetricsCallback first metrics: L={num_layers}, {self._pending}")
