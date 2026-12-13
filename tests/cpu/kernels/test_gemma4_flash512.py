@@ -34,16 +34,15 @@ def test_flash512_compile(arch):
         assert obj.metadata.shared <= (101376 if arch == 120 else 227328)
 
     bf, fp = "*bf16", "*fp32"
-    compile_kernel(flash._delta, (bf, bf, fp, "i32"), (16,), 4, 3)
     for packed in (False, True):
         off = "*i32" if packed else None
         m, n, w = flash._FWD
-        compile_kernel(flash._forward, (bf, bf, bf, bf, fp, off, "i32", "fp32"), (16, 8, packed, m, n), w)
-        for kv, (m, n, w) in zip((False, True), flash._backward_tiles(arch == 120), strict=True):
+        compile_kernel(flash._forward, (bf, bf, bf, bf, fp, fp, off, "i32", "fp32"), (16, 8, packed, m, n), w)
+        for kv, correction, (m, n, w) in flash._backward_tiles(arch == 120):
             compile_kernel(
                 flash._backward,
-                (bf, bf, bf, bf, fp, fp, bf, bf, off, off, "i32", "fp32"),
-                (16, 8, packed, kv, m, n),
+                (bf, bf, bf, bf, fp, fp, fp, bf, bf, off, off, "i32", "fp32"),
+                (16, 8, packed, kv, correction, m, n),
                 w,
             )
 
@@ -74,9 +73,9 @@ def _compare(seq, packed, heads=2, kv=1, batch=1, scale=1.0):
     grad = torch.randn_like(q).transpose(1, 2)
     inputs = tuple(x.requires_grad_() for x in (q, k, v))
     out = flash.flash512_attention(*inputs, offsets, scale)
-    lse = out.grad_fn.saved_tensors[4]
-    assert lse.shape == (batch, seq, heads) and lse.dtype == torch.float32
-    assert torch.isfinite(lse).all()
+    for stat in out.grad_fn.saved_tensors[3:5]:
+        assert stat.shape == (batch, seq, heads) and stat.dtype == torch.float32
+        assert torch.isfinite(stat).all()
     actual = (out.detach(), *torch.autograd.grad(out, inputs, grad))
     for dtype in (torch.float32, torch.bfloat16):
         refs = tuple(x.detach().to(dtype).requires_grad_() for x in inputs)
@@ -107,8 +106,42 @@ def _compare(seq, packed, heads=2, kv=1, batch=1, scale=1.0):
         assert all(x < 0.01 for x in rel), rel
 
 
+def _check_score_gradient():
+    # The last query has equal logits. The two values differ by one BF16 ULP,
+    # so their mean rounds to 1. Using that rounded output in backward gives
+    # delta=512 instead of (512+516)/2=514 and erases the query gradient.
+    q = torch.zeros(1, 1, 2, 512, dtype=torch.bfloat16)
+    k = torch.zeros_like(q)
+    v = torch.ones_like(q)
+    q[0, 0, 1, 0] = 1
+    k[0, 0, 0, 1:] = 1
+    v[0, 0, 1] += 1 / 128
+    inputs = tuple(t.requires_grad_() for t in (q, k, v))
+    ref = sliding._matmul_global_attention(*inputs, None, 1.0, True)
+    out = flash.flash512_attention(*inputs, None, 1.0)
+    expected = torch.autograd.grad(ref[:, -1].sum(), inputs)
+    actual = torch.autograd.grad(out[:, -1].sum(), inputs)
+    assert (expected[0][0, 0, 1, 1:] == -1).all()
+    torch.testing.assert_close(out, ref, rtol=0, atol=0)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def _check_normalized_weights():
+    # The value matmul must round normalized weights, even within a single tile.
+    q = torch.zeros(1, 1, 4, 512, dtype=torch.bfloat16)
+    k = torch.zeros_like(q)
+    q[..., 0] = 1
+    k[:, :, 1:, 0] = -0.4921875
+    v = torch.ones_like(k)
+    out = flash.flash512_attention(q, k, v, None, 1.0)
+    ref = sliding._matmul_global_attention(q, k, v, None, 1.0, True)
+    torch.testing.assert_close(out, ref, rtol=0, atol=0)
+
+
 def _interpret():
     _bf16_interpreter()
+    _check_score_gradient()
+    _check_normalized_weights()
     _compare(128, False, heads=16, kv=2)
     _compare(131, True, heads=4, kv=2, batch=2, scale=0.75)
     with patch.object(flash, "_backward_tiles", return_value=flash._backward_tiles(True)):
@@ -132,6 +165,42 @@ def test_flash512_interpreter():
     )
 
 
+@pytest.mark.parametrize("recompute", [False, True])
+def test_gemma_global_matches_fp32_softmax_backward(monkeypatch, recompute):
+    # Exercise both sides of the checkpoint threshold with the same grouped heads.
+    module = SimpleNamespace(is_causal=True, config=SimpleNamespace(model_type="gemma4_text"))
+    gen = torch.Generator().manual_seed(87)
+    q = torch.randn(1, 4, 19, 512, generator=gen).bfloat16()
+    k = torch.randn(1, 2, 19, 512, generator=gen).bfloat16()
+    v = torch.randn(1, 2, 19, 512, generator=gen).bfloat16()
+    inputs = tuple(t.requires_grad_() for t in (q, k, v))
+    # Stock uses an FP32 score product and a BF16 value product, including BF16 dP.
+    scores = q.reshape(2, 38, 512).float() @ k.reshape(2, 19, 512).float().transpose(1, 2)
+    blocked = torch.ones(19, 19, dtype=torch.bool).triu_(1)
+    probs = scores.view(2, 2, 19, 19).masked_fill(blocked, -torch.inf).softmax(-1)
+    ref = (probs.bfloat16().view(1, 2, 38, 19) @ v).view_as(q).transpose(1, 2)
+    grad = torch.randn(ref.shape, generator=gen).bfloat16()
+    ds, dv = torch.autograd.grad(ref, (scores, v), grad)
+    # The score matmul rounds dS before both products.
+    dq = ds.bfloat16() @ k.view(2, 19, 512)
+    dk = ds.bfloat16().transpose(1, 2) @ q.view(2, 38, 512)
+    expected = (dq.view_as(q), dk.view_as(k), dv)
+    if recompute:
+        monkeypatch.setattr(sliding, "_FUSED_SOFTMAX_MIN_SCORES", 1)
+    with (
+        patch.object(torch.cuda, "get_device_capability", return_value=(9, 0)),
+        patch.object(torch.Tensor, "is_cuda", True),
+        patch.object(sliding, "bmm_fp32", side_effect=lambda a, b: torch.bmm(a.float(), b.float())) as product,
+        patch.object(sliding, "flash512_attention", side_effect=AssertionError("unexpected tiled softmax")),
+        patch.object(sliding, "fused_fp32_score_masked_softmax", side_effect=AssertionError("rounded softmax")),
+    ):
+        out, _ = sliding.flex_sliding_attention(module, *inputs, None, scaling=1.0)
+        actual = torch.autograd.grad(out, inputs, grad)
+    assert product.call_count == 1 + int(recompute)
+    torch.testing.assert_close(out, ref, rtol=0, atol=0)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
 def test_dispatch_only_for_validated_causal_masks(monkeypatch):
     monkeypatch.delenv("HALO_OPT_GEMMA4_FLASH512", raising=False)
     module = SimpleNamespace(is_causal=True, config=SimpleNamespace(model_type="gemma4_text"))
@@ -145,6 +214,7 @@ def test_dispatch_only_for_validated_causal_masks(monkeypatch):
         patch.object(torch.cuda, "get_device_capability", return_value=(9, 0)),
         patch.object(torch.Tensor, "is_cuda", True),
         patch.object(sliding, "_HAS_TRITON", False),
+        patch.object(sliding, "_FP32_SOFTMAX_MAX_SCORES", 0),
         patch.object(sliding, "flash512_attention") as run,
         patch.object(sliding, "_matmul_global_attention") as fallback,
     ):

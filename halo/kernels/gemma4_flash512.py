@@ -1,4 +1,4 @@
-"""Causal BF16 attention for 512-wide Gemma heads, with one normalizer per query."""
+"""Causal BF16 attention for 512-wide Gemma heads, with FP32 softmax statistics per query."""
 
 import torch
 import triton
@@ -32,7 +32,8 @@ def _forward(
     K,
     V,
     Out,
-    LSE,
+    Peak,
+    InvSum,
     Starts,
     S,
     scale,
@@ -57,8 +58,6 @@ def _forward(
 
     maximum = tl.full((M,), -float("inf"), tl.float32)
     total = tl.zeros((M,), tl.float32)
-    out0 = tl.zeros((M, 256), tl.float32)
-    out1 = tl.zeros((M, 256), tl.float32)
     for start in range(begin, stop, N):
         n = start + tl.arange(0, N)
         kvrow = n * (H // G) + h // G
@@ -73,22 +72,26 @@ def _forward(
         p = tl.exp(scores - safe[:, None])
         total = total * keep + tl.sum(p, 1)
         maximum = peak
+
+    # The value matmul takes BF16 *normalized* probabilities. Rounding a tile
+    # before its final rescale changes even the output for constant values.
+    inv = 1.0 / total
+    tl.store(Peak + qrow, maximum, m < stop)
+    tl.store(InvSum + qrow, inv, m < stop)
+    out0 = tl.zeros((M, 256), tl.float32)
+    out1 = tl.zeros((M, 256), tl.float32)
+    for start in range(begin, stop, N):
+        n = start + tl.arange(0, N)
+        kvrow = n * (H // G) + h // G
+        k0, k1 = _load_pair(K, kvrow, n < stop)
+        allowed = (n[None, :] <= m[:, None]) & (n[None, :] >= lo[:, None])
+        raw = _dot(q0, q1, k0, k1)
+        p = tl.exp(tl.where(allowed, raw * scale - maximum[:, None], -float("inf"))) * inv[:, None]
         v0, v1 = _load_pair(V, kvrow, n < stop)
         prob = p.to(tl.bfloat16)
-        out0 = tl.dot(prob, v0, out0 * keep[:, None])
-        out1 = tl.dot(prob, v1, out1 * keep[:, None])
-
-    tl.store(LSE + qrow, maximum + tl.log(total), m < stop)
-    _store_pair(Out, qrow, m < stop, out0 / total[:, None], out1 / total[:, None])
-
-
-@triton.jit
-def _delta(Out, DO, Delta, rows, M: tl.constexpr):
-    row = tl.program_id(0) * M + tl.arange(0, M)
-    o0, o1 = _load_pair(Out, row, row < rows)
-    d0, d1 = _load_pair(DO, row, row < rows)
-    terms = o0.to(tl.float32) * d0.to(tl.float32) + o1.to(tl.float32) * d1.to(tl.float32)
-    tl.store(Delta + row, tl.sum(terms, 1), row < rows)
+        out0 = tl.dot(prob, v0, out0)
+        out1 = tl.dot(prob, v1, out1)
+    _store_pair(Out, qrow, m < stop, out0, out1)
 
 
 @triton.jit
@@ -97,7 +100,8 @@ def _backward(
     K,
     V,
     DO,
-    LSE,
+    Peak,
+    InvSum,
     Delta,
     DX,
     DV,
@@ -109,6 +113,7 @@ def _backward(
     G: tl.constexpr,
     PACKED: tl.constexpr,
     KV: tl.constexpr,
+    CORRECTION: tl.constexpr,
     M: tl.constexpr,
     N: tl.constexpr,
 ):
@@ -140,8 +145,12 @@ def _backward(
     else:
         a0, a1 = _load_pair(Q, row, active)
         b0, b1 = _load_pair(DO, row, active)
-        norm = tl.load(LSE + row, active, 0.0)[:, None]
-        delta = tl.load(Delta + row, active, 0.0)[:, None]
+        peak = tl.load(Peak + row, active, 0.0)[:, None]
+        inv = tl.load(InvSum + row, active, 0.0)[:, None]
+        if CORRECTION:
+            correction = tl.zeros((M,), tl.float32)
+        else:
+            delta = tl.load(Delta + row, active, 0.0)[:, None]
 
     dx0 = tl.zeros((M, 256), tl.float32)
     dx1 = tl.zeros((M, 256), tl.float32)
@@ -152,7 +161,8 @@ def _backward(
                 other = n * H + h * G + g
                 c0, c1 = _load_pair(Q, other, n < end)
                 d0, d1 = _load_pair(DO, other, n < end)
-                norm = tl.load(LSE + other, n < end, 0.0)[None, :]
+                peak = tl.load(Peak + other, n < end, 0.0)[None, :]
+                inv = tl.load(InvSum + other, n < end, 0.0)[None, :]
                 delta = tl.load(Delta + other, n < end, 0.0)[None, :]
                 allowed = (n[None, :] >= m[:, None]) & (n[None, :] < end)
                 if PACKED:
@@ -165,29 +175,37 @@ def _backward(
                 if PACKED:
                     allowed &= n[None, :] >= lo[:, None]
             raw = _dot(a0, a1, c0, c1)
-            p = tl.exp(tl.where(allowed, raw * scale - norm, -float("inf")))
-            dp = _dot(b0, b1, d0, d1)
-            ds = (p * (dp - delta) * scale).to(tl.bfloat16)
-            dx0 = tl.dot(ds, c0, dx0)
-            dx1 = tl.dot(ds, c1, dx1)
-            if KV:
-                prob = p.to(tl.bfloat16)
-                dv0 = tl.dot(prob, d0, dv0)
-                dv1 = tl.dot(prob, d1, dv1)
-    _store_pair(DX, row, active, dx0, dx1)
+            p = tl.exp(tl.where(allowed, raw * scale - peak, -float("inf"))) * inv
+            dp = _dot(b0, b1, d0, d1).to(tl.bfloat16).to(tl.float32)
+            if CORRECTION:
+                # Stock softmax backward uses FP32 probabilities and the BF16
+                # value matmul's dP. The rounded output cannot recover this sum.
+                correction += tl.sum(p * dp, 1)
+            else:
+                ds = (p * (dp - delta) * scale).to(tl.bfloat16)
+                dx0 = tl.dot(ds, c0, dx0)
+                dx1 = tl.dot(ds, c1, dx1)
+                if KV:
+                    prob = p.to(tl.bfloat16)
+                    dv0 = tl.dot(prob, d0, dv0)
+                    dv1 = tl.dot(prob, d1, dv1)
+    if CORRECTION:
+        tl.store(Delta + row, correction, active)
+    else:
+        _store_pair(DX, row, active, dx0, dx1)
     if KV:
         _store_pair(DV, row, active, dv0, dv1)
 
 
 # Query tile, key tile, warps. Backward lists the owned axis first.
-_FWD = (32, 32, 8)
-_DQ = (32, 32, 8)
-_DKV = (16, 32, 8)
+_FWD = (16, 32, 8)
 
 
 def _backward_tiles(sm120):
-    # 32-column backward tiles need 112 KiB per block, above SM120's limit.
-    return ((32, 16, 8), (16, 16, 8)) if sm120 else (_DQ, _DKV)
+    # Only the two gradient grids need smaller tiles for SM120 shared memory.
+    # Keep 32 keys for the row reduction to avoid spilling its accumulators.
+    grad = (16, 16, 8) if sm120 else (16, 32, 8)
+    return (False, True, (16, 32, 8)), (False, False, grad), (True, False, grad)
 
 
 class _Flash512(torch.autograd.Function):
@@ -196,14 +214,16 @@ class _Flash512(torch.autograd.Function):
         batch, seq, heads, _ = q.shape
         group = heads // k.shape[2]
         out = torch.empty_like(q)
-        lse = torch.empty(q.shape[:-1], device=q.device, dtype=torch.float32)
+        peak = torch.empty(q.shape[:-1], device=q.device, dtype=torch.float32)
+        inv = torch.empty_like(peak)
         m, n, warps = _FWD
         _forward[(triton.cdiv(seq, m), batch * heads)](
             q,
             k,
             v,
             out,
-            lse,
+            peak,
+            inv,
             starts,
             seq,
             scale,
@@ -215,31 +235,30 @@ class _Flash512(torch.autograd.Function):
             num_warps=warps,
             num_stages=1,
         )
-        ctx.save_for_backward(q, k, v, out, lse, starts, ends)
+        ctx.save_for_backward(q, k, v, peak, inv, starts, ends)
         ctx.scale = scale
         return out
 
     @staticmethod
     @once_differentiable
     def backward(ctx, grad):
-        q, k, v, out, lse, starts, ends = ctx.saved_tensors
+        q, k, v, peak, inv, starts, ends = ctx.saved_tensors
         batch, seq, heads, _ = q.shape
         group = heads // k.shape[2]
         grad = grad.contiguous()
-        delta = torch.empty_like(lse)
-        # Eight rows keep both halves of O and dO in registers on SM120.
+        delta = torch.empty_like(peak)
         sm120 = q.is_cuda and torch.cuda.get_device_capability(q.device) == (12, 0)
-        rows = 8 if sm120 else 16
-        _delta[(triton.cdiv(lse.numel(), rows),)](out, grad, delta, lse.numel(), rows)
         dq, dk, dv = torch.empty_like(q), torch.empty_like(k), torch.empty_like(v)
-        q_tile, kv_tile = _backward_tiles(sm120)
-        for kv, dx, (m, n, warps) in ((False, dq, q_tile), (True, dk, kv_tile)):
+        # Both gradient grids consume the row sums from the first grid.
+        for kv, correction, (m, n, warps) in _backward_tiles(sm120):
+            dx = dk if kv else dq
             _backward[(triton.cdiv(seq, m), batch * dx.shape[2])](
                 q,
                 k,
                 v,
                 grad,
-                lse,
+                peak,
+                inv,
                 delta,
                 dx,
                 dv,
@@ -251,6 +270,7 @@ class _Flash512(torch.autograd.Function):
                 group,
                 starts is not None,
                 kv,
+                correction,
                 m,
                 n,
                 num_warps=warps,

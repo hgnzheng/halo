@@ -8,6 +8,7 @@ from importlib.util import find_spec
 
 import torch
 from torch.nn.attention.flex_attention import BlockMask, flex_attention
+from torch.utils.checkpoint import checkpoint
 from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS, sdpa_mask
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
@@ -57,6 +58,8 @@ _SDPA_ONLY_KWARGS = ("s_aux", "softcap", "position_bias")
 _SAVED_BYTES_PER_SCORE = 2 if fused_global_softmax_enabled() else 6
 # 16 heads at 4,096 tokens per row; past it a global layer moves to mem-efficient SDPA.
 MATMUL_GLOBAL_BUDGET_BYTES = (1 * 2**30) if fused_global_softmax_enabled() else (2 * 2**30)
+# The original matmul budget covers six bytes per score (FP32 softmax plus BF16 weights).
+_FP32_SOFTMAX_MAX_SCORES = (2 * 2**30) // 6
 
 # Tuned on Gemma 4's head_dim-256 sliding layers on SM100+ and SM90 (Hopper). A length-dependent choice would be a
 # guard the compiled kernel recompiles on.
@@ -346,6 +349,16 @@ def sliding_documents(attention_mask: torch.Tensor, window: int) -> tuple[torch.
     return documents
 
 
+def _gemma4_full_scores(module, dim, dtype, scores):
+    # A change in softmax reduction order can change the experts selected downstream.
+    return (
+        dim == 512
+        and dtype == torch.bfloat16
+        and getattr(getattr(module, "config", None), "model_type", None) == "gemma4_text"
+        and scores <= _FP32_SOFTMAX_MAX_SCORES
+    )
+
+
 def _sliding_plan(module, batch, seq, dim, dtype, device, mask, window, *, eligible=True):
     documents = None
     short_bf16 = dtype == torch.bfloat16 and getattr(getattr(module, "config", None), "model_type", None) == "gemma4_text"
@@ -363,16 +376,13 @@ def _sliding_plan(module, batch, seq, dim, dtype, device, mask, window, *, eligi
             documents = sliding_documents(mask, window)
         use_flash = documents is not None
     # Wide global attention switches to the same token-major layout as Flash beyond the score budget.
-    global_varlen = (
-        eligible
-        and window is None
-        and mask is None
-        and dim > FLASH_MAX_HEAD_DIM
-        and (
-            batch * seq * seq * _SAVED_BYTES_PER_SCORE * module.config.num_attention_heads > MATMUL_GLOBAL_BUDGET_BYTES
+    global_varlen = False
+    if eligible and window is None and mask is None and dim > FLASH_MAX_HEAD_DIM:
+        scores = batch * seq * seq * module.config.num_attention_heads
+        global_varlen = not _gemma4_full_scores(module, dim, dtype, scores) and (
+            scores * _SAVED_BYTES_PER_SCORE > MATMUL_GLOBAL_BUDGET_BYTES
             or (dim == 512 and short_bf16 and env_flag("HALO_OPT_GEMMA4_FLASH512", True))
         )
-    )
     return SlidingPlan(module, mask, window, (batch, seq, dim, dtype, device), use_flash, documents, global_varlen)
 
 
@@ -556,6 +566,8 @@ def _matmul_global_attention(
     attention_mask: torch.Tensor | None,
     scaling: float,
     is_causal: bool,
+    *,
+    fuse_softmax: bool = True,
 ) -> torch.Tensor:
     """Two matmuls and a softmax over fp32 logits, as mem-efficient SDPA keeps them. Each KV group's query heads stack
     on the sequence axis, so no KV copy is made; masked scores take the dtype minimum, so no row softmaxes to NaN."""
@@ -570,7 +582,8 @@ def _matmul_global_attention(
     k = key.reshape(batch * kv_heads, kv_len, dim)
     q, k = to_autocast_dtype(q, k)  # bmm's out_dtype form falls through autocast
     if (
-        fused_global_softmax_enabled()
+        fuse_softmax
+        and fused_global_softmax_enabled()
         and query.is_cuda
         and q.dtype in (torch.bfloat16, torch.float16)
         and batch * kv_heads * group * q_len * kv_len >= _FUSED_SOFTMAX_MIN_SCORES
@@ -880,21 +893,31 @@ def flex_sliding_attention(
         and (query.shape[-1] > FLASH_MAX_HEAD_DIM or not torch.backends.cuda.flash_sdp_enabled())
     )
     scale = query.shape[-1] ** -0.5 if scaling is None else scaling
-    if mem_efficient_only and is_causal is not False and _flash512_serves(module, query, key, value, attention_mask):
+    scores = query.shape[:-1].numel() * key.shape[-2] if mem_efficient_only else 0
+    full_scores = mem_efficient_only and _gemma4_full_scores(module, query.shape[-1], query.dtype, scores)
+    if (
+        mem_efficient_only
+        and not full_scores
+        and is_causal is not False
+        and _flash512_serves(module, query, key, value, attention_mask)
+    ):
         documents = None if attention_mask is None else causal_documents(attention_mask)
         if attention_mask is None or documents is not None:
             if ledger is not None:
                 ledger.attention["global_flash512"] += 1
             offsets = None if documents is None else documents[0]
             return flash512_attention(query, key, value, offsets, scale), None
-    if (
-        mem_efficient_only
-        and query.shape[:-1].numel() * key.shape[-2] * _SAVED_BYTES_PER_SCORE <= MATMUL_GLOBAL_BUDGET_BYTES
-    ):
+    if mem_efficient_only and (full_scores or scores * _SAVED_BYTES_PER_SCORE <= MATMUL_GLOBAL_BUDGET_BYTES):
         causal = module.is_causal if is_causal is None else is_causal
         if ledger is not None:
             ledger.attention["global_matmul"] += 1
-        return _matmul_global_attention(query, key, value, attention_mask, scale, causal), None
+        args = (query, key, value, attention_mask, scale, causal)
+        if full_scores and scores >= _FUSED_SOFTMAX_MIN_SCORES and torch.is_grad_enabled():
+            # Recompute large FP32 probabilities instead of retaining them in every global layer.
+            return checkpoint(
+                _matmul_global_attention, *args, fuse_softmax=False, use_reentrant=False, preserve_rng_state=False
+            ), None
+        return _matmul_global_attention(*args, fuse_softmax=not full_scores), None
     if eligible and is_causal is not False and sliding_window is not None and _compatible_flash_qkv(query, key, value):
         plan = sliding_plan.get()
         geometry = (query.shape[0], query.shape[2], query.shape[3], query.dtype, query.device)

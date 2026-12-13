@@ -84,9 +84,8 @@ def test_invalidated_unpadded_hint_raises_and_other_attention_keeps_original_mas
 def test_long_global_rope_writes_token_major_layout_only_for_varlen(seq, expected, monkeypatch):
     module = SimpleNamespace(config=SimpleNamespace(model_type="gemma4_text", num_attention_heads=16))
     args = (module, 1, seq, 512, torch.bfloat16, torch.device("cuda"))
-    # Flash512 consumes token-major QKV even when the full score matrix fits.
     monkeypatch.delenv("HALO_OPT_GEMMA4_FLASH512", raising=False)
-    assert sliding._sliding_plan(*args, None, None).global_varlen
+    assert sliding._sliding_plan(*args, None, None).global_varlen is expected
     assert not sliding._sliding_plan(*args, None, None, eligible=False).global_varlen
     assert not sliding._sliding_plan(*args, object(), None).global_varlen
 
