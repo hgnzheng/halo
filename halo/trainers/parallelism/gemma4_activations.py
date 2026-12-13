@@ -53,7 +53,8 @@ def activation_plan(batch, length, available, *, fp8=False, static=False, graphs
     # The smallest observed peak was 31.6 GiB. The model assigns 3.2 GiB
     # to packed expert rows at that load and rounds the remaining base up.
     fixed = 29 * _GIB + tokens * (384 << 10) + 2 * tokens * length
-    if graphs and DenseGraphPool.supports_shape((batch, length, _WIDTH)):
+    graph_supported = graphs and DenseGraphPool.supports_shape((batch, length, _WIDTH))
+    if graph_supported:
         fixed += GRAPH_BUDGET
     # One cached dispatch per layer. A source token visits a destination rank at most once.
     wire = _WIDTH + 4 * (_WIDTH // 128) if fp8 else 2 * _WIDTH
@@ -99,7 +100,11 @@ def activation_plan(batch, length, available, *, fp8=False, static=False, graphs
         if cache_head and head <= min(available // 16, limit - projected):
             head_bytes = head
             projected += head
-        extra_rows = min(8 * tokens, (limit - projected) // (_LAYERS * row_bytes))
+        # Reserve the bounded side-stream dense-MLP backward graph budget before spending
+        # remaining bytes on load-skew headroom so the third graph slot fits at 4k tokens.
+        branch_reserve = min(available // 64, _GIB) if graph_supported else 0
+        skew_budget = max(0, limit - projected - branch_reserve)
+        extra_rows = min(8 * tokens, skew_budget // (_LAYERS * row_bytes))
         expert += extra_rows * row_bytes
         projected += _LAYERS * extra_rows * row_bytes
     # Only the checkpoint input is guaranteed to disappear. The measured
@@ -378,8 +383,11 @@ def gemma_activation_budget(trainer):
                 spare = max(0, limit - limit // 32 - plan.projected_bytes)
                 prepaid = GRAPH_BUDGET if pool.supports_shape((batch, length, _WIDTH)) else 0
                 bonus = min(spare, limit // 64) if plan.retained else 0
+                # Enable the third (residual backward) graph slot only when bonus covers its
+                # 3x input-size charge; otherwise it steals slot 2 and starves _mlp_backward.
+                branch_need = 18 * batch * length * _WIDTH
                 _set_during(stack, pool, "byte_budget", prepaid + bonus)
-                _set_during(stack, pool, "branch_backward", bool(bonus))
+                _set_during(stack, pool, "branch_backward", bonus >= branch_need)
             adaptive = plan.replay_ep and plan.suffix_bytes > 0 and bound == batch * length
             counts = Counter() if is_global_main_process() or adaptive else None
             if counts is not None:

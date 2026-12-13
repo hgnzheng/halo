@@ -416,5 +416,92 @@ def test_suffix_preserves_both_allocator_margins(monkeypatch, device, gib, fp8):
     assert promoted and rolled_back, device
 
 
+@pytest.mark.parametrize("batch,length", [(4, 1024), (2, 2048), (1, 4096)])
+@pytest.mark.parametrize("avail_gib", [70, 72])
+def test_m1_reserves_branch_backward_before_skew_on_h100(batch, length, avail_gib):
+    available = avail_gib * GIB
+    ceiling = available - available // 32
+    plan = sac.activation_plan(batch, length, available)
+    assert plan.retained == 30
+    spare = ceiling - plan.projected_bytes
+    assert spare >= GIB
+    bonus = min(spare, available // 64)
+    assert bonus <= int(1.1 * GIB)
+    assert plan.projected_bytes + bonus <= ceiling
+
+    # Verify end-to-end pool wiring through gemma_activation_budget.
+    cfg = SimpleNamespace(
+        hidden_size=2816,
+        num_kv_shared_layers=0,
+        hidden_size_per_layer_input=0,
+        top_k_experts=8,
+        num_experts=128,
+        moe_intermediate_size=704,
+    )
+    pool = sac.DenseGraphPool()
+    layers = [
+        SimpleNamespace(experts=SimpleNamespace(gate_up_proj=SimpleNamespace(requires_grad=True), dispatcher=None))
+        for _ in range(30)
+    ]
+    layers[0].mlp = SimpleNamespace(_halo_graph_pool=pool)
+    model = torch.nn.Module()
+    model._halo_gemma4_flce_patched = True
+    model.layers = layers
+    model.config = SimpleNamespace(get_text_config=lambda: cfg)
+    trainer = SimpleNamespace(
+        add_callback=Mock(),
+        remove_callback=Mock(),
+        model=model,
+        _ep_config=SimpleNamespace(
+            ep_size=8, node_local=True, stage_world_size=8, expert_tp_size=1, use_grouped_gemm=True, fp32_experts=False
+        ),
+        _fsdp_wrapped=True,
+        args=SimpleNamespace(gradient_accumulation_steps=1, max_length=length, per_device_train_batch_size=batch),
+    )
+    tokens = batch * length
+    three_slot_charge = (
+        3 * (tokens * 2816 + 3 * 2816 * 2112) * 2
+        + 3 * (2 * tokens * 2816 + 3 * 2816 * 2112 + 2 * tokens * 2112) * 2
+        + 3 * (3 * tokens * 2816 + 3 * 2816) * 2
+    )
+    with (
+        patch.object(sac, "get_global_world_size", return_value=8),
+        patch.object(sac, "rank_min", return_value=[available, batch, length, -batch, -length, tokens]),
+        patch("torch.cuda.is_available", return_value=True),
+        patch("torch.cuda.current_device", return_value=0),
+        patch("torch.cuda.mem_get_info", return_value=(available, 80 * GIB)),
+        patch("torch.cuda.memory_reserved", return_value=0),
+        patch("torch.cuda.memory_stats", return_value={}),
+        patch("torch.cuda.memory.get_per_process_memory_fraction", return_value=0.9),
+        patch("torch.cuda.memory.set_per_process_memory_fraction"),
+        sac.gemma_activation_budget(trainer),
+    ):
+        assert pool.branch_backward is True
+        assert pool.byte_budget == sac.GRAPH_BUDGET + bonus
+        assert pool.byte_budget >= three_slot_charge + 512 * (1 << 20)
+        assert plan.projected_bytes + (pool.byte_budget - sac.GRAPH_BUDGET) <= ceiling
+
+
+def test_m1_preserves_h100_8k_safety_and_h200_headroom():
+    # H100 80 GiB at 8192x1: partial retention stays strictly bounded and does not activate oversized graphs.
+    h100_limit = int(72.98 * GIB)
+    p8k_h100 = sac.activation_plan(1, 8192, h100_limit)
+    assert 0 < p8k_h100.retained < 30
+    assert p8k_h100.projected_bytes <= h100_limit - h100_limit // 32
+    spare_8k = max(0, h100_limit - h100_limit // 32 - p8k_h100.projected_bytes)
+    bonus_8k = min(spare_8k, h100_limit // 64)
+    assert not sac.DenseGraphPool.supports_shape((1, 8192, 2816), bonus_8k)
+
+    # H200 141 GiB: full retention + full 16x expert skew headroom + full branch-backward bonus at 4k and 8k.
+    h200_limit = 127 * GIB
+    for batch, length in ((4, 1024), (2, 2048), (1, 4096), (1, 8192)):
+        plan = sac.activation_plan(batch, length, h200_limit)
+        assert plan.retained == 30
+        spare = h200_limit - h200_limit // 32 - plan.projected_bytes
+        bonus = min(spare, h200_limit // 64)
+        assert bonus == h200_limit // 64
+        assert bonus >= 18 * batch * length * 2816
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
