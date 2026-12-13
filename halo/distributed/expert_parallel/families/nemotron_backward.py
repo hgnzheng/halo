@@ -42,7 +42,10 @@ def _expert_forward(ctx, tokens, ordered, up, down, rows, ends, groups, activati
         if ctx.wire:
             pre = timed("up", aligned_projection, gather_fp8(tokens, rows), up, groups, ctx.cacheable)
         else:
+            if ordered is None:
+                ordered = activations.pop("ordered")
             pre = timed("up", _project, ordered, up, ends, ctx.fp8, ctx.cacheable)
+            del ordered
     expert = activations.get("expert")
     if expert is None:
         if ctx.wire:
@@ -70,9 +73,14 @@ class NemotronReplay(torch.autograd.Function):
                 ordered, sf = tokens
                 groups, live = plan.expert_ids, plan.live_ends
             else:
-                ordered = activations.pop("ordered", None)
-                if ordered is None:
-                    ordered = tokens.index_select(0, plan.token_indices)
+                if activations.get("ordered") is None:
+                    activations["ordered"] = tokens.index_select(0, plan.token_indices)
+                # Leave private rows in the slot for the up projection to consume exactly once.
+                release = (
+                    activations.pop("release_ordered", False)
+                    and activations["ordered"].untyped_storage().data_ptr() != tokens.untyped_storage().data_ptr()
+                )
+                ordered = None if release else activations.pop("ordered")
                 sf = groups = None
                 live = plan.offsets
             scales = permute_gates(weights, plan)

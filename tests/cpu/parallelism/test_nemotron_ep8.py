@@ -1,16 +1,18 @@
 """Checkpoint, collective order, BF16 gradient and packed-weight budget tests for Lightning."""
 
+import weakref
 from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
 import torch
+from torch.multiprocessing.reductions import StorageWeakRef
 from torch.utils.checkpoint import checkpoint
 
 from halo.callbacks import nemotron_checkpointing
 from halo.callbacks.nemotron_checkpointing import NemotronCheckpointing, overlap_workspace
 from halo.distributed.expert_parallel.deepep import dispatcher
-from halo.distributed.expert_parallel.families import nemotron_backward
+from halo.distributed.expert_parallel.families import nemotron_backward, nemotron_h
 from halo.distributed.expert_parallel.families.nemotron_h import EPNemotronHMoELayer
 from halo.kernels import ep8_fp8, nemotron_experts
 from halo.kernels.grouped_mm import grouped_mm
@@ -63,10 +65,85 @@ def _layer(backend, up, down):
     return layer
 
 
+@pytest.mark.parametrize("source", ["fused", "index_select", "alias"])
+@pytest.mark.parametrize(
+    "execution,retain",
+    [("reentrant", i) for i in range(4)] + [("nonreentrant", 0), ("direct", 4), ("no_grad", 4)],
+)
+def test_sorted_row_lifetime(monkeypatch, source, execution, retain):
+    """Observe both the tensor and its storage before ReLU² and at entry to the down projection."""
+    torch.manual_seed(53)
+    x = torch.randn(7, 16, dtype=torch.bfloat16, requires_grad=True)
+    weights = torch.rand(7, 6, requires_grad=True)
+    up = torch.randn(16, 16, 8, dtype=x.dtype, requires_grad=True)
+    down = torch.randn(16, 8, 16, dtype=x.dtype, requires_grad=True)
+    layer = _layer(_LocalBackend(torch.arange(len(x))), up, down)
+    ids = torch.full((len(x), 6), -1, dtype=torch.long)
+    ids[1:, 0] = 0
+    counts = (len(x) - 1,) + (0,) * 15
+    if source == "fused":
+        monkeypatch.setattr(nemotron_experts, "warmed", lambda *_: _HostModule())
+    elif source == "alias":
+        # A nonzero offset changes the data pointer without changing the storage.
+        def receive(tokens, *args):
+            return build_routing_sort_plan(*args), tokens[1:]
+
+        monkeypatch.setattr(nemotron_h, "receive_plan", receive)
+
+    project, activate = nemotron_backward._project, nemotron_backward.expert_activation
+    observations = []
+    refs = None
+
+    def observe(stage):
+        if refs is not None:
+            tensor, storage = refs
+            observations.append((stage, tensor() is None, storage.expired()))
+
+    def projection(rows, bank, ends, fp8, cacheable, transpose=False):
+        nonlocal refs
+        if not transpose and bank is up:
+            refs = weakref.ref(rows), StorageWeakRef(rows.untyped_storage())
+        elif not transpose and bank is down:
+            observe("down")
+            refs = None
+        return project(rows, bank, ends, fp8, cacheable, transpose)
+
+    def activation(pre):
+        observe("relu")
+        return activate(pre)
+
+    monkeypatch.setattr(nemotron_backward, "_project", projection)
+    monkeypatch.setattr(nemotron_backward, "expert_activation", activation)
+
+    def block(hidden, gates):
+        return layer._received_compute_combine(
+            hidden, gates, hidden.detach(), ids, gates.detach(), len(x), counts, x.dtype
+        )
+
+    token = mode.set(retain)
+    try:
+        if execution == "no_grad":
+            with torch.no_grad():
+                block(x, weights)
+        elif execution == "direct":
+            block(x, weights).sum().backward()
+        else:
+            y = scoped_checkpoint_func(checkpoint)(block, x, weights, use_reentrant=execution == "reentrant")
+            y.sum().backward()
+    finally:
+        mode.reset(token)
+    release = execution == "reentrant" and retain < 2 and source != "alias"
+    expected = [("relu", release, release), ("down", release, release)]
+    if execution in ("reentrant", "nonreentrant") and retain < 2:
+        expected.extend([("relu", False, False), ("down", False, False)])
+    assert observations == expected
+
+
 @pytest.mark.parametrize("seed", range(5))
+@pytest.mark.parametrize("retain", range(4))
 @pytest.mark.parametrize("reentrant", [True, False])
 @pytest.mark.parametrize("ordered", [False, True])
-def test_ep8_replay(seed, reentrant, ordered):
+def test_ep8_replay(seed, retain, reentrant, ordered):
     """Route top-6 over all 128 experts, group by rank and check each local contribution before the sum."""
     torch.manual_seed(seed)
     x = torch.randn(19, 16, dtype=torch.bfloat16, requires_grad=True)
@@ -86,13 +163,16 @@ def test_ep8_replay(seed, reentrant, ordered):
         layer = _layer(backend, up, down)
         layer._single_stream = ordered
         inputs = (x, weights, up, down)
+        outputs = []
 
         def block(hidden, gates):
-            return layer._received_compute_combine(
+            result = layer._received_compute_combine(
                 hidden, gates, hidden[selected].detach(), local, gates[selected].detach(), len(x), counts, x.dtype
             )
+            outputs.append(result.detach().clone())
+            return result
 
-        token = mode.set((1, 2, 3)[seed % 3])
+        token = mode.set(retain)
         try:
             got = scoped_checkpoint_func(checkpoint)(block, x, weights, use_reentrant=reentrant)
             got.backward(dy)
@@ -107,9 +187,12 @@ def test_ep8_replay(seed, reentrant, ordered):
         scales = plan.permute_weights(weights[selected]).bfloat16()
         y = MoEWeightedUnpermute.apply(out, scales, plan.token_indices, plan.inv_map)
         expected = torch.zeros_like(x).index_copy_(0, selected, y)
-        assert torch.equal(expected, got)
+        if reentrant:
+            assert len(outputs) == 2
+        for output in (got, *outputs):
+            assert torch.equal(expected.view(torch.uint8), output.view(torch.uint8))
         for operand, reference in zip(inputs, torch.autograd.grad(expected, inputs, dy), strict=True):
-            assert torch.equal(operand.grad, reference)
+            assert torch.equal(operand.grad.view(torch.uint8), reference.view(torch.uint8))
             operand.grad = None
 
 

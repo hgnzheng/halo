@@ -321,6 +321,7 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
                     plan, ordered = receive_plan(recv_x, recv_topk_idx, self.experts_per_rank, counts)
                     if ordered is not None:
                         slot["ordered"] = ordered
+                        del ordered
             slot["plan"] = plan
             if scope is not None and plan is not None:
                 # Charge the padded stride of the retained up projection against the checkpoint budget.
@@ -328,6 +329,18 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
                 stride = (width + 127) // 128 * 128 if wire else width
                 if len(plan.token_indices) * stride <= 2 * len(flat) * self.top_k * width:
                     slot["retain"] = mode.get()
+                # Check grad mode here. Function.forward also runs under no_grad during replay.
+                if (
+                    scope.grad_enabled
+                    and not scope.is_recompute
+                    and not torch.is_grad_enabled()
+                    and not wire
+                    and not local_fp8
+                    and recv_x.dtype == torch.bfloat16
+                    and plan.token_indices.numel()
+                    and slot.get("retain", 0) < 2
+                ):
+                    slot["release_ordered"] = True
         if slot["local_only"] != local_only:
             raise RuntimeError("Nemotron checkpoint replay changed the combine schedule")
         # A replayed combine only needs the local output shape for its gradient. Alias the receive
