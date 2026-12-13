@@ -25,6 +25,7 @@ from halo.env import (
     nemotron_fp8_backend,
     nemotron_fp8_enabled,
     nemotron_nvrtc_mode,
+    nemotron_ssd_precision,
     store_timeout,
     weight_sync_gather_ahead,
 )
@@ -45,6 +46,7 @@ def rank_uniform_settings() -> dict[str, object]:
     derives it from topology identically on every rank of a group."""
     return {
         "HALO_NEMOTRON_SSD": env_str("HALO_NEMOTRON_SSD", "wave3"),
+        "HALO_NEMOTRON_SSD_PRECISION": nemotron_ssd_precision(),
         "HALO_NEMOTRON_SAC": env_str("HALO_NEMOTRON_SAC", "operator"),
         "HALO_NEMOTRON_GRAPH": env_str("HALO_NEMOTRON_GRAPH", "blocks"),
         "HALO_NEMOTRON_FLCE": env_flag("HALO_NEMOTRON_FLCE", True),

@@ -44,6 +44,27 @@ def parse_flag(raw: str) -> bool | None:
 
 NEMOTRON_FP8_DEFAULT = False
 NEMOTRON_FP8_BACKEND_DEFAULT = "deep_gemm"
+NEMOTRON_SSD_PRECISION_MODES = ("compensated_bf16", "ieee", "tf32")
+
+
+def nemotron_ssd_precision() -> str:
+    """SSD chunk-row dot precision: ``compensated_bf16`` (default), ``ieee`` or ``tf32``.
+
+    Explicit ``HALO_NEMOTRON_SSD_PRECISION`` wins; otherwise an explicit ``HALO_NEMOTRON_SSD_IEEE``
+    flag selects ``ieee`` (true) or ``tf32`` (false) for backward-compatible diagnostics.
+    """
+    raw = os.environ.get("HALO_NEMOTRON_SSD_PRECISION")
+    if _is_set(raw):
+        mode = raw.strip().lower()
+        if mode not in NEMOTRON_SSD_PRECISION_MODES:
+            raise ValueError(
+                f"Invalid HALO_NEMOTRON_SSD_PRECISION={raw!r}; expected one of {NEMOTRON_SSD_PRECISION_MODES}."
+            )
+        return mode
+    ieee_raw = os.environ.get("HALO_NEMOTRON_SSD_IEEE")
+    if _is_set(ieee_raw):
+        return "ieee" if env_flag("HALO_NEMOTRON_SSD_IEEE", True) else "tf32"
+    return "compensated_bf16"
 
 
 def nemotron_nvrtc_mode() -> str:

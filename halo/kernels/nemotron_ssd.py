@@ -7,17 +7,19 @@ import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
 
-from halo.env import env_flag
+from halo.env import env_flag, nemotron_ssd_precision
 from halo.kernels.nemotron_discretization import discretize, sum_adjoints
 from halo.kernels.nemotron_graph import CHUNK, profile_events, run_island, timed
-from halo.kernels.nemotron_precision import INTERPRET, bf16
+from halo.kernels.nemotron_precision import INTERPRET, bf16, fp32
 from halo.kernels.tensor_memo import TensorMemo
 
 ROWS = 64
 GROUP_ROWS = 32
 HEAD_ROWS = 16
 # A process-wide JIT constant also fixes the arithmetic used by captured CUDA graphs.
-_IEEE = tl.constexpr(env_flag("HALO_NEMOTRON_SSD_IEEE", True))
+_PRECISION = nemotron_ssd_precision()
+_IEEE = tl.constexpr(_PRECISION != "tf32")
+_COMPENSATED_BF16 = tl.constexpr(_PRECISION == "compensated_bf16")
 
 
 @triton.jit
@@ -71,12 +73,42 @@ def _tf32(a):
 
 
 @triton.jit
-def _product(a, b):
-    if a.dtype == tl.bfloat16 and b.dtype == tl.bfloat16:
-        if INTERPRET:
-            # The interpreter stores BF16 as uint16. Widen before NumPy matmul.
-            return tl.dot(a.to(tl.float32), b.to(tl.float32), input_precision="ieee", out_dtype=tl.float32)
+def _bf16_dot(a, b, acc=None):
+    if INTERPRET:
+        # The interpreter stores BF16 as uint16. Widen losslessly before NumPy matmul.
+        af, bf = fp32(a), fp32(b)
+        if acc is None:
+            return tl.dot(af, bf, input_precision="ieee", out_dtype=tl.float32)
+        return tl.dot(af, bf, acc, input_precision="ieee", out_dtype=tl.float32)
+    if acc is None:
         return tl.dot(a, b, out_dtype=tl.float32)
+    return tl.dot(a, b, acc, out_dtype=tl.float32)
+
+
+@triton.jit
+def _split_bf16(x):
+    # Compensated BF16 split: x0 = RN_BF16(x), x1 = RN_BF16(x - float(x0)).
+    xf = fp32(x)
+    x0 = bf16(xf)
+    x1 = bf16(xf - fp32(x0))
+    return x0, x1
+
+
+@triton.jit
+def _product(a, b, COMPENSATED: tl.constexpr = False):
+    if a.dtype == tl.bfloat16 and b.dtype == tl.bfloat16:
+        return _bf16_dot(a, b)
+    if COMPENSATED:
+        if a.dtype == tl.bfloat16:
+            b0, b1 = _split_bf16(b)
+            return _bf16_dot(a, b0, _bf16_dot(a, b1))
+        if b.dtype == tl.bfloat16:
+            a0, a1 = _split_bf16(a)
+            return _bf16_dot(a0, b, _bf16_dot(a1, b))
+        a0, a1 = _split_bf16(a)
+        b0, b1 = _split_bf16(b)
+        residual = _bf16_dot(a0, b1, _bf16_dot(a1, b0))
+        return _bf16_dot(a0, b0, residual)
     if _IEEE:
         return tl.dot(a.to(tl.float32), b.to(tl.float32), input_precision="ieee", out_dtype=tl.float32)
     return tl.dot(_tf32(a), _tf32(b), input_precision="tf32", out_dtype=tl.float32)
@@ -194,6 +226,7 @@ def _chunk_rows(
     R: tl.constexpr,
     OP: tl.constexpr,
     BK: tl.constexpr,
+    COMPENSATED: tl.constexpr = False,
 ):
     # Y and dV have one writer per head. dC and dB have one writer per group.
     tile, bank_row = tl.program_id(0), tl.program_id(1)
@@ -222,16 +255,16 @@ def _chunk_rows(
         state = tl.load(S + slot.to(tl.int64) * K * V + columns[:, None] * V + tl.arange(0, V)[None, :])
         if OP == "y":
             a = _tile(Q, row, t, length, G, group, K)
-            acc = _product(a, state) * edge[:, None]
+            acc = _product(a, state, COMPENSATED) * edge[:, None]
         elif OP == "dv":
             a = _tile(Key, row, t, length, G, group, K)
-            acc = _product(a, state) * edge[:, None]
+            acc = _product(a, state, COMPENSATED) * edge[:, None]
         elif OP == "dq":
             a = _tile(Grad, row, t, length, H, h, V)
-            acc = _product(a * edge[:, None], tl.trans(state))
+            acc = _product(a * edge[:, None], tl.trans(state), COMPENSATED)
         else:
             a = _tile(Val, row, t, length, H, h, V)
-            acc = _product(a * edge[:, None], tl.trans(state))
+            acc = _product(a * edge[:, None], tl.trans(state), COMPENSATED)
         # Split only the output rows. Keep each reduction and its BF16
         # rounding points intact, including the diagonal 64-column tile.
         step: tl.constexpr = R if grouped else 64
@@ -262,7 +295,7 @@ def _chunk_rows(
             else:
                 b = _tile(Grad, row, s, length, H, h, V)
                 v = _key_columns(Q, row, s, length, G, group, K, columns)
-            acc += _product(_product(a, tl.trans(b)) * decay, v)
+            acc += _product(_product(a, tl.trans(b), COMPENSATED) * decay, v, COMPENSATED)
         if grouped:
             if OP == "dq":
                 original = _key_columns(Q, row, t, length, G, group, K, columns)
@@ -422,6 +455,13 @@ def warm_state_pass(device):
 
 
 @cache
+def _supports_compensated_bf16(device):
+    if not _COMPENSATED_BF16:
+        return False
+    return device.type != "cuda" or torch.cuda.get_device_capability(device) >= (8, 0)
+
+
+@cache
 def _head_rows(device):
     # SM100/103 already fit two blocks by register count. Preserve their
     # tensor-core lowering. The interpreter exercises the smaller tile.
@@ -462,6 +502,7 @@ def _rows(op, q, k, v, grad, states, meta, scalar=None):
         rows,
         op,
         bk,
+        _supports_compensated_bf16(v.device),
         num_warps=8,
         num_stages=1,
     )

@@ -14,7 +14,7 @@ from transformers import TrainerCallback
 from halo.data.sources.token_mix import TokenMix
 from halo.distributed.expert_parallel.deepep.capacity import padded_wire_hidden
 from halo.distributed.expert_parallel.families.nemotron_h import EPNemotronHMoELayer
-from halo.env import env_flag, env_str, nemotron_fp8_enabled
+from halo.env import env_flag, env_str, nemotron_fp8_enabled, nemotron_ssd_precision
 from halo.kernels.cuda_nvrtc.admission import warm_nemotron
 from halo.kernels.ep8_fp8 import clear_weight_cache
 from halo.kernels.nemotron_graph import (
@@ -318,7 +318,15 @@ class NemotronCheckpointing(TrainerCallback):
         # Use the configured batch on every peer. Local receive counts vary with expert skew.
         mixers = [m for m in model.modules() if isinstance(m, EPNemotronHMoELayer)] if model is not None else []
         schedule = tuple(not nemotron_fp8_enabled() and single_stream_experts(self.shape, m) for m in mixers)
-        settings = self.shape, self.hybrid, packed, gated, env_flag("HALO_NEMOTRON_SSD_IEEE", True), schedule
+        settings = (
+            self.shape,
+            self.hybrid,
+            packed,
+            gated,
+            env_flag("HALO_NEMOTRON_SSD_IEEE", True),
+            nemotron_ssd_precision(),
+            schedule,
+        )
         if not agree_across_ranks(settings):
             raise RuntimeError("Nemotron shape, activation policy or kernel selection differs across ranks")
         for mixer, single in zip(mixers, schedule, strict=True):

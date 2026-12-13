@@ -85,11 +85,63 @@ def test_fused_boundaries():
     script = """
 import os
 os.environ["TRITON_INTERPRET"] = "1"
+from halo.kernels import nemotron_ssd
+assert nemotron_ssd._PRECISION == "compensated_bf16"
+assert bool(nemotron_ssd._IEEE) is True
+assert bool(nemotron_ssd._COMPENSATED_BF16) is True
 from tests.cpu.kernels.test_nemotron_ssd import _check_boundaries
 _check_boundaries()
 print("BOUNDARY_FINDINGS:")
 """
     assert probe_findings(script, "BOUNDARY_FINDINGS:") == []
+
+
+def test_precision_mode_selection_and_ieee_fallback(monkeypatch):
+    from halo.env import nemotron_ssd_precision  # noqa: PLC0415
+
+    monkeypatch.delenv("HALO_NEMOTRON_SSD_PRECISION", raising=False)
+    monkeypatch.delenv("HALO_NEMOTRON_SSD_IEEE", raising=False)
+    assert nemotron_ssd_precision() == "compensated_bf16"
+
+    monkeypatch.setenv("HALO_NEMOTRON_SSD_IEEE", "0")
+    assert nemotron_ssd_precision() == "tf32"
+    monkeypatch.setenv("HALO_NEMOTRON_SSD_IEEE", "1")
+    assert nemotron_ssd_precision() == "ieee"
+
+    for mode in ("compensated_bf16", "ieee", "tf32"):
+        monkeypatch.setenv("HALO_NEMOTRON_SSD_PRECISION", mode)
+        assert nemotron_ssd_precision() == mode
+
+    monkeypatch.setenv("HALO_NEMOTRON_SSD_PRECISION", "bogus")
+    with pytest.raises(ValueError, match="HALO_NEMOTRON_SSD_PRECISION"):
+        nemotron_ssd_precision()
+
+    # Unsupported pre-Ampere CUDA devices fall back to exact IEEE FP32.
+    nemotron_ssd._supports_compensated_bf16.cache_clear()
+    try:
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (7, 5))
+        assert nemotron_ssd._supports_compensated_bf16(torch.device("cuda", 0)) is False
+        nemotron_ssd._supports_compensated_bf16.cache_clear()
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (9, 0))
+        assert nemotron_ssd._supports_compensated_bf16(torch.device("cuda", 0)) is True
+    finally:
+        nemotron_ssd._supports_compensated_bf16.cache_clear()
+
+
+def test_explicit_ieee_mode_boundaries():
+    script = """
+import os
+os.environ["TRITON_INTERPRET"] = "1"
+os.environ["HALO_NEMOTRON_SSD_PRECISION"] = "ieee"
+from halo.kernels import nemotron_ssd
+assert nemotron_ssd._PRECISION == "ieee"
+assert bool(nemotron_ssd._IEEE) is True
+assert bool(nemotron_ssd._COMPENSATED_BF16) is False
+from tests.cpu.kernels.test_nemotron_ssd import _check_boundaries
+_check_boundaries()
+print("IEEE_FINDINGS:")
+"""
+    assert probe_findings(script, "IEEE_FINDINGS:") == []
 
 
 if __name__ == "__main__":

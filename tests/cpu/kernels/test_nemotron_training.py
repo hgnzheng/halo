@@ -59,6 +59,13 @@ def test_defaults_and_fp8_consent(monkeypatch):
     assert not flags["HALO_NEMOTRON_FP8"] and not flags["HALO_NEMOTRON_FP8_DISPATCH"]
     assert flags["HALO_NEMOTRON_SAC"] == "operator"
     assert flags["HALO_NEMOTRON_GRAPH"] == "blocks"
+    assert flags["HALO_NEMOTRON_SSD_PRECISION"] == "compensated_bf16"
+    monkeypatch.setenv("HALO_NEMOTRON_GRAPH", "ssd")
+    assert rank_uniform_settings()["HALO_NEMOTRON_GRAPH"] == "ssd"
+    monkeypatch.setenv("HALO_NEMOTRON_SSD_PRECISION", "ieee")
+    assert rank_uniform_settings()["HALO_NEMOTRON_SSD_PRECISION"] == "ieee"
+    monkeypatch.delenv("HALO_NEMOTRON_GRAPH", raising=False)
+    monkeypatch.delenv("HALO_NEMOTRON_SSD_PRECISION", raising=False)
     for suffix in ("ADAPTIVE_GC", "TILED_SSD", "FUSED_MAMBA", "FUSED_ROUTER", "EP_DW_OVERLAP", "FLCE", "RAGGED_DW"):
         assert flags["HALO_NEMOTRON_" + suffix]
     monkeypatch.setenv("HALO_NEMOTRON_FP8", "1")
