@@ -228,6 +228,16 @@ def test_gated_rms(host):
     torch.testing.assert_close(dw, gw)
 
 
+@pytest.mark.parametrize("arch", ["90a", "100a", "103a", "120a"])
+def test_moe_vector_instructions(arch):
+    pytest.importorskip("cuda.bindings.nvrtc")
+    ptx = runtime.compile_binary("moe", arch, ptx=True, use_cache=False).decode()
+    for name in ("route", "relu2", "combine", "scatter_grad"):
+        code = ptx.split(f".entry {name}(", 1)[1].split(".entry ", 1)[0]
+        assert "ld.global.v4.u32" in code and "st.global.v4.u32" in code
+        assert all(op not in code for op in ("div.s64", "div.u64", "rem.s64", "rem.u64"))
+
+
 def test_argument_widths():
     x = torch.zeros(2)
     assert runtime._argument(x, x.device).value == x.data_ptr()
@@ -295,12 +305,14 @@ class _HostModule:
                 groups.copy_(flat[ordered])
         elif name == "combine":
             src, gates, inv, out, n, rows, k, width, wide = args
+            assert blocks == rows
             assert inv.shape == (rows, k) and src.shape == (n, width) and wide == int(inv.dtype == torch.long)
             vals = src.float() if gates is None else src.float() * gates.float().unsqueeze(1)
             out.copy_(torch.cat((vals, vals.new_zeros((1, width))))[inv].sum(1))
         else:
             assert name == "scatter_grad"
-            grad, y, gates, rows, slots, de, dw, live, count, pitch, width = args
+            grad, y, gates, rows, slots, de, dw, live, count, pitch, width, n = args
+            assert blocks == (n + 7) // 8 and n == len(rows)
             assert grad.shape == (count, width) and grad.stride(0) == pitch and len(y) == len(rows) <= live
             de.copy_(grad[rows] * gates[:, None])
             dw[slots] = (grad[rows].float() * y.float()).sum(1).bfloat16().float()
@@ -384,7 +396,7 @@ def test_admission_is_cached_and_rank_uniform(monkeypatch, sm):
         admission._checked.cache_clear()
 
 
-@pytest.mark.parametrize("corrupt", [False, True])
+@pytest.mark.parametrize("corrupt", [None, "vector", "tail"])
 def test_probe_rejects_wrong_adjoint(host, corrupt):
     class Probe(_HostModule):
         device = torch.device("cpu")
@@ -394,10 +406,11 @@ def test_probe_rejects_wrong_adjoint(host, corrupt):
                 host("choose", *args)
             elif name == "relu2":
                 x, dy, y, dx, *_ = args
+                assert blocks == len(x)
                 y.copy_(x.relu().square())
                 dx.copy_(2 * x.relu() * dy)
-                if corrupt:
-                    dx[0, 0] += 1
+                if (corrupt == "vector" and x.size(1) > threads * 8) or (corrupt == "tail" and x.size(1) % 8):
+                    dx[0, -1] += 1
             else:
                 super().launch(name, blocks, threads, args, cooperative=cooperative)
 

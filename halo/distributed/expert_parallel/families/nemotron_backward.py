@@ -61,6 +61,8 @@ class NemotronReplay(torch.autograd.Function):
         ctx.routing_dtype = routing.dtype
         ctx.wire = isinstance(tokens, tuple)
         ctx.single_stream = activations.get("single_stream", False) and not ctx.wire
+        ctx.local_only = activations.get("local_only", False)
+        ctx.defer_up = False
         ctx.token_shape = tokens[0].shape if ctx.wire else tokens.shape
         ctx.active = plan is not None and plan.token_indices.numel() > 0
         if ctx.active:
@@ -76,6 +78,7 @@ class NemotronReplay(torch.autograd.Function):
             scales = permute_gates(weights, plan)
             # Keep the compact receive under severe skew. Rebuild its expanded rows in backward.
             rebuild = plan.token_indices.numel() > 2 * routing.numel()
+            ctx.defer_up = ctx.local_only and not rebuild and backend.supports_async_dispatch_backward
             pre, expert = _expert_forward(
                 ctx, tokens, ordered, up, down, plan.token_indices, plan.offsets, groups, activations
             )
@@ -102,13 +105,16 @@ class NemotronReplay(torch.autograd.Function):
             ctx.save_for_backward(up, down)
         if cached is None:
             local = gather_rows(expert, plan.inv_map, scales) if ctx.active else hidden.new_zeros(ctx.token_shape)
+            if ctx.local_only:
+                return local
             return backend.combine_forward(local.contiguous(), weights.float().contiguous(), handle)
         return cached
 
     @staticmethod
     @once_differentiable
     def backward(ctx, grad):
-        received = ctx.backend.combine_backward(grad.contiguous(), ctx.handle)
+        received = grad if ctx.local_only else ctx.backend.combine_backward(grad.contiguous(), ctx.handle)
+        del grad
         side = current = None
         dup = ddown = None
         try:
@@ -148,19 +154,21 @@ class NemotronReplay(torch.autograd.Function):
             else:
                 dx = received.new_zeros(ctx.token_shape)
                 rw = received.new_zeros(ctx.weights_shape, dtype=torch.float32)
-            if ctx.active and ctx.single_stream:
+            if ctx.active and ctx.single_stream and not ctx.defer_up:
                 _, dup = grouped_mm_grads(ordered, up, dh, ends, False, True)
                 del ordered, dh
             # Even an empty rank participates. Keep the send tensors alive through the wait.
-            if not ctx.single_stream and ctx.backend.supports_async_dispatch_backward:
+            if ctx.defer_up or (not ctx.single_stream and ctx.backend.supports_async_dispatch_backward):
                 grad_x, grad_routing, done = ctx.backend.dispatch_backward_async(dx, rw, ctx.handle)
             else:
                 grad_x, grad_routing = ctx.backend.dispatch_backward(dx, rw, ctx.handle)
                 done = None
             try:
-                if ctx.active and side is None and not ctx.single_stream:
-                    _, ddown = grouped_mm_grads(act, down, de, ends, False, True)
+                if ctx.active and side is None and dup is None:
+                    if not ctx.single_stream:
+                        _, ddown = grouped_mm_grads(act, down, de, ends, False, True)
                     _, dup = grouped_mm_grads(ordered, up, dh, ends, False, True)
+                    del ordered, dh
                 elif not ctx.active and ctx.token_shape[0]:
                     up, down = ctx.saved_tensors
                     dup, ddown = torch.zeros_like(up), torch.zeros_like(down)

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import defaultdict, deque
 from typing import NamedTuple
 
 import torch
@@ -53,6 +53,73 @@ def reduce_grad(
     _scale_and_write_back(buf, t, divisor)
     if t is not grad:
         grad.copy_(t)
+
+
+class _OverlappedGrad(NamedTuple):
+    """One parameter's in-flight all-reduce: ``buf`` is the wire copy, ``grad`` the gradient it was taken from."""
+
+    param: torch.nn.Parameter
+    grad: torch.Tensor
+    buf: torch.Tensor
+    work: dist.Work | None
+    divisor: float | None
+
+
+# In launch order, which is the order every rank of a group entered the collectives in.
+_overlapped: deque[_OverlappedGrad] = deque()
+
+
+def _settle_overlapped(pending: _OverlappedGrad) -> None:
+    if pending.work is not None:
+        pending.work.wait()
+    # A gradient replaced since (zero_grad) was discarded, and its reduction with it.
+    if pending.param.grad is not pending.grad:
+        return
+    buf = pending.buf
+    if pending.divisor is not None:
+        buf.div_(pending.divisor)
+    # Rounded to the gradient's dtype before the add, as :func:`reduce_grad` writes it before a later accumulation.
+    pending.grad.add_(buf if buf.dtype == pending.grad.dtype else buf.to(pending.grad.dtype))
+
+
+@torch.no_grad()
+def settle_overlapped_grads(param: torch.nn.Parameter | None = None) -> None:
+    """Write back the reductions :func:`reduce_grad_overlapped` left in flight: all of them, or with ``param`` those
+    up to its own. Rank-local, as the collectives were entered at launch."""
+    if param is not None and not any(pending.param is param for pending in _overlapped):
+        return
+    while _overlapped:
+        pending = _overlapped.popleft()
+        _settle_overlapped(pending)
+        if pending.param is param and not any(later.param is param for later in _overlapped):
+            return
+
+
+def reduce_grad_overlapped(
+    param: torch.nn.Parameter,
+    *,
+    op: dist.ReduceOp = dist.ReduceOp.SUM,
+    divisor: float | None = None,
+    group: dist.ProcessGroup | None = None,
+    fp32: bool = False,
+) -> None:
+    """:func:`reduce_grad` on ``param.grad`` whose collective runs beside the caller's stream instead of on it, for a
+    post-accumulate hook: the rest of the backward does not wait for the wire. The result reaches the gradient in
+    :func:`settle_overlapped_grads`, which the caller must run before anything reads it. Until then the gradient holds
+    -0.0, the one value a later accumulation adds to without a trace, so settling adds the reduction exactly where
+    :func:`reduce_grad` would have left it. In-flight copies stay under the bucket cap."""
+    settle_overlapped_grads(param)
+    grad = param.grad
+    # A double backward accumulates out of place, where the reduction could not find the gradient it belongs to.
+    if torch.is_grad_enabled() or grad.is_sparse or not grad.is_contiguous():
+        reduce_grad(grad, op=op, divisor=divisor, group=group, fp32=fp32)
+        return
+    buf = grad.float() if fp32 and grad.dtype != torch.float32 else grad.clone()
+    work = dist.all_reduce(buf, op=op, group=group, async_op=True)
+    grad.fill_(-0.0)
+    _overlapped.append(_OverlappedGrad(param, grad, buf, work, divisor))
+    while len(_overlapped) > 1 and sum(pending.buf.nbytes for pending in _overlapped) > BUCKET_MAX_BYTES:
+        _settle_overlapped(_overlapped.popleft())
 
 
 class SumAcrossGroup(torch.autograd.Function):

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
+from functools import cache
 
 import torch
 import torch.nn as nn
@@ -28,6 +29,11 @@ from halo.runtime.device_caps import BF16_TARGETS, capability
 logger = logging.getLogger(__name__)
 
 
+@cache
+def _shared_stream(device):
+    return torch.cuda.Stream(device=device)
+
+
 def _shared_ffn(x, up, down):
     return F.linear(torch.square(F.relu(F.linear(x, up))), down)
 
@@ -41,6 +47,7 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
     FAMILY = NEMOTRON_H
     PREFER_LOCAL_EP = True
     _single_stream = False
+    _overlap_tokens = 0
 
     # The router's module never runs here, and the modeling has no aux loss to lose: the bias is the one balancing.
     SEVERS_AUX_LOSS = True
@@ -78,21 +85,63 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
     def _warm_expert_activation(self, gate_up: torch.Tensor) -> torch.Tensor:
         return self._expert_activation(gate_up)
 
+    def _plain_shared_expert(self):
+        shared = getattr(self, self._shared_expert_attr, None)
+        return (
+            type(shared).__name__ == "NemotronHMLP"
+            and type(shared.act_fn).__name__ == "ReLUSquaredActivation"
+            and type(shared.up_proj) is type(shared.down_proj) is nn.Linear
+            and shared.up_proj.bias is shared.down_proj.bias is None
+            and not any(m._forward_hooks or m._forward_pre_hooks for m in shared.modules())
+        )
+
     def _shared_expert_output(self, hidden_states):
         graph = active_block.get()
-        if graph is not None:
+        if graph is not None and self._plain_shared_expert():
             shared = getattr(self, self._shared_expert_attr)
-            if (
-                type(shared).__name__ == "NemotronHMLP"
-                and type(shared.act_fn).__name__ == "ReLUSquaredActivation"
-                and type(shared.up_proj) is type(shared.down_proj) is nn.Linear
-                and shared.up_proj.bias is shared.down_proj.bias is None
-                and not any(m._forward_hooks or m._forward_pre_hooks for m in shared.modules())
-            ):
-                result = graph.run(_shared_ffn, (hidden_states, shared.up_proj.weight, shared.down_proj.weight))
-                if result is not None:
-                    return result
+            result = graph.run(_shared_ffn, (hidden_states, shared.up_proj.weight, shared.down_proj.weight))
+            if result is not None:
+                return result
         return super()._shared_expert_output(hidden_states)
+
+    def _dispatch_compute_combine_shared(self, flat, experts, weights, input_dtype, orig_shape, shared_fn):
+        if not (
+            self._overlap_tokens
+            and shared_fn is not None
+            and len(flat) <= self._overlap_tokens
+            and mode.get()
+            and active_block.get() is None
+            and self._uses_expert_replay(flat, input_dtype)
+            and type(self.fc1_latent_proj) is type(self.fc2_latent_proj) is nn.Identity
+            and self._plain_shared_expert()
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            return super()._dispatch_compute_combine_shared(flat, experts, weights, input_dtype, orig_shape, shared_fn)
+
+        current = torch.cuda.current_stream(flat.device)
+        side = _shared_stream(flat.device)
+        side.wait_stream(current)
+        flat.record_stream(side)
+        try:
+            # Reentrant forward can start the shared branch before the dispatch count readback.
+            shared = None
+            if not torch.is_grad_enabled():
+                with torch.cuda.stream(side):
+                    shared = shared_fn()
+            flat, weights, packet = self._prepare_dispatch(self.fc1_latent_proj(flat), experts, weights, input_dtype)
+            local = self._received_compute_combine(flat, weights, *packet, input_dtype, local_only=True)
+            # Build the shared graph between local experts and combine. Backward can then queue the
+            # reverse exchange first and run shared gradients on their forward stream before local dX.
+            if shared is None:
+                with torch.cuda.stream(side):
+                    shared = shared_fn()
+            with self._perf("ep.combine"):
+                _, _, gates, handle, _ = packet
+                routed = self.dispatcher.combine(local, gates, handle, owner=self)
+        finally:
+            current.wait_stream(side)
+        shared.record_stream(current)
+        return self.fc2_latent_proj(routed).view(*orig_shape) + shared
 
     def _route_hidden_states(self, flat: torch.Tensor, **kwargs) -> tuple[torch.Tensor, torch.Tensor]:
         logits = self._router_logits(flat).float()
@@ -238,7 +287,17 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
             return super()._dispatch_tokens(flat, experts, weights, input_dtype)
 
     def _received_compute_combine(
-        self, flat, weights, recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts, input_dtype
+        self,
+        flat,
+        weights,
+        recv_x,
+        recv_topk_idx,
+        recv_topk_weights,
+        handle,
+        recv_counts,
+        input_dtype,
+        *,
+        local_only=False,
     ):
         if not self._uses_expert_replay(flat, input_dtype):
             return super()._received_compute_combine(
@@ -252,6 +311,7 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
             raise RuntimeError("Unexpected FP8 packet on a BF16 dispatch")
         if "plan" not in slot:
             slot["single_stream"] = self._single_stream
+            slot["local_only"] = local_only
             plan = None
             if recv_topk_weights.size(0):
                 counts = self._require_recv_counts(recv_counts)
@@ -268,6 +328,11 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
                 stride = (width + 127) // 128 * 128 if wire else width
                 if len(plan.token_indices) * stride <= 2 * len(flat) * self.top_k * width:
                     slot["retain"] = mode.get()
+        if slot["local_only"] != local_only:
+            raise RuntimeError("Nemotron checkpoint replay changed the combine schedule")
+        # A replayed combine only needs the local output shape for its gradient. Alias the receive
+        # instead of retaining a second local output per checkpoint or repeating the gather.
+        cached = recv_x if local_only and scope is not None and scope.is_recompute else slot.get("combined")
         combined = NemotronReplay.apply(
             flat,
             weights,
@@ -277,7 +342,7 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
                 recv_x,
                 recv_topk_weights,
                 slot["plan"],
-                slot.get("combined"),
+                cached,
                 local_fp8,
                 self._lowp_weight_cacheable,
                 slot,
@@ -285,7 +350,7 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
             self.dispatcher.backend,
             handle,
         )
-        if scope is not None and not scope.is_recompute:
+        if not local_only and scope is not None and not scope.is_recompute:
             slot["combined"] = combined.detach()
         return combined
 

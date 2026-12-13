@@ -50,6 +50,7 @@ from halo.models.introspection.context_window import bounded_row_length
 from halo.models.introspection.unwrapping import find_peft_model, unwrap_framework_wrappers
 from halo.models.moe.config_fields import resolve_active_router_aux_loss_coef
 from halo.models.moe.router_logits import mark_router_logits_forced_off
+from halo.optimizers.pipelined_update import DrainUpdates
 from halo.optimizers.registry import (
     NAMED_OPTIMIZER_BUILDERS,
     optim_name,
@@ -423,6 +424,9 @@ class DistributedTrainerMixin(
         # global grad norm and the ETP generation broadcast all read the process groups it holds.
         ep_layers = self._ep_layers()
         self._ep_config = ep_layers[0].ep_config if ep_layers else None
+        for layer in ep_layers:
+            # Every backward of this trainer ends in _finish_fsdp2_backward, which settles them.
+            layer.ep_config.overlaps_backward_grad_sync = True
 
         self._wrap_for_parallel_mode()
 
@@ -687,6 +691,10 @@ class DistributedTrainerMixin(
                 )
                 super().create_optimizer()
 
+        if getattr(self.optimizer, "update_pipeline", None) is not None and not any(
+            isinstance(cb, DrainUpdates) for cb in self.callback_handler.callbacks
+        ):
+            self.add_callback(DrainUpdates())
         self._register_grad_sync_step_hooks()
         self._install_nonfinite_step_skip()
         return self.optimizer

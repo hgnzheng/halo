@@ -30,7 +30,7 @@ def _combine(module, src, inv, gates):
     out = src.new_empty((rows, width))
     if out.numel():
         args = (src.contiguous(), gates, inv.contiguous(), out, n, rows, k, width, int(inv.dtype == torch.long))
-        module.launch("combine", _grid(out.numel()), _THREADS, args)
+        module.launch("combine", rows, _THREADS, args)
     return out
 
 
@@ -172,11 +172,17 @@ def route_tokens(x, *, ids=None, experts=128, logits=None, bias=None):
     return Routes(*_Route.apply(x, ids, experts, scores, bias, module, blocks))
 
 
+def launch_scatter_grad(module, grad, y, gates, rows, slots, de, dw):
+    """Assign one warp per expert row, including a partial final block."""
+    args = (grad, y, gates, rows, slots, de, dw, dw.numel(), len(grad), grad.stride(0), grad.size(1), len(rows))
+    module.launch("scatter_grad", _grid(len(rows) * 32), _THREADS, args)
+
+
 class _Weighted(torch.autograd.Function):
     @staticmethod
     def forward(ctx, y, gates, inverse, slots, module):
         ctx.save_for_backward(y, gates, slots)
-        ctx.module, ctx.k, ctx.rows = module, inverse.size(1), len(inverse)
+        ctx.module, ctx.k = module, inverse.size(1)
         return _combine(module, y, inverse, gates)
 
     @staticmethod
@@ -186,12 +192,7 @@ class _Weighted(torch.autograd.Function):
         rows = (slots // ctx.k).long()
         de = torch.empty_like(y)
         dw = grad.new_empty(len(slots), dtype=torch.float32)
-        ctx.module.launch(
-            "scatter_grad",
-            len(y),
-            _THREADS,
-            (grad.contiguous(), y, gates, rows, slots, de, dw, len(y), ctx.rows, y.size(1), y.size(1)),
-        )
+        launch_scatter_grad(ctx.module, grad.contiguous(), y, gates, rows, slots, de, dw)
         return de, dw.index_select(0, slots).to(gates.dtype), None, None, None
 
 

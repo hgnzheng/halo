@@ -15,12 +15,12 @@ from halo.distributed.fsdp import (
     fsdp2_param_groups,
     reject_unfinished_fsdp2_backward,
 )
-from halo.distributed.grad_reduce import agree_grad_presence, reduce_grads_bucketed
+from halo.distributed.grad_reduce import agree_grad_presence, reduce_grads_bucketed, settle_overlapped_grads
 from halo.distributed.mesh import MeshDim, mesh_dim_names, tp_group
 from halo.distributed.tensor_parallel.plain_params import hand_sliced_suffixes, per_head_norm_param_names
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.parallelism.ep_layers import require_ep_config
-from halo.trainers.parallelism.grad_clipping import is_clipping_enabled
+from halo.trainers.parallelism.grad_clipping import is_clipping_enabled, stepped_optimizer
 
 logger = logging.getLogger(__name__)
 
@@ -97,6 +97,8 @@ class GradientSyncMixin:
         """COLLECTIVE where a group reduces. Complete the post-backward FSDP2's hooks left undone, then refuse one still
         undone, before the clip. Groups come off the model the step ran, which an accelerate launch wraps only in
         ``train()``."""
+        # The router and shared-expert reductions the backward launched beside itself, before any reader.
+        settle_overlapped_grads()
         cached_model, groups = getattr(self, "_fsdp2_groups_of", (None, None))
         if cached_model is not model:
             groups = fsdp2_param_groups(model)
@@ -180,13 +182,25 @@ class GradientSyncMixin:
             # tokens, so the experts take only the divide, with no collective. Per-tensor div_, whose CUDA kernel
             # multiplies by the reciprocal unlike _foreach_div_'s true divide, is the rounding single-group expert
             # grads train with.
-            grads = [param.grad for param in expert_params if param.grad is not None]
-            if expert_divisor == 8 and grads and all(g.is_cuda and not g.is_sparse for g in grads):
-                # 1/8 is exactly representable in every floating-point grad dtype.
-                torch._foreach_mul_(grads, 0.125)
+            divided = [param for param in expert_params if param.grad is not None]
+
+            def divide() -> None:
+                grads = [param.grad for param in divided]
+                if expert_divisor == 8 and grads and all(g.is_cuda and not g.is_sparse for g in grads):
+                    # 1/8 is exactly representable in every floating-point grad dtype.
+                    torch._foreach_mul_(grads, 0.125)
+                else:
+                    for grad in grads:
+                        grad.div_(expert_divisor)
+
+            # The divide rewrites every local expert gradient. AdamWBF16's CUDA update takes it as a factor instead,
+            # and the clip's norm scales its expert bucket (GradientClippingMixin._compute_global_grad_norm).
+            optimizer = stepped_optimizer(self)
+            folds = getattr(optimizer, "folds_expert_grad_divisor", None)
+            if divided and folds is not None and folds(divided, expert_divisor):
+                optimizer.defer_expert_grad_divisor(self._get_sharded_expert_param_ids(), expert_divisor, divide)
             else:
-                for grad in grads:
-                    grad.div_(expert_divisor)
+                divide()
             return
 
         if replica_group is not None:

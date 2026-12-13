@@ -196,6 +196,11 @@ artifact would carry `is_vlm: true` over rows holding no pixels, which training 
 | `--private` | `False` | Make Hub dataset private. The `hf://` upload and every load read the ambient credentials (`HF_TOKEN` or the stored login) |
 | `--verbose` | `False` | Log at DEBUG |
 
+For in-memory text batches, the encoder can compile a C99 helper to copy token IDs into document
+order. The parallel packer reuses that helper to choose the tightest fit for each document. It keeps
+Arrow's sort order and breaks ties by the order in which rows acquired their current free space.
+If compilation fails, the encoder retries with Arrow and the packer assigns documents in Python.
+
 ## Output structure
 
 `--num_shards 1` (the default) writes a `DatasetDict.save_to_disk` directory with no shard index;

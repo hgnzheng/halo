@@ -7,9 +7,12 @@ import os
 from collections import Counter
 from contextlib import nullcontext
 
+import pyarrow.compute as pc
 import torch
 from transformers import TrainerCallback
 
+from halo.data.sources.token_mix import TokenMix
+from halo.distributed.expert_parallel.deepep.capacity import padded_wire_hidden
 from halo.distributed.expert_parallel.families.nemotron_h import EPNemotronHMoELayer
 from halo.env import env_flag, env_str, nemotron_fp8_enabled
 from halo.kernels.cuda_nvrtc.admission import warm_nemotron
@@ -39,6 +42,7 @@ from halo.models.nemotron_sac import (
 )
 from halo.runtime.consensus import agree_across_ranks, rank_max, rank_min
 from halo.runtime.device_caps import Memory, device_caps, memory_snapshot
+from halo.runtime.ranks import is_multi_rank_run
 
 logger = logging.getLogger(__name__)
 KINDS = {
@@ -174,6 +178,23 @@ def single_stream_experts(shape, mixer):
     return routes * (hidden + intermediate) > 2 * experts * hidden * intermediate
 
 
+def overlap_workspace(mixer, tokens):
+    """One layer at a time. Reserve shared scratch, two balanced loads and the padded return buffers."""
+    if not (
+        isinstance(mixer, EPNemotronHMoELayer)
+        and mixer._single_stream
+        and mixer._plain_shared_expert()
+        and type(mixer.fc1_latent_proj) is type(mixer.fc2_latent_proj) is torch.nn.Identity
+        and env_flag("HALO_NEMOTRON_EP_DW_OVERLAP", True)
+    ):
+        return 0
+    _, hidden, intermediate = mixer.up_proj.shape
+    rows = 2 * tokens * mixer.top_k
+    operands = 2 * rows * (hidden + intermediate)
+    packets = (rows + tokens) * (2 * padded_wire_hidden(hidden) + 4 * mixer.top_k)
+    return graph_charge("expert", tokens) + operands + packets
+
+
 class NemotronKernelWarmup(TrainerCallback):
     """Select the checked kernels before training, independently of the checkpoint schedule."""
 
@@ -189,17 +210,38 @@ class NemotronKernelWarmup(TrainerCallback):
                 warm_state_pass(device)
 
 
-class ActivationBatch:
-    """Agree once per decoder forward. Every block sees the same row layout."""
+def _fixed_rows(loader, length):
+    # Packed rows may lose different amounts of padding on different ranks.
+    dataset = getattr(loader, "dataset", None)
+    if isinstance(dataset, TokenMix):
+        return dataset.max_length == length
+    table = getattr(dataset, "data", None)
+    columns = getattr(table, "column_names", ())
+    if "input_ids" not in columns or "seq_lengths" in columns:
+        return False
+    ids = table.column("input_ids")
+    if not len(ids) or ids.null_count:
+        return False
+    widths = pc.min_max(pc.list_value_length(ids)).as_py()
+    return widths["min"] == widths["max"] == length
 
-    def __init__(self, first, shape):
+
+class ActivationBatch:
+    """Reuse the last vote only when every rank changes layout together."""
+
+    def __init__(self, first, shape, *, fixed_rows=False):
         self.first = first
         self.shape = shape
+        self.fixed_rows = fixed_rows or not is_multi_rank_run()
+        self.last_shape = None
         self.admitted = False
 
     def allows(self, layer, hidden):
         if layer is self.first:
-            self.admitted = bool(rank_min([int(fits_activation_budget(hidden, self.shape))])[0])
+            shape = hidden.shape[:2] if isinstance(hidden, torch.Tensor) and hidden.ndim == 3 else None
+            if not self.fixed_rows or shape is None or shape != self.last_shape:
+                self.admitted = bool(rank_min([int(fits_activation_budget(hidden, self.shape))])[0])
+                self.last_shape = shape
         return self.admitted
 
 
@@ -215,11 +257,13 @@ class NemotronCheckpointing(TrainerCallback):
         self.budget = 0
         self.graphs = {}
         self.latency = False
+        self.overlap = False
         self.shape_token = None
         self.allocator_start = None
         self.profile = small_shape(shape)
         self.hopper = False
         self.native = False
+        self.fixed_rows = False
 
     def on_train_begin(self, args, state, control, model=None, **kwargs):
         packed = env_flag("HALO_NEMOTRON_PACKED_CONV")
@@ -232,7 +276,7 @@ class NemotronCheckpointing(TrainerCallback):
             raise RuntimeError("Nemotron shape, activation policy or kernel selection differs across ranks")
         for mixer, single in zip(mixers, schedule, strict=True):
             mixer.configure_expert_schedule(single)
-        logger.info("Nemotron single-stream expert layers %d/%d", sum(schedule), len(schedule))
+        logger.info("Nemotron ordered expert GEMM layers %d/%d", sum(schedule), len(schedule))
         if torch.cuda.is_available():
             self.allocator_start = torch.cuda.memory_stats()
         caps = device_caps()
@@ -242,7 +286,10 @@ class NemotronCheckpointing(TrainerCallback):
         # Only graph capture needs a private pool. Eager caches use the
         # measured post-optimizer allowance, even for long sequences.
         profile = aligned and caps.portable
-        self.hopper, self.native, self.profile = rank_min([int(caps.hopper), int(caps.native_ep), int(profile)])
+        fixed = aligned and _fixed_rows(kwargs.get("train_dataloader"), self.shape[1])
+        self.hopper, self.native, self.profile, self.fixed_rows = rank_min(
+            [int(caps.hopper), int(caps.native_ep), int(profile), int(fixed)]
+        )
         if (packed or gated) and torch.cuda.is_available() and self.hopper:
             warm_mamba(torch.device("cuda"), packed=packed, gated=gated)
 
@@ -352,7 +399,8 @@ class NemotronCheckpointing(TrainerCallback):
             return
         # A zero budget is final. The step-three call census is still useful,
         # but there are no optional caches left to evict on later steps.
-        if self.steps > 3 and not self.budget:
+        # Sample all peers together after the initial plan and first cached step.
+        if self.steps > 3 and (not self.budget or self.steps % 4):
             return
         memory = memory_snapshot()
         headroom = activation_budget(
@@ -380,6 +428,19 @@ class NemotronCheckpointing(TrainerCallback):
                     self.budget -= TRANSPORT_BYTES
             if self.hopper and nemotron_fp8_enabled():
                 self.budget = max(0, self.budget - ceiling // 32)
+            tokens = math.prod(self.shape)
+            charges = tuple(
+                overlap_workspace(layer.mixer, tokens)
+                for layer in self.original
+                if KINDS[layer.block_type] == "expert"
+            )
+            if not agree_across_ranks(charges):
+                raise RuntimeError("Nemotron expert overlap requirements differ across ranks")
+            workspace = max(charges, default=0)
+            self.overlap = not self.latency and 0 < workspace < self.budget
+            if self.overlap:
+                self.budget -= workspace
+            logger.info("Nemotron expert overlap enabled=%s workspace=%d", self.overlap, workspace)
             torch.cuda.synchronize()
             options = []
             layers = list(self.original)
@@ -427,6 +488,7 @@ class NemotronCheckpointing(TrainerCallback):
                 return
             # A peer reached the safety reserve. Drop all optional caches on every rank.
             self.budget = 0
+            self.overlap = False
         # Set aside graph memory before filling the budget with partial checkpoint caches.
         blocks = (
             self.hopper
@@ -450,13 +512,14 @@ class NemotronCheckpointing(TrainerCallback):
         if not agree_across_ranks((self.modes, tuple(self.graphs))):
             raise RuntimeError("Nemotron checkpoint or graph plans differ across ranks")
         logger.info("Nemotron training graph plan %s", Counter(kinds[i] for i in self.graphs))
-        batch = ActivationBatch(next(iter(self.original)), self.shape)
+        batch = ActivationBatch(next(iter(self.original)), self.shape, fixed_rows=self.fixed_rows)
         if not self.budget and self.shape_token is not None:
             training_shape.reset(self.shape_token)
             self.shape_token = None
             clear_graphs()
         for i, ((layer, original), selected) in enumerate(zip(self.original.items(), self.modes, strict=True)):
             if kinds[i] == "expert":
+                layer.mixer._overlap_tokens = tokens if self.overlap and overlap_workspace(layer.mixer, tokens) else 0
                 layer.mixer._latency_tokens = tokens if self.latency and selected == 4 else 0
             layer._gradient_checkpointing_func = (
                 operator_checkpoint(original, layer, kinds[i], selected, batch, self.graphs.get(i))
@@ -479,6 +542,7 @@ class NemotronCheckpointing(TrainerCallback):
             layer._gradient_checkpointing_func = original
             if KINDS[layer.block_type] == "expert":
                 layer.mixer._latency_tokens = 0
+                layer.mixer._overlap_tokens = 0
         if self.shape_token is not None:
             training_shape.reset(self.shape_token)
             self.shape_token = None

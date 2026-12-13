@@ -62,5 +62,18 @@ def test_parallel_packing_keeps_ties_and_chunk_boundaries():
     assert pack_in_memory(rows, config)[:] == pack_dataset(rows, seq_length=37, strategy="bfd")[:]
 
 
+def test_native_plan_preserves_fifo_and_partial_blocks():
+    dense_batches._scatter()
+    # Two equal bins take one fragment each, before the next pair of fragments.
+    lengths = np.array([7, 7, 2, 2, 1, 1, 0], dtype=np.int32)
+    order = np.arange(len(lengths), dtype=np.int64)
+    indices, bounds = dense_batches.plan_bins(lengths, order, 10)
+    assert indices.tolist() == [0, 2, 4, 1, 3, 5]
+    assert bounds.tolist() == [0, 3, 6]
+    order[2] = len(order)
+    with pytest.raises(ValueError, match="document"):
+        dense_batches.plan_bins(lengths, order, 10)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

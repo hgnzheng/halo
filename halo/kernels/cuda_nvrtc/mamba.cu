@@ -104,7 +104,9 @@ extern "C" __global__ void conv(const BF* p, const BF* w, const BF* bias, const 
     int c = blockIdx.x % 25 * 256 + threadIdx.x;
     if (c<channels) {
         float taps[4];
-        float v = pre(p+row*stride+4096+c,w+c*4,bias[c],ids ? ids+row : nullptr,row%length,taps);
+        // The block index divided by 25 fits in int. Only the address products need 64 bits.
+        int position = int(row) % length;
+        float v = pre(p+row*stride+4096+c,w+c*4,bias[c],ids ? ids+row : nullptr,position,taps);
         *scan_channel(x,key,query,row,c)=pack(silu(v));
     } else if (c<channels+64) {
         int h = c-channels;

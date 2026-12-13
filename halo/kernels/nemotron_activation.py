@@ -58,7 +58,7 @@ def _launch(x, grad, swiglu, save_activation):
     grad_stride = grad.stride(0) if grad is not None else 0
     module = warmed("moe", x)
     if module is not None and not swiglu:
-        module.launch("relu2", (x.numel() + 255) // 256, 256, (x, grad, y, dx, rows, width, x.stride(0), grad_stride))
+        module.launch("relu2", rows, 256, (x, grad, y, dx, rows, width, x.stride(0), grad_stride))
         return dx, y
     _activation_kernel[(rows, triton.cdiv(width, 1024))](x, grad, dx, y, width, x.stride(0), grad_stride, swiglu, 1024)
     return dx, y

@@ -33,6 +33,7 @@ from halo.distributed.expert_parallel.deepep.settings import (
     DEEPEP_NUM_SMS,
     EP_CAPACITY_DEDUP,
 )
+from halo.kernels.cuda_nvrtc.runtime import ep_sms
 from halo.kernels.nemotron_latency import CAPACITY, EXPERTS, MIN_QUEUE_DEPTH, WIDTH
 from halo.log import warn_once
 from halo.runtime.consensus import rank_consensus
@@ -62,6 +63,9 @@ def deep_ep_available() -> bool:
         deep_ep()
     except (ImportError, OSError):
         return False
+    except RuntimeError as exc:
+        logger.warning("DeepEP initialization failed: %s", exc)
+        return False
     return True
 
 
@@ -87,6 +91,15 @@ class _Arena:
         self.key = key
         self.buffer = None
         self._users = 0
+        self.device_index = None
+        self.sms = 0
+
+    def reserve_sms(self, count):
+        # A shared buffer serves many layers. Reserve the largest live allocation once.
+        if count > self.sms and torch.cuda.is_available():
+            self.device_index = torch.cuda.current_device()
+            self.sms = count
+            ep_sms[self.device_index] = max(count, ep_sms.get(self.device_index, 0))
 
     @classmethod
     def is_shared(cls) -> bool:
@@ -122,6 +135,10 @@ class _Arena:
     def _free(self) -> None:
         """Destroy every buffer this arena holds (collective; host-aligned callers only)."""
         _Arena._registry.pop(self.key, None)
+        if self.sms:
+            ep_sms[self.device_index] = max(
+                (a.sms for a in _Arena._registry.values() if a.device_index == self.device_index), default=0
+            )
         _destroy(self._owned_buffers())
         self.buffer = None
 
@@ -297,6 +314,12 @@ class DeepEPBackend(ABC):
             arena.release(free_buffer=free_buffer)
 
 
+@cache
+def _adjoint_stream(device):
+    # The event is joined before leaving each layer. Reuse one allocator pool across the stack.
+    return torch.cuda.Stream(device=device)
+
+
 class _CombineEvent:
     def __init__(self, event):
         self.event = event
@@ -345,6 +368,7 @@ class _ElasticBackend(DeepEPBackend):
         built = self._arena.ensure(target)
         self._num_topk = num_topk
         self._resolved_num_sms = self._resolve_num_sms(num_topk)
+        self._arena.reserve_sms(self._resolved_num_sms)
         if built:
             self._log_built(self._arena.capacity, deterministic)
 
@@ -435,14 +459,12 @@ class _ElasticBackend(DeepEPBackend):
         # V2's ordinary combine fences its caller stream. Issue it on a side stream so
         # those fences do not precede dW on the compute stream.
         current = torch.cuda.current_stream(grad_recv_x.device)
-        if not hasattr(self, "_adjoint_stream"):
-            self._adjoint_stream = torch.cuda.Stream(device=grad_recv_x.device)
-        side = self._adjoint_stream
+        side = _adjoint_stream(grad_recv_x.device)
         side.wait_stream(current)
         with torch.cuda.stream(side):
-            dx, rw = self.dispatch_backward(grad_recv_x, grad_recv_topk_weights, handle)
             grad_recv_x.record_stream(side)
             grad_recv_topk_weights.record_stream(side)
+            dx, rw = self.dispatch_backward(grad_recv_x, grad_recv_topk_weights, handle)
             done = side.record_event()
         dx.record_stream(current)
         rw.record_stream(current)
@@ -543,7 +565,9 @@ class _LegacyBackend(DeepEPBackend):
             num_nvl_bytes = max(num_nvl_bytes, cfg.get_nvl_buffer_size_hint(hidden_bytes, d.ep_size))
         # The byte size is the whole shape: it already folds in hidden, ep_size and the SM pin.
         self._arena = _LegacyArena.acquire(d.dispatch_group, num_nvl_bytes)
-        if self._arena.ensure():
+        built = self._arena.ensure()
+        self._arena.reserve_sms(getattr(buffer_cls, "num_sms", DEEPEP_NUM_SMS))
+        if built:
             logger.info(
                 f"DeepEP legacy Buffer (intranode CUDA-IPC, shared by every MoE layer): "
                 f"ep_size={d.ep_size}, hidden={d.hidden_dim}, num_nvl_bytes={num_nvl_bytes:,} "

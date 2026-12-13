@@ -7,10 +7,44 @@ import torch
 
 from halo.env import nemotron_nvrtc_mode
 from halo.kernels.cuda_nvrtc.adamw import check_optimizer
+from halo.kernels.cuda_nvrtc.moe import launch_scatter_grad
 from halo.kernels.cuda_nvrtc.runtime import _warmed_modules, load_module
 from halo.runtime.device_caps import BF16_TARGETS
 
 logger = logging.getLogger(__name__)
+
+
+def _check_moe_rows(module, ref, width):
+    device = module.device
+    x = torch.arange(11 * width, device=device).remainder(17).sub(8).bfloat16().view(11, width)
+    dy, y, dx = torch.ones_like(x), torch.empty_like(x), torch.empty_like(x)
+    module.launch("relu2", 11, 256, (x, dy, y, dx, 11, width, width, width))
+    ok = (y == x.relu().square()).all() & (dx == 2 * x.relu()).all()
+    if blocks := min(2, module.capacity("route", 256)):
+        # Exercise up to two cooperative blocks and one missing slot per row.
+        assignment = ref.clone()
+        assignment[:, -1] = -1
+        hist = ref.new_empty((2, 256), dtype=torch.int32)
+        ends, inv, slots = hist.new_empty(129), hist.new_empty(ref.shape), hist.new_empty(55)
+        rows, groups = ref.new_empty(55), ref.new_empty(55)
+        ordered = x.new_empty((55, width))
+        shape = (11, 6, 128, width, width, 55)
+        module.launch(
+            "route",
+            blocks,
+            256,
+            (None, None, assignment, None, x, ordered, hist, ends, inv, slots, *shape, rows, groups),
+            cooperative=True,
+        )
+        order = assignment.flatten().remainder(129).argsort(stable=True)[:55]
+        ok &= (slots == order).all() & (rows == order // 6).all() & (groups == assignment.flatten()[order]).all()
+        ok &= (ordered == x[order // 6]).all() & (ends[-2] == 55) & (ends[-1] == 1)
+        gates = x.new_full((55,), 0.5)
+        module.launch("combine", 11, 256, (ordered, gates, inv, y, 55, 11, 6, width, 0))
+        de, dw = torch.empty_like(ordered), x.new_zeros(66, dtype=torch.float32)
+        launch_scatter_grad(module, dy, ordered, gates, rows, slots, de, dw)
+        ok &= (y == x * 2.5).all() & (de == 0.5).all() & (dw[order] == ordered.sum(1)).all()
+    return ok
 
 
 def check_moe(module):
@@ -34,33 +68,9 @@ def check_moe(module):
     e = torch.arange(128, device=device)
     ref = torch.where(scores > cutoff, e, torch.where(scores == cutoff, e + 128, 256)).argsort()[:, :6]
     ok = (ids == ref).all() & (selected == scores.gather(1, ref)).all()
-    x = torch.arange(11 * 32, device=device).remainder(17).sub(8).bfloat16().view(11, 32)
-    dy, y, dx = torch.ones_like(x), torch.empty_like(x), torch.empty_like(x)
-    module.launch("relu2", 2, 256, (x, dy, y, dx, 11, 32, 32, 32))
-    ok &= (y == x.relu().square()).all() & (dx == 2 * x.relu()).all()
-    if blocks := min(2, module.capacity("route", 256)):
-        # Exercise up to two cooperative blocks and one missing slot per row.
-        assignment = ref.clone()
-        assignment[:, -1] = -1
-        hist = ref.new_empty((2, 256), dtype=torch.int32)
-        ends, inv, slots = hist.new_empty(129), hist.new_empty(ref.shape), hist.new_empty(55)
-        rows, groups = ref.new_empty(55), ref.new_empty(55)
-        ordered = x.new_empty((55, 32))
-        module.launch(
-            "route",
-            blocks,
-            256,
-            (None, None, assignment, None, x, ordered, hist, ends, inv, slots, 11, 6, 128, 32, 32, 55, rows, groups),
-            cooperative=True,
-        )
-        order = assignment.flatten().remainder(129).argsort(stable=True)[:55]
-        ok &= (slots == order).all() & (rows == order // 6).all() & (groups == assignment.flatten()[order]).all()
-        ok &= (ordered == x[order // 6]).all() & (ends[-2] == 55) & (ends[-1] == 1)
-        gates = x.new_full((55,), 0.5)
-        module.launch("combine", 2, 256, (ordered, gates, inv, y, 55, 11, 6, 32, 0))
-        de, dw = torch.empty_like(ordered), scores.new_zeros(66)
-        module.launch("scatter_grad", 55, 256, (dy, ordered, gates, rows, slots, de, dw, 66, 11, 32, 32))
-        ok &= (y == x * 2.5).all() & (de == 0.5).all() & (dw[order] == ordered.sum(1)).all()
+    # Check a second vector per thread, then a scalar tail and misaligned row starts.
+    for width in (256 * 8 + 8, 19):
+        ok &= _check_moe_rows(module, ref, width)
     return bool(ok)
 
 

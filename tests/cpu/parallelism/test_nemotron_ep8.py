@@ -7,7 +7,8 @@ import pytest
 import torch
 from torch.utils.checkpoint import checkpoint
 
-from halo.callbacks.nemotron_checkpointing import NemotronCheckpointing
+from halo.callbacks import nemotron_checkpointing
+from halo.callbacks.nemotron_checkpointing import NemotronCheckpointing, overlap_workspace
 from halo.distributed.expert_parallel.deepep import dispatcher
 from halo.distributed.expert_parallel.families import nemotron_backward
 from halo.distributed.expert_parallel.families.nemotron_h import EPNemotronHMoELayer
@@ -171,6 +172,97 @@ def test_async_wait_survives_failure(monkeypatch):
     assert layer.dispatcher.backend.events[-2:] == ["return", "wait"]
 
 
+@pytest.mark.parametrize("reentrant", [True, False])
+@pytest.mark.parametrize("fail", [False, True])
+def test_split_combine_and_deferred_up_gradient(monkeypatch, reentrant, fail):
+    """CPU autograd orders the real combine, shared branch and expert replay on simulated streams."""
+    backend = _LocalBackend(torch.arange(3))
+    events = backend.events
+    x = torch.randn(3, 16, dtype=torch.bfloat16, requires_grad=True)
+    weights = torch.ones(3, 6, requires_grad=True)
+    ids = torch.arange(6).repeat(3, 1)
+    up = torch.randn(16, 16, 8, dtype=x.dtype, requires_grad=True)
+    down = torch.randn(16, 8, 16, dtype=x.dtype, requires_grad=True)
+    layer = _layer(backend, up, down)
+    layer.dispatcher = dispatcher.DeepEPDispatcher.__new__(dispatcher.DeepEPDispatcher)
+    layer.dispatcher._noop = layer.dispatcher._live = False
+    layer.dispatcher.backend = backend
+    layer._overlap_tokens = len(x)
+    layer._single_stream = True
+    layer.fc1_latent_proj = layer.fc2_latent_proj = torch.nn.Identity()
+    layer._plain_shared_expert = lambda: True
+    layer._perf = lambda _: nullcontext()
+    layer._prepare_dispatch = lambda a, i, w, dtype: (a, w, (a.detach(), i, w.detach(), len(a), (3,) * 6 + (0,) * 10))
+    current = SimpleNamespace(wait_stream=lambda _: events.append("join"))
+    side = SimpleNamespace(wait_stream=lambda _: events.append("fork"))
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda _: current)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(torch.cuda, "stream", lambda _: nullcontext())
+    monkeypatch.setattr("halo.distributed.expert_parallel.families.nemotron_h._shared_stream", lambda _: side)
+    monkeypatch.setattr(torch.Tensor, "record_stream", lambda t, s: events.append("input" if s is side else "output"))
+    grads = nemotron_backward.grouped_mm_grads
+
+    def gradient(a, w, *args):
+        events.append("up" if w.shape == up.shape else "down")
+        if fail and w.shape == up.shape:
+            raise RuntimeError("up gradient failed")
+        return grads(a, w, *args)
+
+    def block(a, w):
+        def shared():
+            result = a.square()
+            if result.requires_grad:
+                result.register_hook(lambda _: events.append("shared gradient"))
+            return result
+
+        return layer._dispatch_compute_combine_shared(a, ids, w, a.dtype, a.shape, shared)
+
+    monkeypatch.setattr(nemotron_backward, "grouped_mm_grads", gradient)
+    token = mode.set(2)
+    try:
+        y = scoped_checkpoint_func(checkpoint)(block, x, weights, use_reentrant=reentrant)
+        with pytest.raises(RuntimeError, match="up gradient failed") if fail else nullcontext():
+            y.sum().backward()
+    finally:
+        mode.reset(token)
+    assert events[:5] == ["fork", "input", "combine", "join", "output"]
+    assert events.count("fork") == events.count("join") == 2
+    assert events.count("combine") == 1
+    assert events.index("reverse dispatch") < events.index("shared gradient") < events.index("down")
+    assert events[-4:] == ["down", "return", "up", "wait"]
+
+
+def test_overlap_reservation_and_eviction(monkeypatch):
+    layer = torch.nn.Module()
+    layer.block_type = "moe"
+    layer.config = SimpleNamespace(hidden_size=2688, num_experts_per_tok=6, moe_intermediate_size=1856)
+    mixer = _layer(None, torch.empty(16, 2688, 1856, device="meta"), torch.empty(16, 1856, 2688, device="meta"))
+    mixer.fc1_latent_proj = mixer.fc2_latent_proj = torch.nn.Identity()
+    mixer._plain_shared_expert = lambda: True
+    mixer._single_stream = True
+    layer.mixer = mixer
+    policy = NemotronCheckpointing((1, 8192))
+    policy.steps = 2
+    policy.original[layer] = lambda fn, x: fn(x)
+    policy.samples[0] = (0, SimpleNamespace(elapsed_time=lambda _: 1), None, {})
+    memory = nemotron_checkpointing.Memory(80 << 30, 80 << 30)
+    peak = 64 << 30
+    monkeypatch.setattr(nemotron_checkpointing, "memory_snapshot", lambda: memory)
+    monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda: peak)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    policy.on_step_end(None, None, None)
+    charge = overlap_workspace(mixer, 8192)
+    assert charge > 2 * 8192 * 6 * (2688 + 1856) * 2
+    assert memory.ceiling == 76 << 30
+    assert policy.budget == memory.ceiling - peak - charge
+    assert mixer._overlap_tokens == 8192
+    policy.steps = 3
+    monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda: memory.ceiling)
+    policy.on_step_end(None, None, None)
+    assert not policy.budget and not mixer._overlap_tokens
+    policy.on_train_end(None, None, None)
+
+
 def test_weight_cache_budget(monkeypatch):
     ep8_fp8.clear_weight_cache()
     w = torch.nn.Parameter(torch.ones((1, 256, 128), dtype=torch.bfloat16))
@@ -249,6 +341,8 @@ def test_two_stream_schedule(monkeypatch):
         wire=False,
         active=True,
         single_stream=False,
+        local_only=False,
+        defer_up=False,
         weights_shape=(2, 6),
         backend=backend,
         handle=2,

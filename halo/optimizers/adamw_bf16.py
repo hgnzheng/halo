@@ -7,7 +7,7 @@ import functools
 import logging
 import math
 from collections import defaultdict
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from typing import Any, NamedTuple
 
 import torch
@@ -15,9 +15,10 @@ import triton
 import triton.language as tl
 from torch import Tensor
 
-from halo.kernels.cuda_nvrtc.adamw import AdamTensor, _coefficients, step_with_scale_
+from halo.kernels.cuda_nvrtc.adamw import AdamTensor, _coefficients, step_with_scale_, unit_launches
 from halo.kernels.cuda_nvrtc.runtime import warmed
 from halo.optimizers.param_groups import decay_groups
+from halo.optimizers.pipelined_update import UpdatePipeline, drain_updates
 from halo.optimizers.step_skip import DeviceStepSkipMixin, write_unless_skipped
 from halo.optimizers.stochastic_rounding import (
     SR_BLOCK_SIZE,
@@ -414,6 +415,8 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
     """Use the checked CUDA update when available, otherwise retain Triton and eager AdamW."""
 
     _pack_hopper = False
+    # Set by adamw_bf16_optimizer_from_args on CUDA: the checked update runs per forward unit on a side stream.
+    update_pipeline: UpdatePipeline | None = None
 
     def __init__(
         self,
@@ -437,6 +440,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         require_param_names(self.param_groups, type(self).__name__)
         self._use_triton = use_triton
         self._grad_scale: Tensor | None = None
+        self._expert_grad_div: tuple[set[int], int, Callable[[], None]] | None = None
 
     def _cuda_step(self, scale, skip, expert_ids=(), divisor=1):
         """Prepare a single descriptor table. Commit counters only after a successful launch."""
@@ -455,7 +459,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
             hparams = _coefficients(step, base["lr"], base["betas"], base["eps"], decay)
         except ValueError:
             return False
-        updates, states, wrappers = [], [], []
+        updates, owners, states, wrappers = [], [], [], []
         for group in groups:
             for p, name in zip(group["params"], group["param_names"], strict=True):
                 state = self.state.get(p)
@@ -470,6 +474,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                 if local is not p:
                     wrappers.append(p)
                 seed = sr_seed_pair(_SR_KEY, step, sr_param_index(name))[0]
+                owners.append(p)
                 updates.append(
                     AdamTensor(
                         local,
@@ -481,8 +486,18 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                         id(p) in expert_ids,
                     )
                 )
-        if not updates or not step_with_scale_(module, updates, hparams, scale, skip, divisor):
+        if not updates:
             return False
+        pipeline = self.update_pipeline
+        if pipeline is None:
+            if not step_with_scale_(module, updates, hparams, scale, skip, divisor):
+                return False
+        else:
+            # One validation for the complete set, so no unit declines after earlier units launched.
+            jobs = unit_launches(module, pipeline.group(updates, owners), hparams, scale, skip, divisor)
+            if jobs is None:
+                return False
+            pipeline.launch(jobs, [u.grad for u in updates] + [scale, skip])
         if wrappers:
             torch.autograd.graph.increment_version(wrappers)
         for p, state in states:
@@ -496,10 +511,50 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         bit for bit and bf16 rounding absorbs the coefficient's last-bit run-to-run noise as the in-place clip does."""
         self._grad_scale = scale.detach().to(dtype=torch.float32).reshape(())
 
+    def folds_expert_grad_divisor(self, expert_params: Sequence[Tensor], divisor: int) -> bool:
+        """Whether the next :meth:`step` can divide the gradients of ``expert_params`` itself. The CUDA update
+        multiplies an expert gradient by ``1 / divisor``, the sweep's own product only for a power of two, and it
+        reaches only the parameters this optimizer steps."""
+        first = next((p for group in self.param_groups for p in group["params"]), None)
+        if (
+            divisor <= 1
+            or divisor & (divisor - 1)
+            or first is None
+            or not self._use_triton
+            or warmed("adamw", first) is None
+        ):
+            return False
+        stepped = {id(p) for group in self.param_groups for p in group["params"]}
+        return all(id(p) in stepped for p in expert_params)
+
+    def defer_expert_grad_divisor(self, expert_ids: set[int], divisor: int, divide: Callable[[], None]) -> None:
+        """Divide the gradients of ``expert_ids`` by ``divisor`` once, inside the next :meth:`step`, instead of a
+        pass over them now. ``divide`` is the sweep's own in-place divide, which a step off the CUDA update runs
+        first. The gradients stay undivided until then: a norm taken meanwhile scales the expert bucket itself."""
+        self._expert_grad_div = (expert_ids, int(divisor), divide)
+
+    @property
+    def pending_expert_grad_divisor(self) -> int:
+        return 1 if self._expert_grad_div is None else self._expert_grad_div[1]
+
     def zero_grad(self, set_to_none: bool = True) -> None:
-        # A scale deferred for gradients that are being discarded must not reach the next step's.
+        # A scale or divide deferred for gradients that are being discarded must not reach the next step's.
         self._grad_scale = None
+        self._expert_grad_div = None
+        if not set_to_none:
+            self.drain_updates()
         super().zero_grad(set_to_none=set_to_none)
+
+    def drain_updates(self) -> None:
+        drain_updates(self)
+
+    def state_dict(self):
+        self.drain_updates()
+        return super().state_dict()
+
+    def load_state_dict(self, state_dict):
+        self.drain_updates()
+        super().load_state_dict(state_dict)
 
     @torch.no_grad()
     def step(self, closure=None):
@@ -509,9 +564,19 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                 loss = closure()
 
         grad_scale, self._grad_scale = self._grad_scale, None
+        expert_div, self._expert_grad_div = self._expert_grad_div, None
         skip = self._take_step_skip(self.param_groups)
-        if self._cuda_step(grad_scale, skip):
-            return loss
+        if expert_div is None:
+            if self._cuda_step(grad_scale, skip):
+                return loss
+        else:
+            expert_ids, divisor, divide = expert_div
+            if self._cuda_step(grad_scale, skip, expert_ids, divisor):
+                return loss
+        # The fallback may overwrite gradients that a previous unit still reads.
+        self.drain_updates()
+        if expert_div is not None:
+            divide()
         # A full launch goes out at once, so the GPU starts on it while the host builds the rest.
         pending: dict[tuple, list[_FusedUpdate]] = defaultdict(list)
         fused_params = []
@@ -600,6 +665,8 @@ def adamw_bf16_optimizer_from_args(model: torch.nn.Module, args: Any, decay_para
         weight_decay=args.weight_decay,
     )
     optimizer._pack_hopper = getattr(getattr(model, "config", None), "model_type", None) == "nemotron_h"
+    if torch.cuda.is_available():
+        optimizer.update_pipeline = UpdatePipeline(model, [p for g in grouped for p in g["params"]])
     if is_global_main_process():
         bf16_params = [p for g in grouped for p in g["params"] if p.dtype == torch.bfloat16]
         bf16_count = sum(p.numel() for p in bf16_params)

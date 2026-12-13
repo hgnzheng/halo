@@ -6,6 +6,7 @@ import torch
 import triton
 import triton.language as tl
 
+from halo.kernels.cuda_nvrtc.moe import launch_scatter_grad
 from halo.kernels.cuda_nvrtc.runtime import warmed
 from halo.kernels.grouped_mm import grouped_product
 from halo.kernels.moe_permute import weighted_unpermute_grads
@@ -141,12 +142,7 @@ def scatter_grads(grad, expert, gates, rows, slots, shape):
         and grad.dtype == expert.dtype == gates.dtype == torch.bfloat16
         and all(t.is_contiguous() for t in (expert, gates, rows, slots))
     ):
-        module.launch(
-            "scatter_grad",
-            len(rows),
-            256,
-            (grad, expert, gates, rows, slots, de, dw, dw.numel(), len(grad), grad.stride(0), grad.size(1)),
-        )
+        launch_scatter_grad(module, grad, expert, gates, rows, slots, de, dw)
         return de, dw
     _scatter_grads[(len(rows),)](
         grad, expert, gates, rows, slots, de, dw, dw.numel(), grad.stride(0), grad.size(1), 1024

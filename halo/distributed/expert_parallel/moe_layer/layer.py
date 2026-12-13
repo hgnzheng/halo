@@ -314,11 +314,7 @@ class EPMoELayerBase(
             # Capture global ids before dispatch localizes them or splits the batch into rounds.
             self._captured_routing_chunks.append(experts.detach().to(torch.int16))
 
-    def _dispatch_compute_combine(
-        self, flat: torch.Tensor, experts: torch.Tensor, weights: torch.Tensor, input_dtype: torch.dtype
-    ) -> torch.Tensor:
-        """Dispatch -> expert compute -> combine, with the expert-TP sum in token space outside that span:
-        inside it, the strided ETP all-reduce couples DeepEP dispatch groups and times out their barrier."""
+    def _prepare_dispatch(self, flat, experts, weights, input_dtype):
         # Before the dispatch, not inside the span: a first-call trace between dispatch and combine
         # stalls every peer in DeepEP's barrier.
         self._warm_expert_kernels(flat.device, input_dtype, flat.shape[-1], experts.shape[1])
@@ -334,13 +330,16 @@ class EPMoELayerBase(
         flat = self._rank_uniform_dispatch_input(flat, weights)
 
         with self._perf("ep.dispatch"):
-            recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts = self._dispatch_tokens(
-                flat, experts, weights, input_dtype
-            )
+            packet = self._dispatch_tokens(flat, experts, weights, input_dtype)
+        return flat, weights, packet
 
-        combined = self._received_compute_combine(
-            flat, weights, recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts, input_dtype
-        )
+    def _dispatch_compute_combine(
+        self, flat: torch.Tensor, experts: torch.Tensor, weights: torch.Tensor, input_dtype: torch.dtype
+    ) -> torch.Tensor:
+        """Dispatch -> expert compute -> combine, with the expert-TP sum in token space outside that span:
+        inside it, the strided ETP all-reduce couples DeepEP dispatch groups and times out their barrier."""
+        flat, weights, packet = self._prepare_dispatch(flat, experts, weights, input_dtype)
+        combined = self._received_compute_combine(flat, weights, *packet, input_dtype)
 
         if self.expert_tp_size > 1:
             # The partners' partial outputs summed in token space: exact because the combine is linear, and the

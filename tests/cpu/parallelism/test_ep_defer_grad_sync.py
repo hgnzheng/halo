@@ -204,6 +204,7 @@ def _router_hook_from(**ep_attrs):
         "needs_expert_grad_sync": False,
         "fp32_grad_reduce": False,
         "dp_scope_group": None,
+        "overlaps_backward_grad_sync": False,
     }
     return build_dp_average_grad_hook(SimpleNamespace(**{**defaults, **ep_attrs}))
 

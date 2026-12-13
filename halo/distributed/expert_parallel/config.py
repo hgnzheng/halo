@@ -90,6 +90,9 @@ class EPConfig:
         self.expert_replica_ranks = [0]
         self.needs_expert_grad_sync = False
         self.is_deferred_dp = False
+        # Set by a trainer that settles the in-backward hooks' reductions after every backward
+        # (GradientSyncMixin._finish_fsdp2_backward). Without one, each hook finishes its own collective.
+        self.overlaps_backward_grad_sync = False
         self.num_rank_blocks = 1
         self._my_ep_group_ranks = None
 

@@ -73,6 +73,12 @@ def scale_shards_to_max_norm_(
         torch._foreach_mul_(shards, clip_coefficient(max_norm, total_norm))
 
 
+def stepped_optimizer(trainer):
+    """The optimizer inside accelerate's ``AcceleratedOptimizer``, which steps it; None before one exists."""
+    optimizer = getattr(trainer, "optimizer", None)
+    return getattr(optimizer, "optimizer", optimizer)
+
+
 def pp_clip_grad_norm(parameters, max_norm, norm_type=2) -> torch.Tensor:
     """For a stage whose every parameter is a DTensor, each sharded across exactly one stage's DP group, so the world
     sum of local squared norms is the global one."""
@@ -154,8 +160,7 @@ class GradientClippingMixin:
         """Only an optimizer exposing ``defer_grad_scale`` (AdamWBF16) whose parameters with gradients are exactly the
         clipped ones qualifies; any other set would leave a clipped parameter unclipped or scale one the clip did not
         select."""
-        optimizer = getattr(self, "optimizer", None)
-        optimizer = getattr(optimizer, "optimizer", optimizer)  # accelerate's AcceleratedOptimizer wrapper
+        optimizer = stepped_optimizer(self)
         if optimizer is None or not hasattr(optimizer, "defer_grad_scale"):
             return None
         clipped = {id(p) for p in params if p.grad is not None}
@@ -170,6 +175,11 @@ class GradientClippingMixin:
             name: local_grad_norm_sq(shards, device=device)
             for name, shards in self._bucket_grad_shards(params).items()
         }
+        # A divide the optimizer holds for its step has not reached the expert gradients yet. Each is a power of two
+        # away from its divided value, and so is every partial sum of their squares.
+        divisor = getattr(stepped_optimizer(self), "pending_expert_grad_divisor", 1)
+        if divisor > 1:
+            norm_sq["expert"] = norm_sq["expert"] * (1.0 / (divisor * divisor))
         total_norm_sq = norm_sq["other"]
         if self._device_mesh is not None:
             total_norm_sq = total_norm_sq + self._reduce_shard_norm_buckets(
