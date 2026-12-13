@@ -597,7 +597,7 @@ class NemotronCheckpointing(TrainerCallback):
             self.hopper
             and small_shape(self.shape)
             and not self.hybrid
-            and env_str("HALO_NEMOTRON_GRAPH", "blocks") == "blocks"
+            and env_str("HALO_NEMOTRON_GRAPH", "ssd") == "blocks"
             and self.steps == 2
         )
         kinds = [KINDS[layer.block_type] for layer in self.original]

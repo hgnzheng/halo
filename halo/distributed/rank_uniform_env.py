@@ -48,7 +48,7 @@ def rank_uniform_settings() -> dict[str, object]:
         "HALO_NEMOTRON_SSD": env_str("HALO_NEMOTRON_SSD", "wave3"),
         "HALO_NEMOTRON_SSD_PRECISION": nemotron_ssd_precision(),
         "HALO_NEMOTRON_SAC": env_str("HALO_NEMOTRON_SAC", "operator"),
-        "HALO_NEMOTRON_GRAPH": env_str("HALO_NEMOTRON_GRAPH", "blocks"),
+        "HALO_NEMOTRON_GRAPH": env_str("HALO_NEMOTRON_GRAPH", "ssd"),
         "HALO_NEMOTRON_FLCE": env_flag("HALO_NEMOTRON_FLCE", True),
         "HALO_NEMOTRON_FP8_BACKEND": nemotron_fp8_backend(),
         "HALO_NEMOTRON_TILED_SSD": env_flag("HALO_NEMOTRON_TILED_SSD", True),

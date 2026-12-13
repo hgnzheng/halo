@@ -58,10 +58,10 @@ def test_defaults_and_fp8_consent(monkeypatch):
     assert rank_uniform_settings()["HALO_CUDA_NVRTC"] == "0"
     assert not flags["HALO_NEMOTRON_FP8"] and not flags["HALO_NEMOTRON_FP8_DISPATCH"]
     assert flags["HALO_NEMOTRON_SAC"] == "operator"
-    assert flags["HALO_NEMOTRON_GRAPH"] == "blocks"
+    assert flags["HALO_NEMOTRON_GRAPH"] == "ssd"
     assert flags["HALO_NEMOTRON_SSD_PRECISION"] == "compensated_bf16"
-    monkeypatch.setenv("HALO_NEMOTRON_GRAPH", "ssd")
-    assert rank_uniform_settings()["HALO_NEMOTRON_GRAPH"] == "ssd"
+    monkeypatch.setenv("HALO_NEMOTRON_GRAPH", "blocks")
+    assert rank_uniform_settings()["HALO_NEMOTRON_GRAPH"] == "blocks"
     monkeypatch.setenv("HALO_NEMOTRON_SSD_PRECISION", "ieee")
     assert rank_uniform_settings()["HALO_NEMOTRON_SSD_PRECISION"] == "ieee"
     monkeypatch.delenv("HALO_NEMOTRON_GRAPH", raising=False)
@@ -123,6 +123,7 @@ def test_graph_admission_follows_chunk_and_byte_limits():
 
 @pytest.mark.parametrize("shape", [(1, n) for n in LENGTHS] + [(3, 896)])
 def test_retained_expert_admission(monkeypatch, shape):
+    monkeypatch.setenv("HALO_NEMOTRON_GRAPH", "blocks")
     monkeypatch.setenv("HALO_NEMOTRON_LOW_LATENCY", "1")
     monkeypatch.setenv("HALO_NEMOTRON_FP8", "0")
     monkeypatch.setenv("HALO_NEMOTRON_MEM_BUDGET", "0")

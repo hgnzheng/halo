@@ -34,7 +34,7 @@ def timed(name, fn, *args, **kwargs):
 def run_island(fn, tensors, constants):
     x = tensors[0]
     if (
-        env_str("HALO_NEMOTRON_GRAPH", "blocks") not in ("ssd", "blocks")
+        env_str("HALO_NEMOTRON_GRAPH", "ssd") not in ("ssd", "blocks")
         or active_block.get() is not None
         or not x.is_cuda
         or not scan_shape(x.shape[:2])
