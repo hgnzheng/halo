@@ -33,6 +33,7 @@ from halo.models.gradient_checkpointing import active_recompute_scope
 from halo.models.gradient_checkpointing_plan import plan_layers
 from halo.models.mem_budget_planner import choose_modes, hybrid_modes
 from halo.models.nemotron_sac import (
+    STATE_ONLY,
     AttentionTimer,
     fits_activation_budget,
     install_attention,
@@ -76,7 +77,7 @@ def prices(layer, kind, shape, live):
             projection + norm + state,
             max(projection + norm + state + 4 * hidden, live * 2),
         ]
-        return dict(enumerate(costs))
+        return {**dict(enumerate(costs)), STATE_ONLY: state}
     elif kind == "expert":
         # E1 reuses the dispatch/receive and integer layout already live on the baseline step.
         # Limit E2/E3 caches to twice balanced load even if a single rank receives every assignment.
@@ -122,6 +123,33 @@ def select_graphs(kinds, modes, options, budget, tokens):
             selected.append(i)
             remaining -= charge
     return tuple(modes), sorted(selected)
+
+
+def plan_caches(shape, kinds, options, budget, *, hybrid, blocks):
+    """Keep the original plan if every mixer saves state or the net measured saving is zero."""
+    def solve(candidates):
+        if hybrid:
+            return hybrid_modes(shape, kinds, candidates, budget), []
+        modes = choose_modes(candidates, budget - (budget // 5 if blocks else 0))
+        if blocks:
+            return select_graphs(kinds, modes, candidates, budget, math.prod(shape))
+        return modes, []
+
+    baseline = [[choice for choice in row if choice[0] != STATE_ONLY] for row in options]
+    modes, graphs = solve(baseline)
+    if not budget or all(
+        mode in (3, 4) or len(row) == len(old)
+        for mode, row, old in zip(modes, options, baseline, strict=True)
+    ):
+        return modes, graphs
+
+    def saved_us(plan):
+        return sum(gain for row, selected in zip(options, plan, strict=True) for m, _, gain in row if m == selected)
+
+    proposed, indices = solve(options)
+    gain = saved_us(proposed) - saved_us(modes)
+    logger.info("Nemotron state-only caches=%d net replay saving=%d us", proposed.count(STATE_ONLY), gain)
+    return (proposed, indices) if gain > 0 else (modes, graphs)
 
 
 def admit_fp8(shape, free, total, trainable_bytes, *, reserved=0, inactive=0, fraction=1.0):
@@ -464,13 +492,14 @@ class NemotronCheckpointing(TrainerCallback):
                 if kind == "mamba" and not state:
                     # Only the tiled scan reports this event. Require it on every rank.
                     choices.pop(3, None)
+                    choices.pop(STATE_ONLY)
                 # A stored boundary state avoids a second scan in backward too.
                 savings = {
                     "mamba": (0, projection, projection + norm, projection + norm + 2 * state, us + state),
                     "attention": (0, projection, attention, 0, us),
                     "expert": (0, 1, 1 + up, 1 + up + down, us + 1),
                 }[kind]
-                options.append([(m, cost, savings[m]) for m, cost in choices.items()])
+                options.append([(m, cost, 2 * state if m == STATE_ONLY else savings[m]) for m, cost in choices.items()])
             logger.info(
                 "Nemotron SAC samples=%d/%d memory=%s replay_us=%s", len(self.samples), len(layers), sizes, times
             )
@@ -497,18 +526,12 @@ class NemotronCheckpointing(TrainerCallback):
             and env_str("HALO_NEMOTRON_GRAPH", "blocks") == "blocks"
             and self.steps == 2
         )
-        reserve = self.budget // 5 if blocks else 0
-        if self.hybrid:
-            kinds = [KINDS[layer.block_type] for layer in self.original]
-            self.modes = hybrid_modes(self.shape, kinds, self.options, self.budget)
-        else:
-            self.modes = choose_modes(self.options, self.budget - reserve)
-        self.graphs.clear()
         kinds = [KINDS[layer.block_type] for layer in self.original]
+        self.modes, indices = plan_caches(
+            self.shape, kinds, self.options, self.budget, hybrid=self.hybrid, blocks=blocks
+        )
+        self.graphs = {i: BlockGraph(self.shape) for i in indices}
         tokens = math.prod(self.shape)
-        if blocks:
-            self.modes, indices = select_graphs(kinds, self.modes, self.options, self.budget, tokens)
-            self.graphs = {i: BlockGraph(self.shape) for i in indices}
         if not agree_across_ranks((self.modes, tuple(self.graphs))):
             raise RuntimeError("Nemotron checkpoint or graph plans differ across ranks")
         logger.info("Nemotron training graph plan %s", Counter(kinds[i] for i in self.graphs))

@@ -13,15 +13,22 @@ from halo.kernels.nemotron_mamba import gated_norm
 from halo.models.attention.selection import flash_attention_deterministic, flash_kernel
 from halo.models.gradient_checkpointing import active_recompute_scope
 
+# Independent of the cumulative projection, norm and state levels.
+STATE_ONLY = -1
+
 # Set only around a single invocation, including its backward re-entry.
 mode = ContextVar("nemotron_sac_mode", default=0)
 
 
 def replay_slot(owner, name, minimum):
-    if mode.get() < minimum:
+    selected = mode.get()
+    if selected == STATE_ONLY:
+        if name != "state":
+            return None
+    elif selected < minimum:
         return None
     scope = active_recompute_scope()
-    if scope is None and mode.get() == 4 and name == "state":
+    if scope is None and selected == 4 and name == "state":
         # A retained eager mixer also needs its FP32 boundary state during backward.
         return {}
     if scope is None or not scope.grad_enabled:
