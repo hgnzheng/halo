@@ -242,6 +242,9 @@ class GemmaExpertBlock(torch.autograd.Function):
                     *expert_output_admission(assignments * hidden.shape[1], hidden.element_size(), hidden.shape[0]),
                 )
         ctx.rebuild, discard, ctx._expert_output_lease = slot["admission"]
+        probe = getattr(owner, "_gemma_suffix_probe", None)
+        if probe is not None and not ephemeral:
+            probe(assignments, ctx.rebuild, discard)
         retain_act = slot.get("keep_act", retain_act) and not ephemeral
         ctx.counts = getattr(owner, "_gemma_counts", None)
         if ctx.counts is not None:

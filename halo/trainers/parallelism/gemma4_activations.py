@@ -24,6 +24,7 @@ logger = logging.getLogger(__name__)
 _GIB = 1 << 30
 _LAYERS = 30
 _WIDTH = 2816
+_MAX_EXTRA = 2
 
 
 @dataclass(frozen=True)
@@ -35,6 +36,7 @@ class ActivationPlan:
     head_bytes: int = 0
     static_tokens: int = 0
     replay_delta: int = 0
+    suffix_bytes: int = 0
 
     @property
     def replay_ep(self):
@@ -100,7 +102,12 @@ def activation_plan(batch, length, available, *, fp8=False, static=False, graphs
         extra_rows = min(8 * tokens, (limit - projected) // (_LAYERS * row_bytes))
         expert += extra_rows * row_bytes
         projected += _LAYERS * extra_rows * row_bytes
-    return ActivationPlan(keep, projected, expert, head_bytes=head_bytes, static_tokens=static_tokens)
+    # Only the checkpoint input is guaranteed to disappear. The measured
+    # peak need not include a full eight-destination dispatch at every layer.
+    extra = saved - tokens * _WIDTH * 2 if keep < _LAYERS and not static_tokens else 0
+    return ActivationPlan(
+        keep, projected, expert, head_bytes=head_bytes, static_tokens=static_tokens, suffix_bytes=extra
+    )
 
 
 def _restore_attribute(owner, name, old):
@@ -143,6 +150,120 @@ class _PartialReplay(TrainerCallback):
             logger.info("Gemma cached exchanges in %d/%d checkpointed layers", count, len(self.layers))
 
 
+class _SuffixRetention(TrainerCallback):
+    """Price the next complete forward from a steady step with optimizer state already live."""
+
+    def __init__(self, layers, plan, limit, shape, pool, counts):
+        boundary = len(layers) - plan.retained
+        self.layers = tuple(reversed(layers[max(0, boundary - _MAX_EXTRA) : boundary]))
+        self.plan, self.limit, self.shape = plan, limit, shape
+        self.pool, self.counts = pool, counts
+        self.tokens = shape[0] * shape[1]
+        self.extra = 0
+        self.peak = None
+        self.baseline = None
+        self.armed = self.ready = False
+        self.visits = self.rebuilds = self.discards = 0
+        self.skew = self.step_skew = 0
+        self.disabled = False
+
+    def observe(self, assignments, rebuild, discard):
+        # Reentrant checkpoints report once during backward. Promoted layers
+        # report once in the original forward. No device count readback.
+        self.visits += 1
+        self.rebuilds += int(rebuild)
+        self.discards += int(discard)
+        excess = max(0, assignments - 8 * self.tokens)
+        self.step_skew += excess * (4 * _WIDTH + 2 * 1408)
+        self.skew = max(self.skew, self.step_skew)
+
+    def on_step_begin(self, args, state, control, optimizer=None, **kwargs):
+        self.initialized = bool(getattr(optimizer, "state", None))
+        self.armed = True
+        self.complete = False
+        self.visits = self.rebuilds = self.discards = 0
+        self.step_skew = 0
+        self.heads = self.counts["supervised_head"]
+        self.captures = self.pool.captures if self.pool else 0
+
+    def before_forward(self, model, args, kwargs):
+        """COLLECTIVE once before the first decoder layer, including ranks with a short batch."""
+        if not self.armed:
+            return
+        self.armed = False
+        ids = kwargs.get("input_ids", args[0] if args else None)
+        self.complete = ids is not None and ids.shape == self.shape and model.training
+        if not self.ready:
+            return
+        room = -1
+        if self.initialized and self.complete and self.peak is not None and not self.disabled:
+            memory = memory_snapshot()
+            limit = min(self.limit, memory.ceiling)
+            allocated, reserved = self.peak
+            if self.extra:
+                # The peak can move from backward to the head. Preserve the
+                # original charge even when one promoted batch was cheaper.
+                cost = self.extra * self.plan.suffix_bytes
+                allocated = max(allocated, self.baseline[0] + cost)
+                reserved = max(reserved, self.baseline[1] + cost)
+            # The dense pool may own idle blocks. Charge its whole allowance,
+            # including any slots a later backward could still capture.
+            private = self.pool.byte_budget if self.pool else 0
+            # The supervised loss caps the BF16 gradient stripe at 512 MiB.
+            # Allow every token to become labeled, including compact hidden
+            # rows, padding, FP32 gradients and per-vocabulary-tile statistics.
+            head = (512 << 20) + (self.tokens + 7) * (64 << 10)
+            room = (
+                min(
+                    limit - limit // 10 - max(allocated, torch.cuda.memory_allocated()) - memory.inactive - private,
+                    limit - limit // 32 - max(reserved, memory.reserved),
+                )
+                - head
+                - self.skew
+            )
+        spare = rank_min([room])[0]
+        # A promoted peak already includes the extra suffix. Do not count
+        # those bytes twice or keep adding layers on successive steps.
+        if self.extra:
+            count = self.extra if spare > 0 else 0
+        else:
+            count = min(len(self.layers), max(0, spare - 1) // self.plan.suffix_bytes)
+        if count != self.extra:
+            self.baseline = self.peak if count else None
+            for index, layer in enumerate(self.layers):
+                layer.gradient_checkpointing = index >= count
+            self.extra = count
+            if is_global_main_process():
+                logger.info(
+                    "Gemma retained layers=%d, extra=%d, minimum spare bytes=%d",
+                    self.plan.retained + count,
+                    count,
+                    spare,
+                )
+
+    def on_step_end(self, args, state, control, optimizer=None, **kwargs):
+        stable = self.pool is None or self.pool.captures == self.captures
+        measured = (
+            self.complete
+            and stable
+            and self.visits == len(self.layers)
+            and self.counts["supervised_head"] == self.heads + 1
+        )
+        if self.extra and (self.rebuilds or self.discards):
+            self.disabled = True
+            logger.info("Gemma suffix repacks=%d, down recomputations=%d", self.rebuilds, self.discards)
+        self.peak = None
+        if (
+            self.ready
+            and self.initialized
+            and measured
+            and getattr(optimizer, "state", None)
+            and not (self.rebuilds or self.discards)
+        ):
+            self.peak = torch.cuda.max_memory_allocated(), torch.cuda.max_memory_reserved()
+        self.ready = True
+
+
 @contextmanager
 def decoder_retention(layers, plan, limit, *, trainer=None):
     """Checkpoint a prefix inside FSDP hooks. Backward frees the retained suffix before it replays the prefix."""
@@ -169,7 +290,7 @@ def decoder_retention(layers, plan, limit, *, trainer=None):
 
 @contextmanager
 def gemma_activation_budget(trainer):
-    """COLLECTIVE at train entry and between steps under partial replay. Each rank uses the minimum budget."""
+    """COLLECTIVE at train entry and between steps. Each rank uses the minimum budget."""
     model = trainer.model
     ep = getattr(trainer, "_ep_config", None)
     if not (
@@ -259,15 +380,24 @@ def gemma_activation_budget(trainer):
                 bonus = min(spare, limit // 64) if plan.retained else 0
                 _set_during(stack, pool, "byte_budget", prepaid + bonus)
                 _set_during(stack, pool, "branch_backward", bool(bonus))
-            counts = Counter() if is_global_main_process() else None
+            adaptive = plan.replay_ep and plan.suffix_bytes > 0 and bound == batch * length
+            counts = Counter() if is_global_main_process() or adaptive else None
             if counts is not None:
                 _set_during(stack, model, "_gemma_counts", counts)
+            if is_global_main_process():
                 for layer in layers:
                     _set_during(stack, layer.experts, "_gemma_counts", counts)
                 if pool is not None:
                     _set_during(stack, pool, "counts", counts)
+            if adaptive:
+                callback = _SuffixRetention(layers, plan, limit, (batch, length), pool, counts)
+                for layer in callback.layers:
+                    _set_during(stack, layer.experts, "_gemma_suffix_probe", callback.observe)
+                stack.callback(model.register_forward_pre_hook(callback.before_forward, with_kwargs=True).remove)
+                trainer.add_callback(callback)
+                stack.callback(trainer.remove_callback, callback)
             yield
-            if counts is not None:
+            if is_global_main_process():
                 logger.info("Gemma rank 0 executions %s", dict(counts))
                 if pool is not None:
                     logger.info("Gemma shared MLP graphs: %d captures, %d replays", pool.captures, pool.replays)

@@ -14,6 +14,7 @@ from halo.distributed.rank_uniform_env import rank_uniform_settings
 from halo.model_loading.liger.fused_modules import _quack_gemma_shape
 from halo.model_loading.liger.gemma4_flce import _gemma4_flce_chunk_mem_const
 from halo.models.gradient_checkpointing import active_recompute_scope
+from halo.runtime.device_caps import Memory
 from halo.trainers.parallelism import gemma4_activations as sac
 from tests.common.ep_stubs import LoopbackBackend
 
@@ -220,9 +221,10 @@ def test_rank_minimum_and_prior_limit_restored_after_failure(length):
     ]
     pool = sac.DenseGraphPool()
     layers[0].mlp = SimpleNamespace(_halo_graph_pool=pool)
-    model = SimpleNamespace(
-        _halo_gemma4_flce_patched=True, layers=layers, config=SimpleNamespace(get_text_config=lambda: cfg)
-    )
+    model = torch.nn.Module()
+    model._halo_gemma4_flce_patched = True
+    model.layers = layers
+    model.config = SimpleNamespace(get_text_config=lambda: cfg)
     trainer = SimpleNamespace(
         add_callback=Mock(),
         remove_callback=Mock(),
@@ -260,6 +262,8 @@ def test_rank_minimum_and_prior_limit_restored_after_failure(length):
         trainer.remove_callback.assert_called_once_with(trainer.add_callback.call_args.args[0])
     assert not sac.capacity_scope.fixed_tokens
     assert pool.capture_ceiling is None and not hasattr(pool, "counts")
+    assert not model._forward_pre_hooks
+    assert not any(hasattr(layer.experts, "_gemma_suffix_probe") for layer in layers)
     assert not hasattr(model, "_gemma_counts")
     assert not any(hasattr(layer.experts, "_gemma_counts") for layer in layers)
     rank_min.assert_called_once_with([72 * GIB, 1, length, -1, -length, length])
@@ -317,6 +321,99 @@ def test_automatic_expert_budget_differs_from_explicit_limit(monkeypatch):
     assert rank_uniform_settings()[key] is None
     monkeypatch.setenv(key, "12288")
     assert rank_uniform_settings()[key] == 12288
+
+
+def test_suffix_changes_only_the_boundary_between_complete_steps(monkeypatch):
+    length = 8192
+    limit = 70 * GIB
+    plan = sac.activation_plan(1, length, limit)
+    layers = torch.nn.Sequential(*[_Layer() for _ in range(30)])
+    pool, counts = sac.DenseGraphPool(), Counter()
+    opt = SimpleNamespace(state={})
+    callback = sac._SuffixRetention(layers, plan, limit, (1, length), pool, counts)
+    monkeypatch.setattr(sac, "memory_snapshot", lambda: Memory(80 * GIB, 22 * GIB, 55 * GIB))
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda: 40 * GIB)
+    monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda: 52 * GIB)
+    monkeypatch.setattr(torch.cuda, "max_memory_reserved", lambda: 55 * GIB)
+    peer = limit
+    monkeypatch.setattr(sac, "rank_min", lambda local: [min(local[0], peer)])
+
+    def step(extra, *, size=length, capture=False, discard=False, head=True):
+        callback.on_step_begin(None, None, None, optimizer=opt)
+        callback.before_forward(layers, (), {"input_ids": torch.zeros(1, size)})
+        assert callback.extra == extra
+        for i, layer in enumerate(layers):
+            assert layer.gradient_checkpointing == (i < 30 - plan.retained - extra)
+        for layer in callback.layers:
+            callback.observe(size * 9, False, discard)
+        counts["supervised_head"] += int(head)
+        pool.captures += int(capture)
+        callback.on_step_end(None, None, None, optimizer=opt)
+
+    with sac.decoder_retention(layers, plan, limit):
+        funcs = [getattr(layer, "_gradient_checkpointing_func", None) for layer in layers]
+        step(0)
+        step(0)
+        opt.state["weight"] = 1
+        step(0, capture=True)
+        step(0, head=False)
+        step(0)
+        peer = plan.suffix_bytes
+        step(0)
+        peer += 1
+        step(1)
+        step(1)
+        peer = 0
+        step(0)
+        peer = limit
+        step(2)
+        step(0, size=length - 1)
+        step(0)
+        step(2, discard=True)
+        step(0)
+        step(0)
+        assert [getattr(layer, "_gradient_checkpointing_func", None) for layer in layers] == funcs
+
+
+@pytest.mark.parametrize("device,gib", [("H100", 80), ("H200", 141), ("B200", 180), ("B300", 288), ("SM120", 96)])
+@pytest.mark.parametrize("fp8", [False, True])
+def test_suffix_preserves_both_allocator_margins(monkeypatch, device, gib, fp8):
+    total = gib * GIB
+    limit = total * 9 // 10
+    pool = sac.DenseGraphPool()
+    layers = [SimpleNamespace() for _ in range(30)]
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda: total // 3)
+    monkeypatch.setattr(sac, "rank_min", lambda values: values)
+    promoted = rolled_back = False
+    for length in (4096, 8192, 16384, 24576, 32768, 49152, 65536):
+        plan = sac.activation_plan(1, length, limit, fp8=fp8)
+        if plan.uncached_layers or plan.retained == 30:
+            assert not plan.suffix_bytes
+            continue
+        for pressure in (0, 5, 10, 20, 50, 90):
+            allocated = limit * 3 // 5
+            reserved = allocated + 2 * GIB
+            memory = Memory(total, (total - reserved) * (100 - pressure) // 100, reserved, GIB, 0.9)
+            monkeypatch.setattr(sac, "memory_snapshot", lambda m=memory: m)
+            callback = sac._SuffixRetention(layers, plan, limit, (1, length), pool, Counter())
+            callback.armed = callback.ready = callback.initialized = True
+            callback.peak = allocated, reserved
+            callback.observe(10 * length, False, False)
+            callback.before_forward(SimpleNamespace(training=True), (torch.zeros(1, length),), {})
+            if callback.extra:
+                promoted = True
+                cost = callback.extra * plan.suffix_bytes
+                growth = (512 << 20) + (length + 7) * 65536 + 2 * length * 14080
+                assert (
+                    cost
+                    + growth
+                    + max(allocated + pool.byte_budget + GIB + memory.ceiling // 10, reserved + memory.ceiling // 32)
+                    < memory.ceiling
+                )
+                assert callback.extra <= min(2, 30 - plan.retained)
+            else:
+                rolled_back = True
+    assert promoted and rolled_back, device
 
 
 if __name__ == "__main__":
