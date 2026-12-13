@@ -7,8 +7,9 @@ from typing import NamedTuple
 from halo.env import env_flag, env_int
 
 # A0 uses the original dispatch and layout. A1 aligns layout with its
-# consumer. A2 also admits BF16 Flash at 1024 tokens per rank.
-ATTENTION_MODE = env_int("HALO_OPT_GEMMA4_ATTENTION_MODE", 1)
+# consumer and starts sliding Flash at 2048 tokens. A2 (default) also admits
+# BF16 Flash at 1024 tokens per rank.
+ATTENTION_MODE = env_int("HALO_OPT_GEMMA4_ATTENTION_MODE", 2)
 if ATTENTION_MODE not in (0, 1, 2):
     raise ValueError("HALO_OPT_GEMMA4_ATTENTION_MODE must be 0, 1 or 2")
 

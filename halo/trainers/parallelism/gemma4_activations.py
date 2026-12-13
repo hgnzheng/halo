@@ -68,7 +68,12 @@ def activation_plan(batch, length, available, *, fp8=False, static=False, graphs
     # Small matmuls also save FP32 probabilities. Larger matrices use variable-length attention.
     scores = 16 * tokens * length
     if scores * 2 <= _GIB:
-        fixed += 5 * scores * (6 if scores < 64 * 1024**2 else 2)
+        retain_max = (
+            128 * 1024**2
+            if env_flag("HALO_OPT_GEMMA4_RETAIN_FP32_PROBS", True) and length <= 8192
+            else 64 * 1024**2 - 1
+        )
+        fixed += 5 * scores * (6 if scores <= retain_max else 2)
     limit = available - available // 32
     # Reserve one layer of padded scratch only when the baseline exchange still fits.
     padded = static_expert_bytes(tokens) if static and fp8 else 0

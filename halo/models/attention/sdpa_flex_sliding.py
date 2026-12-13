@@ -60,6 +60,12 @@ _SAVED_BYTES_PER_SCORE = 2 if fused_global_softmax_enabled() else 6
 MATMUL_GLOBAL_BUDGET_BYTES = (1 * 2**30) if fused_global_softmax_enabled() else (2 * 2**30)
 # The original matmul budget covers six bytes per score (FP32 softmax plus BF16 weights).
 _FP32_SOFTMAX_MAX_SCORES = (2 * 2**30) // 6
+# Opt-in Flash512 paired-screen threshold: when HALO_OPT_GEMMA_FLASH512_ENABLE=1, route
+# Gemma 4 BF16 global attention from 128M scores (2048x2 and 4096x1) through Flash512.
+_FLASH512_OPTIN_MAX_FULL_SCORES = 128 * 1024 * 1024 - 1
+# Retain FP32 global attention probabilities without recomputation up to 128M scores
+# (1024x1, 1024x4, 2048x1, 2048x2) at seq <= 8192; 4096x1 (256M) still checkpoints.
+_GEMMA4_FP32_PROB_RETAIN_MAX_SCORES = 128 * 1024 * 1024
 
 # Tuned on Gemma 4's head_dim-256 sliding layers on SM100+ and SM90 (Hopper). A length-dependent choice would be a
 # guard the compiled kernel recompiles on.
@@ -351,11 +357,14 @@ def sliding_documents(attention_mask: torch.Tensor, window: int) -> tuple[torch.
 
 def _gemma4_full_scores(module, dim, dtype, scores):
     # A change in softmax reduction order can change the experts selected downstream.
+    max_scores = _FP32_SOFTMAX_MAX_SCORES
+    if env_flag("HALO_OPT_GEMMA_FLASH512_ENABLE", False) and env_flag("HALO_OPT_GEMMA4_FLASH512", True):
+        max_scores = min(max_scores, _FLASH512_OPTIN_MAX_FULL_SCORES)
     return (
         dim == 512
         and dtype == torch.bfloat16
         and getattr(getattr(module, "config", None), "model_type", None) == "gemma4_text"
-        and scores <= _FP32_SOFTMAX_MAX_SCORES
+        and scores <= max_scores
     )
 
 
@@ -912,7 +921,13 @@ def flex_sliding_attention(
         if ledger is not None:
             ledger.attention["global_matmul"] += 1
         args = (query, key, value, attention_mask, scale, causal)
-        if full_scores and scores >= _FUSED_SOFTMAX_MIN_SCORES and torch.is_grad_enabled():
+        retain_fp32 = (
+            env_flag("HALO_OPT_GEMMA4_RETAIN_FP32_PROBS", True)
+            and query.shape[-2] <= 8192
+            and key.shape[-2] <= 8192
+        )
+        retain_limit = _GEMMA4_FP32_PROB_RETAIN_MAX_SCORES if retain_fp32 else _FUSED_SOFTMAX_MIN_SCORES - 1
+        if full_scores and scores > retain_limit and torch.is_grad_enabled():
             # Recompute large FP32 probabilities instead of retaining them in every global layer.
             return checkpoint(
                 _matmul_global_attention, *args, fuse_softmax=False, use_reentrant=False, preserve_rng_state=False

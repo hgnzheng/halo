@@ -273,7 +273,7 @@ def test_static_budget_preserves_reserve(batch, seq):
     t = batch * seq
     # Check the transition from plain checkpoints to exchange replay independently.
     fixed = (32 << 30) + t * (384 << 10) + 2 * t * seq + (704 << 20)
-    fixed += 5 * 16 * t * seq * (6 if 16 * t * seq < 64 << 20 else 2)
+    fixed += 5 * 16 * t * seq * (6 if 16 * t * seq <= 128 << 20 else 2)
     minimum = fixed + 30 * t * 58368
     for gib in range(35, 71):
         plan = activation_plan(batch, seq, gib << 30)

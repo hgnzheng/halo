@@ -13,10 +13,13 @@ from halo.models.attention import sdpa_flex_sliding as sliding
 from halo.trainers.loop.gemma4_targets import CountGemmaTargets
 
 
-def test_short_bf16_flash_requires_explicit_opt_in():
+def test_short_bf16_flash_defaults_to_mode_2_and_honors_mode_override():
     for length in (1024, 1275, 1536, 2047):
-        assert not flash_shape(1, length, 256, 1024, short_bf16=True)
-        assert flash_shape(1, length, 256, 1024, short_bf16=True, mode=2)
+        assert flash_shape(1, length, 256, 1024, short_bf16=True)
+        assert not flash_shape(1, length, 256, 1024, short_bf16=True, mode=1)
+        assert not flash_shape(1, length, 256, 1024, short_bf16=True, mode=0)
+        assert not flash_shape(1, length, 256, 1024, short_bf16=False)
+    assert flash_shape(1, 2048, 256, 1024, short_bf16=True, mode=1)
     assert flash_shape(3, 769, 256, 1024, short_bf16=True)
     assert not flash_shape(3, 769, 512, 1024, short_bf16=True)
 
@@ -93,6 +96,25 @@ def test_long_global_rope_writes_token_major_layout_only_for_varlen(seq, expecte
     assert sliding._sliding_plan(*args, None, None).global_varlen is expected
     assert not sliding._sliding_plan(*args, None, None, eligible=False).global_varlen
     assert not sliding._sliding_plan(*args, object(), None).global_varlen
+
+
+@pytest.mark.parametrize(
+    "batch,seq,expected_when_enabled",
+    [(1, 1024, False), (4, 1024, False), (1, 2048, False), (2, 2048, True), (1, 4096, True), (1, 8192, True)],
+)
+def test_flash512_opt_in_flag_routes_2048x2_and_4096x1_only(batch, seq, expected_when_enabled, monkeypatch):
+    module = SimpleNamespace(config=SimpleNamespace(model_type="gemma4_text", num_attention_heads=16))
+    args = (module, batch, seq, 512, torch.bfloat16, torch.device("cuda"))
+    monkeypatch.delenv("HALO_OPT_GEMMA4_FLASH512", raising=False)
+    monkeypatch.delenv("HALO_OPT_GEMMA_FLASH512_ENABLE", raising=False)
+    # Default OFF: 2048x2 and 4096x1 stay on full FP32 scores; only >=8192 uses varlen/Flash512.
+    assert sliding._sliding_plan(*args, None, None).global_varlen is (seq >= 8192)
+    # Opt-in ON: 2048x2 and 4096x1 switch to Flash512 token-major layout.
+    monkeypatch.setenv("HALO_OPT_GEMMA_FLASH512_ENABLE", "1")
+    assert sliding._sliding_plan(*args, None, None).global_varlen is expected_when_enabled
+    # Respects HALO_OPT_GEMMA4_FLASH512=0 kill switch.
+    monkeypatch.setenv("HALO_OPT_GEMMA4_FLASH512", "0")
+    assert sliding._sliding_plan(*args, None, None).global_varlen is (seq >= 8192)
 
 
 if __name__ == "__main__":

@@ -272,11 +272,15 @@ def test_rank_minimum_and_prior_limit_restored_after_failure(length):
 
 
 def test_uniform_defaults(monkeypatch):
-    for key in ("SAC", "GRAPH", "EXPERT_FP8", "QUACK_NORM"):
+    for key in ("SAC", "GRAPH", "EXPERT_FP8", "QUACK_NORM", "ATTENTION_MODE", "RETAIN_FP32_PROBS"):
         monkeypatch.delenv(f"HALO_OPT_GEMMA4_{key}", raising=False)
+    monkeypatch.delenv("HALO_OPT_GEMMA_FLASH512_ENABLE", raising=False)
     settings = rank_uniform_settings()
     assert settings["HALO_OPT_GEMMA4_GRAPH"] and settings["HALO_OPT_GEMMA4_SAC"]
     assert not settings["HALO_OPT_GEMMA4_EXPERT_FP8"] and not settings["HALO_OPT_GEMMA4_QUACK_NORM"]
+    assert settings["HALO_OPT_GEMMA4_ATTENTION_MODE"] == 2
+    assert settings["HALO_OPT_GEMMA4_RETAIN_FP32_PROBS"] is True
+    assert settings["HALO_OPT_GEMMA_FLASH512_ENABLE"] is False
 
 
 @pytest.mark.parametrize("length", [8192, 16384])

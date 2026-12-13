@@ -45,8 +45,10 @@ def rank_uniform_settings() -> dict[str, object]:
     return {
         "HALO_CUDA_NVRTC": cuda_nvrtc_enabled(),
         "HALO_OPT_GEMMA4_FLASH512": env_flag("HALO_OPT_GEMMA4_FLASH512", True),
+        "HALO_OPT_GEMMA_FLASH512_ENABLE": env_flag("HALO_OPT_GEMMA_FLASH512_ENABLE", False),
+        "HALO_OPT_GEMMA4_RETAIN_FP32_PROBS": env_flag("HALO_OPT_GEMMA4_RETAIN_FP32_PROBS", True),
         "HALO_OPT_GEMMA4_SUPERVISED_CE": env_flag("HALO_OPT_GEMMA4_SUPERVISED_CE", True),
-        "HALO_OPT_GEMMA4_ATTENTION_MODE": env_int("HALO_OPT_GEMMA4_ATTENTION_MODE", 1),
+        "HALO_OPT_GEMMA4_ATTENTION_MODE": env_int("HALO_OPT_GEMMA4_ATTENTION_MODE", 2),
         "HALO_OPT_GEMMA4_RESIDUAL": env_flag("HALO_OPT_GEMMA4_RESIDUAL", True),
         "HALO_OPT_GEMMA4_TILED_CE": env_flag("HALO_OPT_GEMMA4_TILED_CE", True),
         "HALO_OPT_GEMMA4_LONG_REPLAY": env_flag("HALO_OPT_GEMMA4_LONG_REPLAY", True),

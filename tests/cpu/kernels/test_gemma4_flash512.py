@@ -186,7 +186,7 @@ def test_gemma_global_matches_fp32_softmax_backward(monkeypatch, recompute):
     dk = ds.bfloat16().transpose(1, 2) @ q.view(2, 38, 512)
     expected = (dq.view_as(q), dk.view_as(k), dv)
     if recompute:
-        monkeypatch.setattr(sliding, "_FUSED_SOFTMAX_MIN_SCORES", 1)
+        monkeypatch.setattr(sliding, "_GEMMA4_FP32_PROB_RETAIN_MAX_SCORES", 0)
     with (
         patch.object(torch.cuda, "get_device_capability", return_value=(9, 0)),
         patch.object(torch.Tensor, "is_cuda", True),
@@ -229,6 +229,57 @@ def test_dispatch_only_for_validated_causal_masks(monkeypatch):
         with patch.dict(os.environ, HALO_OPT_GEMMA4_FLASH512="0"):
             sliding.flex_sliding_attention(module, q, k, k, None)
         assert run.call_count == 2 and fallback.call_count == 4
+
+
+def test_fp32_prob_retention_thresholds_and_env_override(monkeypatch):
+    module = SimpleNamespace(is_causal=True, config=SimpleNamespace(model_type="gemma4_text"))
+    monkeypatch.delenv("HALO_OPT_GEMMA_FLASH512_ENABLE", raising=False)
+    monkeypatch.delenv("HALO_OPT_GEMMA4_RETAIN_FP32_PROBS", raising=False)
+
+    # Verify boundary behavior at 128M (kept) vs 256M (checkpointed) and env=0 rollback (64M checkpointed).
+    def _calls_checkpoint(seq, scores_override, *, env_retain=None):
+        if env_retain is None:
+            monkeypatch.delenv("HALO_OPT_GEMMA4_RETAIN_FP32_PROBS", raising=False)
+        else:
+            monkeypatch.setenv("HALO_OPT_GEMMA4_RETAIN_FP32_PROBS", env_retain)
+        q = torch.zeros(1, 1, 4, 512, dtype=torch.bfloat16, requires_grad=True)
+        # Scale down both thresholds proportionally to test exact boundary logic on CPU without huge tensors.
+        with (
+            patch.object(torch.cuda, "get_device_capability", return_value=(9, 0)),
+            patch.object(torch.Tensor, "is_cuda", True),
+            patch.object(sliding, "_GEMMA4_FP32_PROB_RETAIN_MAX_SCORES", 16),
+            patch.object(sliding, "_FUSED_SOFTMAX_MIN_SCORES", 8),
+            patch.object(sliding, "_FP32_SOFTMAX_MAX_SCORES", 64),
+            patch.object(sliding, "_matmul_global_attention", return_value=q) as direct,
+            patch.object(sliding, "checkpoint", return_value=q) as ckpt,
+        ):
+            if scores_override == "above_retain":
+                q = torch.zeros(1, 2, 4, 512, dtype=torch.bfloat16, requires_grad=True)  # 32 scores > 16
+            elif scores_override == "at_retain":
+                q = torch.zeros(1, 1, 4, 512, dtype=torch.bfloat16, requires_grad=True)  # 16 scores == 16
+            elif scores_override == "below_fused":
+                q = torch.zeros(1, 1, 2, 512, dtype=torch.bfloat16, requires_grad=True)  # 4 scores < 8
+            sliding.flex_sliding_attention(module, q, q, q, None, scaling=1.0)
+            return ckpt.call_count, direct.call_count
+
+    assert _calls_checkpoint(4, "at_retain") == (0, 1)
+    assert _calls_checkpoint(4, "above_retain") == (1, 0)
+    assert _calls_checkpoint(4, "at_retain", env_retain="0") == (1, 0)
+    assert _calls_checkpoint(2, "below_fused", env_retain="0") == (0, 1)
+    # Real-scale sanity: 1024x4 (64M), 2048x1 (64M), 2048x2 (128M) <= max; 4096x1 (256M) > max; 8192x1 > full_scores.
+    for b, s, expect_full, expect_retain in (
+        (1, 1024, True, True),
+        (4, 1024, True, True),
+        (1, 2048, True, True),
+        (2, 2048, True, True),
+        (1, 4096, True, False),
+        (1, 8192, False, False),
+        (1, 16384, False, False),
+        (1, 32768, False, False),
+    ):
+        sc = b * 16 * s * s
+        assert sliding._gemma4_full_scores(module, 512, torch.bfloat16, sc) is expect_full
+        assert (expect_full and sc <= sliding._GEMMA4_FP32_PROB_RETAIN_MAX_SCORES and s <= 8192) is expect_retain
 
 
 if __name__ == "__main__":
