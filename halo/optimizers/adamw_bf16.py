@@ -15,9 +15,10 @@ import triton
 import triton.language as tl
 from torch import Tensor
 
-from halo.kernels.cuda_nvrtc.adamw import AdamTensor, _coefficients, step_with_scale_
+from halo.kernels.cuda_nvrtc.adamw import AdamTensor, _coefficients, step_with_scale_, unit_launches
 from halo.kernels.cuda_nvrtc.runtime import warmed
 from halo.optimizers.param_groups import decay_groups
+from halo.optimizers.pipelined_update import UpdatePipeline, drain_updates
 from halo.optimizers.step_skip import DeviceStepSkipMixin, write_unless_skipped
 from halo.optimizers.stochastic_rounding import (
     SR_BLOCK_SIZE,
@@ -395,10 +396,13 @@ def _eager_adam_bf16_step(
 
 
 class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
-    """Use one CUDA update for compatible BF16 and FP32 groups on a warmed device.
+    """Use the checked CUDA update for compatible BF16 and FP32 groups on a warmed device.
 
     Other configurations retain Triton for BF16 and eager AdamW for FP32. Disabling Triton selects eager updates.
     """
+
+    # Set by adamw_bf16_optimizer_from_args on CUDA: the checked update runs per forward unit on a side stream.
+    update_pipeline: UpdatePipeline | None = None
 
     def __init__(
         self,
@@ -440,7 +444,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
             hparams = _coefficients(step, base["lr"], base["betas"], base["eps"], decay)
         except ValueError:
             return False
-        updates, states, wrappers = [], [], []
+        updates, owners, states, wrappers = [], [], [], []
         for group in groups:
             for p, name in zip(group["params"], group["param_names"], strict=True):
                 state = self.state.get(p)
@@ -455,6 +459,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                 if local is not p:
                     wrappers.append(p)
                 seed = sr_seed_pair(_SR_KEY, step, sr_param_index(name))[0]
+                owners.append(p)
                 updates.append(
                     AdamTensor(
                         local,
@@ -466,8 +471,18 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                         id(p) in expert_ids,
                     )
                 )
-        if not updates or not step_with_scale_(module, updates, hparams, scale, skip, divisor):
+        if not updates:
             return False
+        pipeline = self.update_pipeline
+        if pipeline is None:
+            if not step_with_scale_(module, updates, hparams, scale, skip, divisor):
+                return False
+        else:
+            # One validation for the complete set, so no unit declines after earlier units launched.
+            jobs = unit_launches(module, pipeline.group(updates, owners), hparams, scale, skip, divisor)
+            if jobs is None:
+                return False
+            pipeline.launch(jobs, [u.grad for u in updates] + [scale, skip])
         if wrappers:
             torch.autograd.graph.increment_version(wrappers)
         for p, state in states:
@@ -484,7 +499,20 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
     def zero_grad(self, set_to_none: bool = True) -> None:
         # A scale deferred for gradients that are being discarded must not reach the next step's.
         self._grad_scale = None
+        if not set_to_none:
+            self.drain_updates()
         super().zero_grad(set_to_none=set_to_none)
+
+    def drain_updates(self) -> None:
+        drain_updates(self)
+
+    def state_dict(self):
+        self.drain_updates()
+        return super().state_dict()
+
+    def load_state_dict(self, state_dict):
+        self.drain_updates()
+        super().load_state_dict(state_dict)
 
     @torch.no_grad()
     def step(self, closure=None):
@@ -497,6 +525,8 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         skip = self._take_step_skip(self.param_groups)
         if self._cuda_step(grad_scale, skip):
             return loss
+        # The paths below run on the caller's stream and read state a pipelined update may still write.
+        self.drain_updates()
         # A full launch goes out at once, so the GPU starts on it while the host builds the rest.
         pending: dict[tuple, list[_FusedUpdate]] = defaultdict(list)
         fused_params = []
@@ -584,6 +614,8 @@ def adamw_bf16_optimizer_from_args(model: torch.nn.Module, args: Any, decay_para
         eps=args.adam_epsilon,
         weight_decay=args.weight_decay,
     )
+    if torch.cuda.is_available():
+        optimizer.update_pipeline = UpdatePipeline(model, [p for g in grouped for p in g["params"]])
     if is_global_main_process():
         bf16_params = [p for g in grouped for p in g["params"] if p.dtype == torch.bfloat16]
         bf16_count = sum(p.numel() for p in bf16_params)

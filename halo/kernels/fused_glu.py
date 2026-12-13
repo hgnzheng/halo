@@ -374,9 +374,17 @@ def _gptoss_swiglu(
     u = up.to(tl.float32)
     if GB is not None:
         expert = tl.load(IDS + i // WIDTH, mask, other=0).to(tl.int64)
-        offset = expert * WIDTH + i % WIDTH
-        g = round_bf16(g + tl.load(GB + offset, mask, other=0).to(tl.float32)).to(tl.float32)
-        u = round_bf16(u + tl.load(UB + offset, mask, other=0).to(tl.float32)).to(tl.float32)
+        col = i % WIDTH
+        if PACKED:
+            boff = expert * (2 * WIDTH) + 2 * col
+            bg_v = tl.load(GB + boff, mask, other=0).to(tl.float32)
+            bu_v = tl.load(GB + boff + 1, mask, other=0).to(tl.float32)
+        else:
+            offset = expert * WIDTH + col
+            bg_v = tl.load(GB + offset, mask, other=0).to(tl.float32)
+            bu_v = tl.load(UB + offset, mask, other=0).to(tl.float32)
+        g = round_bf16(g + bg_v).to(tl.float32)
+        u = round_bf16(u + bu_v).to(tl.float32)
     a, b, c, sig, _ = _clamped_glu_terms(g, u, alpha, limit, False, True)
     # Backward can also reconstruct the input for the down-projection weight gradient.
     if Y is not None:
@@ -473,12 +481,23 @@ class _FusedGLU(torch.autograd.Function):
 
 
 class ExpertBiasedGLU(torch.autograd.Function):
-    """Gather both expert biases inside the GPT-OSS activation. Each bias gradient
-    uses the same one-hot matrix product as MoEExpertBiasGather.backward."""
+    """Gather both expert biases inside the GPT-OSS activation. Supports separate (gate, up) and packed interleaved [gate, up]."""
 
     @staticmethod
     def forward(ctx, gate, up, gate_bias, up_bias, expert_ids, combine):
-        if (
+        packed = up is None
+        if packed:
+            if (
+                up_bias is not None
+                or gate.size(1) % 2
+                or gate_bias.size(1) != gate.size(1)
+                or expert_ids.shape != (gate.size(0),)
+                or not combine.up_plus_one
+                or any(t.dtype != torch.bfloat16 for t in (gate, gate_bias))
+                or any(not t.is_contiguous() for t in (gate, gate_bias, expert_ids))
+            ):
+                raise ValueError("Expected contiguous BF16 interleaved GPT-OSS projection, bias bank and expert IDs")
+        elif (
             gate.shape != up.shape
             or gate_bias.shape != up_bias.shape
             or gate_bias.size(1) != gate.size(1)
@@ -490,7 +509,7 @@ class ExpertBiasedGLU(torch.autograd.Function):
             raise ValueError("Expected BF16 GPT-OSS projections, dense bias banks and one expert ID per row")
         ctx.save_for_backward(gate, up, gate_bias, up_bias, expert_ids)
         ctx.combine = combine
-        if (
+        if not packed and (
             gate.stride() != up.stride()
             or gate.stride(1) not in (1, 2)
             or gate.stride(0) != gate.size(1) * gate.stride(1)
@@ -503,11 +522,11 @@ class ExpertBiasedGLU(torch.autograd.Function):
         gate, up, gate_bias, up_bias, ids = ctx.saved_tensors
         dg, du = _gptoss_launch(gate, up, ctx.combine, (gate_bias, up_bias, ids), grad_out)
         dbg = dbu = None
-        if ctx.needs_input_grad[2] or ctx.needs_input_grad[3]:
+        if ctx.needs_input_grad[2] or (up_bias is not None and ctx.needs_input_grad[3]):
             hot = (torch.arange(gate_bias.size(0), device=ids.device)[:, None] == ids).to(dg.dtype)
             if ctx.needs_input_grad[2]:
                 dbg = hot @ dg
-            if ctx.needs_input_grad[3]:
+            if up_bias is not None and ctx.needs_input_grad[3]:
                 dbu = hot @ du
         return dg, du, dbg, dbu, None, None
 

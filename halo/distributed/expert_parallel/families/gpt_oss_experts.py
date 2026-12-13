@@ -26,6 +26,15 @@ def _routes(owner, ids, weights, received):
 def _projections(owner, x, idx, groups, ends, received, gate, up, down, bg, bu):
     counts = None if isinstance(received, Received) or owner._fp8_moe else received
     fp8_ids = groups.int() if owner._fp8_moe else None
+    if up is None:
+        gu = grouped_product(x, gate, offs=ends, counts=counts)
+        if gu.dtype == torch.bfloat16:
+            act = _gptoss_launch(gu, None, owner._gptoss_glu, (bg, None, groups))
+        else:
+            biases = {"gate_bias": bg[:, ::2].contiguous(), "up_bias": bg[:, 1::2].contiguous(), "expert_ids": groups}
+            act = _glu_forward(gu[:, ::2].contiguous(), gu[:, 1::2].contiguous(), owner._gptoss_glu, biases=biases)
+        y = grouped_product(act, down, offs=ends, counts=counts)
+        return gu, None, y
     if owner._fp8_moe:
         g, u = fp8_gate_up(x, gate, up, ends, fp8_ids, idx, received)
     else:
@@ -41,7 +50,29 @@ def _projections(owner, x, idx, groups, ends, received, gate, up, down, bg, bu):
 
 
 def _activation_backward(g, u, da, combine, bg, bu, groups):
-    # Both projections can be interleaved columns of the same FP8 product. GEMMs require contiguous gradients.
+    # Interleaved fused gate_up passes u=None; separate projections pass both halves.
+    if u is None:
+        if g.dtype == torch.bfloat16:
+            act = g.new_empty((g.size(0), g.size(1) // 2))
+            dgu, _ = _gptoss_launch(g, None, combine, (bg, None, groups), da, activation=act)
+            return dgu, None, act
+        gh, uh = g[:, ::2].contiguous(), g[:, 1::2].contiguous()
+        dg, du, act = torch.empty_like(gh), torch.empty_like(uh), torch.empty_like(gh)
+        _glu_backward(
+            gh,
+            uh,
+            da,
+            dg,
+            du,
+            combine,
+            biases={
+                "gate_bias": bg[:, ::2].contiguous(),
+                "up_bias": bg[:, 1::2].contiguous(),
+                "expert_ids": groups,
+                "act_ptr": act,
+            },
+        )
+        return torch.stack((dg, du), dim=-1).flatten(-2), None, act
     if g.dtype == torch.bfloat16:
         act = g.new_empty(g.shape)
         dg, du = _gptoss_launch(g, u, combine, (bg, bu, groups), da, activation=act)
@@ -78,10 +109,10 @@ def _parameter_grads(x, act, dg, du, dy, groups, ends, counts, hot=None):
     # For two 2D operands, offs partitions the reduction dimension by expert without padding to the largest.
     ddown = grouped_product(act.T, dy, offs=ends, counts=counts)
     dgate = grouped_product(x.T, dg, offs=ends, counts=counts)
-    dup = grouped_product(x.T, du, offs=ends, counts=counts)
+    dup = None if du is None else grouped_product(x.T, du, offs=ends, counts=counts)
     if hot is None:
         hot = (torch.arange(ends.numel(), device=groups.device)[:, None] == groups).to(dg.dtype)
-    return dgate, dup, ddown, hot @ dg, hot @ du, hot @ dy
+    return dgate, dup, ddown, hot @ dg, None if du is None else hot @ du, hot @ dy
 
 
 class GptOssExperts(torch.autograd.Function):
@@ -153,7 +184,8 @@ class GptOssExperts(torch.autograd.Function):
         dg, du, act = _activation_backward(g, u, da, ctx.combine, bg, bu, groups)
         del g, u, da
         dx_sorted = grouped_product(dg, gate.mT, offs=ends, counts=counts)
-        dx_sorted.add_(grouped_product(du, up.mT, offs=ends, counts=counts))
+        if du is not None:
+            dx_sorted.add_(grouped_product(du, up.mT, offs=ends, counts=counts))
         recv_x = gather_reduce_rows(dx_sorted, inverse)
         del dx_sorted
         dx, dr, done = ctx.backend.dispatch_backward_async(recv_x, recv_w, ctx.handle)
@@ -179,7 +211,12 @@ def warm_gpt_oss_experts(owner, device, hidden):
     ids = torch.arange(count, device=device).expand(count, count).contiguous()
     weights = torch.zeros(ids.shape, device=device, dtype=torch.float32)
     idx, sw, groups, ends, inverse, _ = _routes(owner, ids, weights, received)
-    bg, bu = owner.gate_proj_gmm_bias, owner.up_proj_gmm_bias
+    if hasattr(owner, "gate_up_proj"):
+        gate, up = owner.gate_up_proj, None
+        bg, bu = owner.gate_up_proj_bias, None
+    else:
+        gate, up = owner.gate_proj_gmm, owner.up_proj_gmm
+        bg, bu = owner.gate_proj_gmm_bias, owner.up_proj_gmm_bias
     g, u, y = _projections(
         owner,
         x.index_select(0, idx),
@@ -187,8 +224,8 @@ def warm_gpt_oss_experts(owner, device, hidden):
         groups,
         ends,
         received,
-        owner.gate_proj_gmm,
-        owner.up_proj_gmm,
+        gate,
+        up,
         owner.down_proj,
         bg,
         bu,

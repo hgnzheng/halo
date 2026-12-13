@@ -6,7 +6,7 @@ from halo.kernels.cuda_nvrtc.runtime import warmed
 
 
 def _rows(*args):
-    # Each load is four adjacent BF16 elements, even for a view into a wider projection.
+    # An eight-channel transfer can split into two aligned groups of four on sliced views.
     return all(
         t.dtype == torch.bfloat16
         and t.stride(-1) == 1
@@ -17,10 +17,6 @@ def _rows(*args):
         for t in args
         if t is not None
     )
-
-
-def _grid(t):
-    return (t.numel() + 1023) // 1024
 
 
 def permute(x, ids, weights, experts, counts, *, packed=False, fp=False):
@@ -110,7 +106,7 @@ def combine(y, inverse, gates=None, bias=None, groups=None):
         y.stride(0),
         int(gates is not None and gates.dtype == torch.float32),
     )
-    module.launch("combine", _grid(out), 256, args)
+    module.launch("combine", len(out), 256, args)
     return out
 
 
@@ -119,6 +115,7 @@ def scatter(grad, y, gates, idx, *, packed_k=0, bias=None, groups=None, mask=Non
     if (
         module is None
         or y is None
+        or not 0 <= len(grad) * packed_k <= 2**32
         or not _rows(grad, y, bias)
         or not _valid_weights(gates)
         or (bias is not None and (groups is None or not bias.is_contiguous()))
@@ -143,7 +140,7 @@ def scatter(grad, y, gates, idx, *, packed_k=0, bias=None, groups=None, mask=Non
     module.launch(
         "scatter_grad",
         len(y),
-        256,
+        128,
         (
             grad,
             y,
@@ -171,14 +168,23 @@ def glu(gate, up, y, grad=None, dg=None, du=None, *, biases=(None, None, None), 
     if module is None:
         return False
     bg, bu, groups = biases
-    width = gate.size(1) if up is not None else gate.size(1) // 2
+    packed = up is None
+    width = gate.size(1) // 2 if packed else gate.size(1)
     if (
         width % 4
         or not _rows(gate, up, bg, bu, y, dg, du)
-        or (up is None and not gate.is_contiguous())
+        or (packed and (not gate.is_contiguous() or (dg is not None and not dg.is_contiguous())))
         or (grad is not None and grad.dtype != torch.bfloat16)
         or (y is not None and not y.is_contiguous())
-        or (bg is not None and (bu is None or groups is None or not bg.is_contiguous() or not bu.is_contiguous()))
+        or (
+            bg is not None
+            and (
+                groups is None
+                or not bg.is_contiguous()
+                or (bu is None and (not packed or bg.size(1) != 2 * width))
+                or (bu is not None and (not bu.is_contiguous() or bg.shape != bu.shape or bg.size(1) != width))
+            )
+        )
     ):
         return False
     if grad is not None:
@@ -206,5 +212,58 @@ def glu(gate, up, y, grad=None, dg=None, du=None, *, biases=(None, None, None), 
         float(alpha),
         float(limit),
     )
-    module.launch("glu", (len(gate) * width + 1023) // 1024, 256, args)
+    module.launch("glu", len(gate), 256, args)
     return True
+
+
+class _RMSNorm(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, weight, eps, module):
+        rows, width = x.numel() // x.shape[-1], x.shape[-1]
+        y = torch.empty_like(x)
+        inv = x.new_empty(rows, dtype=torch.float32)
+        full = int(weight.dtype == torch.float32)
+        module.launch("rmsnorm_fwd", rows, 256, (x, weight, y, inv, width, float(eps), full))
+        ctx.module = module
+        ctx.full = full
+        ctx.save_for_backward(x, weight, inv)
+        return y
+
+    @staticmethod
+    def backward(ctx, grad):
+        x, weight, inv = ctx.saved_tensors
+        rows, width = inv.numel(), x.shape[-1]
+        dy = grad.contiguous()
+        if dy.data_ptr() % 8:
+            dy = dy.clone()
+        groups = min(rows, 512)
+        dx, dw = torch.empty_like(x), torch.empty_like(weight)
+        partial = inv.new_empty((groups, width))
+        ctx.module.launch(
+            "rmsnorm_bwd", groups, 256, (dy, x, weight, inv, dx, partial, rows, width, ctx.full)
+        )
+        ctx.module.launch("rmsnorm_dw", (width + 255) // 256, 256, (partial, dw, groups, width, ctx.full))
+        return dx, dw, None, None
+
+
+def rmsnorm(x, weight, eps):
+    """Fused BF16 RMSNorm on SM90/100/103/120 for width <= 3072. Returns None on fallback."""
+    module = warmed("experts", x)
+    if (
+        module is None
+        or x.dtype != torch.bfloat16
+        or weight.dtype not in (torch.bfloat16, torch.float32)
+        or weight.device != x.device
+        or not x.is_contiguous()
+        or not weight.is_contiguous()
+        or x.data_ptr() % 8
+        or weight.data_ptr() % (16 if weight.dtype == torch.float32 else 8)
+        or x.is_neg()
+        or weight.is_neg()
+        or weight.shape != (x.shape[-1],)
+        or not 0 < x.shape[-1] <= 3072
+        or x.shape[-1] % 4
+        or not 0 < x.numel() // x.shape[-1] < 2**31 - 512
+    ):
+        return None
+    return _RMSNorm.apply(x, weight, float(eps), module)

@@ -77,7 +77,7 @@ from halo.models.attention.tree import (
     resolve_tree_plan_options,
 )
 from halo.runtime.collectives import barrier
-from halo.runtime.consensus import agree_probe_across_ranks
+from halo.runtime.consensus import agree_probe_across_ranks, rank_min
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.sft import DistributedSFTTrainer
 from halo.trainers.sft_rules import (
@@ -529,7 +529,7 @@ def main():
     ):
         from halo.models.families.gpt_oss_sft import install  # noqa: PLC0415
 
-        install(model, sft_config, parallelism_config)
+        install(model, sft_config, parallelism_config, rank_min)
         memory = gpt_oss_memory_callback(model, sft_config, args.gradient_checkpointing_plan)
         if memory is not None:
             callbacks.append(memory)

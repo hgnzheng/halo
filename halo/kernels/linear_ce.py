@@ -4,54 +4,31 @@ import torch
 import triton
 import triton.language as tl
 
-from halo.kernels.bf16 import bf16_dot, round_bf16
+from halo.kernels.bf16 import round_bf16
+from halo.kernels.fp32_matmul import mm_fp32
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 
 _CHUNK = 2048
-_ROWS = 64
-_VOCAB = 128
-_HIDDEN = 64
+_STAT_BLOCK = 4096
 _GRAD_TILE = 4096
 
 
-@triton.jit(do_not_specialize=["n"])
-def _project(
-    X,
-    W,
-    Z,
-    MAX,
-    SUM,
-    MOMENT,
-    BEST,
-    n,
-    H: tl.constexpr,
-    V: tl.constexpr,
-    M: tl.constexpr,
-    N: tl.constexpr,
-    K: tl.constexpr,
-):
-    # Keep all token tiles for one vocabulary tile adjacent to reuse W in L2.
-    r = tl.program_id(0) * M + tl.arange(0, M)
-    c = tl.program_id(1) * N + tl.arange(0, N)
-    acc = tl.full((M, N), 0.0, tl.float32)
-    for i in range(tl.cdiv(H, K)):
-        h = i * K + tl.arange(0, K)
-        x = tl.load(X + r[:, None] * H + h[None, :], (r[:, None] < n) & (h[None, :] < H), other=0)
-        w = tl.load(W + c[:, None] * H + h[None, :], (c[:, None] < V) & (h[None, :] < H), other=0)
-        acc = bf16_dot(x, tl.trans(w), acc)
-    # Match the projection's storage precision before computing any statistics.
-    z = round_bf16(acc)
-    tl.store(Z + r[:, None] * V + c[None, :], z, (r[:, None] < n) & (c[None, :] < V))
-    value = tl.where(c[None, :] < V, z.to(tl.float32), -float("inf"))
-    peak = tl.max(value, 1)
-    best = tl.min(tl.where(value == peak[:, None], c[None, :], V), 1)
-    delta = value - peak[:, None]
-    p = tl.exp(delta)
-    slot = r * tl.cdiv(V, N) + tl.program_id(1)
-    tl.store(MAX + slot, peak, r < n)
-    tl.store(SUM + slot, tl.sum(p, 1), r < n)
-    tl.store(MOMENT + slot, tl.sum(p * tl.where(c[None, :] < V, delta, 0.0), 1), r < n)
-    tl.store(BEST + slot, best, r < n)
+@triton.jit
+def _tile_stats(Z, MAX, SUM, MOMENT, BEST, V: tl.constexpr, BLOCK: tl.constexpr):
+    r = tl.program_id(0)
+    part = tl.program_id(1)
+    c = part * BLOCK + tl.arange(0, BLOCK)
+    mask = c < V
+    value = tl.load(Z + r * V + c, mask, other=-float("inf")).to(tl.float32)
+    peak = tl.max(value, 0)
+    best = tl.min(tl.where(value == peak, c, V), 0)
+    delta = value - peak
+    p = tl.where(mask, tl.exp(delta), 0.0)
+    slot = r * tl.cdiv(V, BLOCK) + part
+    tl.store(MAX + slot, peak)
+    tl.store(SUM + slot, tl.sum(p, 0))
+    tl.store(MOMENT + slot, tl.sum(p * tl.where(mask, delta, 0.0), 0))
+    tl.store(BEST + slot, best)
 
 
 @triton.jit
@@ -107,51 +84,12 @@ def _logit_grad(Z, TARGET, SHIFT, LOGSUM, V: tl.constexpr, BLOCK: tl.constexpr, 
     tl.store(Z + r * V + c, round_bf16(dz), c < V)
 
 
-@triton.jit(do_not_specialize=["n"])
-def _weight_grad(
-    DZ, X, PREV, OUT, SCALE, n, H: tl.constexpr, V: tl.constexpr, M: tl.constexpr, N: tl.constexpr, K: tl.constexpr
-):
-    c = tl.program_id(0) * N + tl.arange(0, N)
-    h = tl.program_id(1) * K + tl.arange(0, K)
-    acc = tl.full((N, K), 0.0, tl.float32)
-    for i in range(tl.cdiv(n, M)):
-        r = i * M + tl.arange(0, M)
-        dz = tl.load(DZ + r[:, None] * V + c[None, :], (r[:, None] < n) & (c[None, :] < V), other=0)
-        x = tl.load(X + r[:, None] * H + h[None, :], (r[:, None] < n) & (h[None, :] < H), other=0)
-        acc = bf16_dot(tl.trans(dz), x, acc)
-    offsets = c[:, None] * H + h[None, :]
-    mask = (c[:, None] < V) & (h[None, :] < H)
-    if PREV is not None:
-        acc += tl.load(PREV + offsets, mask, other=0.0)
-    if SCALE is None:
-        tl.store(OUT + offsets, acc, mask)
-    else:
-        tl.store(OUT + offsets, round_bf16(acc * tl.load(SCALE)), mask)
-
-
-def _accumulate(dz, x, prev, out, scale=None):
-    v, h = out.shape
-    _weight_grad[(triton.cdiv(v, _VOCAB), triton.cdiv(h, _HIDDEN))](
-        dz,
-        x,
-        prev,
-        out,
-        scale,
-        len(x),
-        h,
-        v,
-        _ROWS,
-        _VOCAB,
-        _HIDDEN,
-    )
-
-
 class _LinearCE(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, weight, labels, chunk):
         n = len(x)
-        v, h = weight.shape
-        tiles = triton.cdiv(v, _VOCAB)
+        v, _ = weight.shape
+        tiles = triton.cdiv(v, _STAT_BLOCK)
         capacity = min(chunk, n)
         z = x.new_empty((capacity, v))
         maxima, sums, moments = x.new_empty((3, capacity, tiles), dtype=torch.float32).unbind()
@@ -166,23 +104,11 @@ class _LinearCE(torch.autograd.Function):
             rows = x[start:stop]
             target = labels[start:stop]
             size = len(rows)
-            _project[(triton.cdiv(size, _ROWS), tiles)](
-                rows,
-                weight,
-                z,
-                maxima,
-                sums,
-                moments,
-                best,
-                size,
-                h,
-                v,
-                _ROWS,
-                _VOCAB,
-                _HIDDEN,
-            )
+            z_chunk = z[:size]
+            torch.mm(rows, weight.T, out=z_chunk)
+            _tile_stats[(size, tiles)](z_chunk, maxima, sums, moments, best, v, _STAT_BLOCK)
             _normalizer[(size,)](
-                z,
+                z_chunk,
                 target,
                 maxima,
                 sums,
@@ -201,7 +127,7 @@ class _LinearCE(torch.autograd.Function):
             if dx is None and not ctx.needs_input_grad[1]:
                 continue
             _logit_grad[(size, triton.cdiv(v, _GRAD_TILE))](
-                z,
+                z_chunk,
                 target,
                 shift,
                 logsum,
@@ -210,16 +136,14 @@ class _LinearCE(torch.autograd.Function):
                 LABEL_IGNORE_INDEX,
             )
             if dx is not None:
-                torch.mm(z[:size], weight, out=dx[start:stop])
+                torch.mm(z_chunk, weight, out=dx[start:stop])
             if ctx.needs_input_grad[1]:
-                # Defer the final product until the upstream scale is known.
-                if stop == n:
-                    last, dz = rows, z[:size]
+                # Defer a single product. For multiple chunks, finish the FP32 accumulation
+                # before saving it so backward can run twice without changing a saved tensor.
+                if stop == n and dw is None:
+                    last, dz = rows, z_chunk
                 else:
-                    prev = dw
-                    if dw is None:
-                        dw = torch.empty_like(weight, dtype=torch.float32)
-                    _accumulate(z, rows, prev, dw)
+                    dw = mm_fp32(z_chunk.T, rows, out=dw)
         ctx.save_for_backward(dx, dw, last, dz)
         ctx.weight_shape = weight.shape
         correct, ent = hits.sum(), entropy.sum()
@@ -231,11 +155,12 @@ class _LinearCE(torch.autograd.Function):
         dx, partial, rows, dz = ctx.saved_tensors
         dw = None
         if ctx.needs_input_grad[1]:
-            dw = scale.new_empty(ctx.weight_shape, dtype=torch.bfloat16)
-            if rows is None:
-                dw.zero_()
+            if partial is not None:
+                dw = (partial * scale).to(torch.bfloat16)
+            elif rows is None:
+                dw = scale.new_zeros(ctx.weight_shape, dtype=torch.bfloat16)
             else:
-                _accumulate(dz, rows, partial, dw, scale)
+                dw = (mm_fp32(dz.T, rows) * scale).to(torch.bfloat16)
         return None if dx is None else dx * scale, dw, None, None
 
 
@@ -257,17 +182,14 @@ def linear_ce_sum(x, weight, labels, *, chunk=_CHUNK):
 def warm_linear_ce(v, h):
     """Load all chunk variants without allocating a vocabulary matrix."""
     b, f, i, long = torch.bfloat16, torch.float32, torch.int32, torch.long
-    tiles = triton.cdiv(v, _VOCAB)
+    tiles = triton.cdiv(v, _STAT_BLOCK)
     variants = [
-        (_project, (b, b, b, f, f, f, i, _CHUNK, h, v, _ROWS, _VOCAB, _HIDDEN)),
+        (_tile_stats, (b, f, f, f, i, v, _STAT_BLOCK)),
         (
             _normalizer,
             (b, long, f, f, f, i, f, f, f, i, f, v, tiles, triton.next_power_of_2(tiles), LABEL_IGNORE_INDEX),
         ),
         (_logit_grad, (b, long, f, f, v, _GRAD_TILE, LABEL_IGNORE_INDEX)),
     ]
-    for prev in (None, f):
-        for out, scale in ((f, None), (b, f)):
-            variants.append((_weight_grad, (b, b, prev, out, scale, _CHUNK, h, v, _ROWS, _VOCAB, _HIDDEN)))
     for kernel, args in variants:
         _ = kernel.warmup(*args, grid=(1,)).run

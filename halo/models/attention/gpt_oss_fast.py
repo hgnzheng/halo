@@ -9,6 +9,7 @@ from transformers.models.gpt_oss import modeling_gpt_oss
 
 from halo.kernels.gpt_oss_attention import QKV_WIDTHS, ProjectQKV, RotaryQKV
 from halo.kernels.gpt_oss_attention_graph import AttentionGraphs
+from halo.models.attention.gpt_oss_sinks import SinksPolicy, stamped_sinks_policy
 from halo.models.attention.selection import flash_attention_deterministic
 from halo.models.gradient_checkpointing import active_recompute_scope
 
@@ -56,6 +57,15 @@ def _graph_policy(module, x, mask, interface, kwargs):
     return module.sliding_window, module.scaling, deterministic
 
 
+def _effective_sinks(module):
+    sinks = module.sinks
+    if sinks is None:
+        return None
+    if getattr(module, "_halo_sinks_neutralized", False) and not sinks.requires_grad:
+        return None
+    return sinks
+
+
 def _attention(module, interface, packed, ow, ob, cos, sin, mask, kwargs):
     q, k, v = RotaryQKV.apply(packed, cos, sin)
     out, weights = interface(
@@ -67,7 +77,7 @@ def _attention(module, interface, packed, ow, ob, cos, sin, mask, kwargs):
         dropout=0.0,
         scaling=module.scaling,
         sliding_window=module.sliding_window,
-        s_aux=module.sinks,
+        s_aux=_effective_sinks(module),
         **kwargs,
     )
     return F.linear(out.reshape(*packed.shape[:-1], -1), ow, ob), weights
@@ -155,6 +165,7 @@ def _forward(self, hidden_states, position_embeddings, attention_mask, cache=Non
 
 def install_gpt_oss_attention(model):
     graphs = AttentionGraphs()
+    neutralized = stamped_sinks_policy(model) is SinksPolicy.NEUTRALIZED
     for layer in model.model.layers:
         module = layer.self_attn
         if (
@@ -163,4 +174,5 @@ def install_gpt_oss_attention(model):
             and module.config._attn_implementation in ("flash_attention_2", "flash_attention_3", "flash_attention_4")
         ):
             module._halo_attention_graphs = graphs
+            module._halo_sinks_neutralized = neutralized
             module.forward = MethodType(_forward, module)

@@ -10,6 +10,7 @@ from transformers.models.gpt_oss.modeling_gpt_oss import (
 )
 
 from halo.kernels.gpt_oss_attention import residual_norm_rope
+from halo.models.attention.gpt_oss_sinks import SinksPolicy, stamped_sinks_policy
 from halo.models.gradient_checkpointing import patch_layer_forward
 
 
@@ -25,6 +26,9 @@ def _install_rotary(module):
         cos, sin = position_embeddings
         _, _, q, k = residual_norm_rope(q=q, k=k, cos=cos, sin=sin)
         attention = ALL_ATTENTION_FUNCTIONS.get_interface(module.config._attn_implementation, eager_attention_forward)
+        sinks = module.sinks
+        if sinks is not None and getattr(module, "_halo_sinks_neutralized", False) and not sinks.requires_grad:
+            sinks = None
         out, weights = attention(
             module,
             q.transpose(1, 2),
@@ -34,7 +38,7 @@ def _install_rotary(module):
             dropout=module.attention_dropout,
             scaling=module.scaling,
             sliding_window=module.sliding_window,
-            s_aux=module.sinks,
+            s_aux=sinks,
             **kwargs,
         )
         return module.o_proj(out.reshape(*hidden_states.shape[:-1], -1).contiguous()), weights
@@ -99,6 +103,7 @@ def _install_decoder(cls):
 
 def install_attention_block(model):
     """Opt individual decoder instances into the checkpointed forward. Leave backend and mask selection intact."""
+    neutralized = stamped_sinks_policy(model) is SinksPolicy.NEUTRALIZED
     for layer in model.model.layers:
         if getattr(layer, "_halo_fused_block", False):
             continue
@@ -107,6 +112,7 @@ def install_attention_block(model):
         _install_decoder(type(layer))
         # Packed FlashAttention already rotates Q/K inside the graph. Keep that forward intact.
         if not hasattr(layer.self_attn, "_halo_attention_graphs"):
+            layer.self_attn._halo_sinks_neutralized = neutralized
             _install_rotary(layer.self_attn)
         _install_residual(layer.post_attention_layernorm)
         layer._halo_fused_block = True

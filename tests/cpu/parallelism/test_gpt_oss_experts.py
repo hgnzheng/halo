@@ -230,5 +230,54 @@ def test_async_transport_preserves_handle_and_gradient(legacy):
     assert dr is w and done is ack
 
 
+def _fused_interleaved_experts_uses_six_grouped_mm():
+    log = []
+    owner = _owner(log, False)
+    calls = []
+
+    def grouped(x, y, *, offs):
+        segments = [slice(a, b) for a, b in pairwise([0, *offs.tolist()])]
+        if y.ndim == 3:
+            calls.append("act_or_dx")
+            return torch.cat([x[rows] @ bank for rows, bank in zip(segments, y, strict=True)])
+        calls.append("dw")
+        return torch.stack([x[:, rows] @ y[rows] for rows in segments])
+
+    ids = torch.tensor([[2, 1, -1, -1], [0, -1, -1, -1], [1, 0, 2, -1], [2, -1, -1, -1]])
+    gen = torch.Generator().manual_seed(19)
+    x = torch.randn(len(ids), 16, generator=gen, requires_grad=True)
+    w = torch.randn(*ids.shape, generator=gen, requires_grad=True)
+    gate_up = torch.randn(4, 16, 32, generator=gen, requires_grad=True)
+    down = torch.randn(4, 16, 16, generator=gen, requires_grad=True)
+    bgu = torch.randn(4, 32, generator=gen, requires_grad=True)
+    bd = torch.randn(4, 16, generator=gen, requires_grad=True)
+    with (
+        patch.object(dispatcher, "deep_ep", lambda: SimpleNamespace(topk_idx_t=torch.int64)),
+        patch.object(F, "grouped_mm", grouped),
+    ):
+        out = experts.GptOssExperts.apply(x, ids, w, gate_up, None, down, bgu, None, bd, owner)
+        grad = torch.randn(out.shape, generator=gen)
+        grads = torch.autograd.grad(out, (x, w, gate_up, down, bgu, bd), grad)
+    assert calls.count("dw") == 2 and len(calls) == 6
+    rows, slots = (ids >= 0).nonzero(as_tuple=True)
+    e = ids[rows, slots]
+    gu = torch.einsum("nd,ndh->nh", x[rows], gate_up[e]) + bgu[e]
+    y = torch.einsum("nh,nhd->nd", owner._gptoss_glu(gu[:, ::2], gu[:, 1::2]), down[e]) + bd[e]
+    ref = torch.zeros_like(x).index_add(0, rows, y * w[rows, slots, None])
+    torch.testing.assert_close(out, ref, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(grads, torch.autograd.grad(ref, (x, w, gate_up, down, bgu, bd), grad), rtol=2e-5, atol=2e-5)
+
+
+def test_fused_interleaved_experts_uses_six_grouped_mm():
+    script = """
+import os
+os.environ['TRITON_INTERPRET']='1'
+from tests.cpu.parallelism.test_gpt_oss_experts import _fused_interleaved_experts_uses_six_grouped_mm
+_fused_interleaved_experts_uses_six_grouped_mm()
+print('FUSED_INTERLEAVED_OK:')
+"""
+    assert probe_findings(script, "FUSED_INTERLEAVED_OK:") == []
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

@@ -19,6 +19,7 @@ from halo.kernels.moe_permute import MoEExpertBiasGather
 from halo.models.moe.balancing import BALANCING_BIASES_ATTR
 from halo.models.moe.expert_layout import split_interleaved_gate_up
 from halo.models.moe.family_specs import GPT_OSS
+from halo.runtime.consensus import rank_min
 from halo.runtime.device_caps import BF16_TARGETS, capability
 
 logger = logging.getLogger(__name__)
@@ -40,7 +41,7 @@ class EPGptOssMoELayer(EPMoELayerBase):
         legacy_fp8 = env_flag("HALO_GPT_OSS_FP8")
         self._fp8_moe = env_flag("HALO_OPT_GPTOSS_FP8_MOE", legacy_fp8)
         self._fp8_dispatch = env_flag("HALO_OPT_GPTOSS_FP8_DISPATCH", legacy_fp8)
-        self._overlap_experts = (
+        grouped_layout = (
             self.ep_size == 8
             and self.expert_tp_size == 1
             and self._use_grouped_mm
@@ -48,6 +49,10 @@ class EPGptOssMoELayer(EPMoELayerBase):
             and self.num_experts == 32
             and self.top_k == 4
             and self.hidden_dim == 2880
+        )
+        self._fused_gate_up = grouped_layout and not self._fp8_moe
+        self._overlap_experts = (
+            grouped_layout
             and not self.dispatcher.spans_domains
             and fused_glu_enabled()
             and torch.cuda.is_available()
@@ -63,11 +68,11 @@ class EPGptOssMoELayer(EPMoELayerBase):
 
     def _warm_expert_gemm(self, device, dtype, hidden):
         if dtype == torch.bfloat16:
-            warm_experts(device)
+            warm_experts(device, rank_min)
         super()._warm_expert_gemm(device, dtype, hidden)
         if not self._overlap_experts:
             return
-        banks = ("gate_proj_gmm", "up_proj_gmm", "down_proj")
+        banks = ("gate_up_proj", "down_proj") if hasattr(self, "gate_up_proj") else ("gate_proj_gmm", "up_proj_gmm", "down_proj")
         params = [getattr(self, name + suffix, None) for name in banks for suffix in ("", "_bias")]
         if (
             dtype != torch.bfloat16
@@ -93,22 +98,28 @@ class EPGptOssMoELayer(EPMoELayerBase):
         self._record_expert_load(experts)
         if self._capture_routing:
             self._captured_routing_chunks.append(experts.detach().to(torch.int16))
+        if hasattr(self, "gate_up_proj"):
+            gate, up = self.gate_up_proj, None
+            bg, bu = self.gate_up_proj_bias, None
+        else:
+            gate, up = self.gate_proj_gmm, self.up_proj_gmm
+            bg, bu = self.gate_proj_gmm_bias, self.up_proj_gmm_bias
         return GptOssExperts.apply(
             self._rank_uniform_dispatch_input(flat, weights),
             experts,
             weights,
-            self.gate_proj_gmm,
-            self.up_proj_gmm,
+            gate,
+            up,
             self.down_proj,
-            self.gate_proj_gmm_bias,
-            self.up_proj_gmm_bias,
+            bg,
+            bu,
             self.down_proj_bias,
             self,
         )
 
     def _adopt_expert_params(self, experts: nn.Module, weights_already_sharded: bool = False):
-        """``gate_up_proj`` is interleaved ``[g0,u0,g1,u1,...]``. Grouped GEMM and ETP store it de-interleaved, because
-        stride-2 slicing on grouped_mm outputs gives NaN backward gradients. Expert biases are optional."""
+        """``gate_up_proj`` is interleaved ``[g0,u0,g1,u1,...]``. The fused path keeps this layout.
+        Other grouped and tensor-parallel paths split it at load time. Expert biases are optional."""
         self._require_fused_experts(experts)
         start, end = self._local_expert_range(weights_already_sharded)
 
@@ -117,7 +128,7 @@ class EPGptOssMoELayer(EPMoELayerBase):
             return
 
         local_gate_up = experts.gate_up_proj.data[start:end]
-        if self._use_grouped_mm:
+        if self._use_grouped_mm and not self._fused_gate_up:
             gate, up = split_interleaved_gate_up(local_gate_up)
             self.gate_proj_gmm = nn.Parameter(gate.contiguous())
             self.up_proj_gmm = nn.Parameter(up.contiguous())
@@ -222,7 +233,27 @@ class EPGptOssMoELayer(EPMoELayerBase):
         sorted_expert_ids: torch.Tensor,
         output_dtype: torch.dtype,
     ) -> torch.Tensor:
-        """Three grouped GEMM calls (gate, up, down) with de-interleaved weights, each plus its expert bias."""
+        """Grouped GEMM expert FFN: fused interleaved ``gate_up_proj`` on EP8 BF16, else de-interleaved pair."""
+        if hasattr(self, "gate_up_proj"):
+            gate_up = self._expert_proj(sorted_tokens, "gate_up_proj", offs, output_dtype)
+            gate_up_bias = getattr(self, "gate_up_proj_bias", None)
+            if (
+                self.ep_size == 8
+                and gate_up.is_cuda
+                and gate_up.numel()
+                and fused_glu_enabled()
+                and gate_up_bias is not None
+                and gate_up.dtype == gate_up_bias.dtype == torch.bfloat16
+                and all(t.is_contiguous() for t in (gate_up, gate_up_bias, sorted_expert_ids))
+            ):
+                gated = ExpertBiasedGLU.apply(gate_up, None, gate_up_bias, None, sorted_expert_ids, self._gptoss_glu)
+            else:
+                if gate_up_bias is not None:
+                    gate_up = gate_up + MoEExpertBiasGather.apply(gate_up_bias, sorted_expert_ids)
+                gated = self._gptoss_glu.interleaved(gate_up)
+            return self._grouped_proj_with_bias(
+                gated.to(output_dtype), "down_proj", offs, output_dtype, sorted_expert_ids
+            )
         gate_attr, up_attr = self._deinterleaved_gate_up_attrs()
         gate = self._expert_proj(sorted_tokens, gate_attr, offs, output_dtype)
         up = self._expert_proj(sorted_tokens, up_attr, offs, output_dtype)
@@ -256,9 +287,8 @@ class EPGptOssMoELayer(EPMoELayerBase):
         return out if bias is None else out + MoEExpertBiasGather.apply(bias, eids)
 
     def _warm_expert_activation(self, gate_up: torch.Tensor) -> torch.Tensor:
-        """Every path runs the same Triton kernel and differs only in how the halves reach it: grouped-GEMM and ETP
-        store them contiguous, the per-expert loop splits one interleaved output."""
-        if self._use_grouped_mm or self.expert_tp_size > 1:
+        """The expert activation over a synthetic ``[T, 2M]``, in the operand layout the compute path hands it."""
+        if not hasattr(self, "gate_up_proj") and (self._use_grouped_mm or self.expert_tp_size > 1):
             gate, up = (half.contiguous() for half in gate_up.chunk(2, dim=-1))
             return self._gptoss_glu(gate, up)
         return self._gptoss_glu.interleaved(gate_up)

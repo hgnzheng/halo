@@ -9,6 +9,8 @@ import torch
 from transformers.models.gpt_oss.modeling_gpt_oss import MoeCausalLMOutputWithPast, load_balancing_loss_func
 
 from halo.env import env_flag
+from halo.kernels.cuda_nvrtc.experts import rmsnorm as nvrtc_rmsnorm
+from halo.kernels.cuda_nvrtc.startup import warm_experts
 from halo.kernels.gpt_oss_attention import warm_attention_block
 from halo.kernels.gpt_oss_ce import CompletionCE
 from halo.kernels.histogram import sync_free_bincount
@@ -75,9 +77,14 @@ def router_aux_loss(logits, experts, top_k, mask):
 
 
 def norm_forward(self, hidden_states):
-    from quack.rmsnorm import rmsnorm  # noqa: PLC0415 - optional CUDA backend
-
-    return rmsnorm(hidden_states, self.weight, eps=self.variance_epsilon)
+    if hidden_states.is_cuda and hidden_states.dtype == torch.bfloat16:
+        out = nvrtc_rmsnorm(hidden_states, self.weight, self.variance_epsilon)
+        if out is not None:
+            return out
+        fallback = getattr(self, "_halo_quack_rmsnorm", None)
+        if fallback is not None:
+            return fallback(hidden_states, self.weight, eps=self.variance_epsilon)
+    return type(self).forward(self, hidden_states)
 
 
 def bind_loss(model, *, triton_ce=False):
@@ -128,7 +135,7 @@ def bind_loss(model, *, triton_ce=False):
     model._halo_chunked_gpt = True
 
 
-def install(model, args, pc):
+def install(model, args, pc, rank_min):
     if not (
         type(model).__name__ == "GptOssForCausalLM"
         and pc.ep_size == pc.world_size == 8
@@ -140,18 +147,25 @@ def install(model, args, pc):
         and args.bf16
         and model.lm_head.bias is None
         and torch.cuda.is_available()
-        and capability() in BF16_TARGETS
-        and env_flag("HALO_GPT_OSS_QUACK", True)
     ):
         return
-    if capability() == (9, 0):
-        from quack.rmsnorm import rmsnorm  # noqa: PLC0415 - optional CUDA backend
+    warm_experts(torch.device("cuda"), rank_min)
+    try:
+        arch = capability()
+    except RuntimeError:
+        return
+    if arch not in BF16_TARGETS or not env_flag("HALO_GPT_OSS_QUACK", True):
+        return
+    quack_rmsnorm = None
+    if arch == (9, 0):
+        from quack.rmsnorm import rmsnorm as quack_rmsnorm  # noqa: PLC0415 - optional CUDA backend
 
-        if not callable(rmsnorm):
+        if not callable(quack_rmsnorm):
             raise RuntimeError("Missing GPT-OSS Quack kernels")
-        for module in model.model.modules():
-            if type(module).__name__ == "GptOssRMSNorm":
-                module.forward = MethodType(norm_forward, module)
+    for module in model.model.modules():
+        if type(module).__name__ == "GptOssRMSNorm":
+            module._halo_quack_rmsnorm = quack_rmsnorm
+            module.forward = MethodType(norm_forward, module)
     install_gpt_oss_attention(model)
     triton_ce = env_flag("HALO_GPT_OSS_TRITON_CE", True)
     block = env_flag("HALO_GPT_OSS_TRITON_ATTENTION", True)

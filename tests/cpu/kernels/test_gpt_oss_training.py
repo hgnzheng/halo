@@ -69,7 +69,9 @@ def _head():
     assert hits == (logits.argmax(-1) == target).sum()
     torch.testing.assert_close(entropy, -(logits.softmax(-1) * logits.log_softmax(-1))[target != -100].sum())
     torch.testing.assert_close(loss, ref)
-    torch.testing.assert_close(torch.autograd.grad(loss, (x, w)), torch.autograd.grad(ref, (x, w)))
+    first = torch.autograd.grad(loss, (x, w), retain_graph=True)
+    torch.testing.assert_close(first, torch.autograd.grad(ref, (x, w)))
+    torch.testing.assert_close(torch.autograd.grad(loss, (x, w)), first, rtol=0, atol=0)
 
 
 def test_gpt_oss_training_kernels():

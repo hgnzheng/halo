@@ -16,7 +16,7 @@ _HARNESS = r"""
 #include "adamw.cu"
 using namespace clipped_adam;
 extern "C" float host_step(const Row* rows, int count, Index tiles, const Hyper* h,
-                           float limit, float external, bool skip) {
+                           float limit, float external, bool skip, bool scaled) {
     constexpr int blocks = 3;
     float sum = 0.f;
     for (int b = 0; b < blocks; ++b)
@@ -26,8 +26,11 @@ extern "C" float host_step(const Row* rows, int count, Index tiles, const Hyper*
     if (apply_step(norm, &skip)) {
         for (Index tile = 0; tile < tiles; ++tile) {
             const Row& r = locate(rows, count, tile);
-            for (int t = 0; t < Threads; ++t)
-                update(r, (tile - r.first) * Tile + t * 4, clip(norm, limit), *h);
+            Index first = (tile - r.first) * Tile;
+            for (int t = 0; t < (scaled ? Tile / 8 : Threads); ++t) {
+                if (scaled) update_tile(r, first, t, clip(norm, limit), *h);
+                else update(r, first + t * 4, clip(norm, limit), *h);
+            }
         }
     }
     return norm;
@@ -70,14 +73,15 @@ def host_step(tmp_path_factory):
         ctypes.c_float,
         ctypes.c_float,
         ctypes.c_bool,
+        ctypes.c_bool,
     ]
     fn.restype = ctypes.c_float
 
-    def run(updates, limit=0.75, external=-1.0, skip=False, step=1):
+    def run(updates, limit=0.75, external=-1.0, skip=False, step=1, *, scaled=False):
         rows, tiles = adamw._descriptors(updates)
         table = torch.tensor(rows, dtype=torch.int64)
         h = torch.tensor(adamw._coefficients(step, 0.125, (0.5, 0.75), 1e-8, 0.25), dtype=torch.float32)
-        return fn(table.data_ptr(), len(rows), tiles, h.data_ptr(), limit, external, skip)
+        return fn(table.data_ptr(), len(rows), tiles, h.data_ptr(), limit, external, skip, scaled)
 
     return run
 
@@ -140,10 +144,29 @@ def test_invalid_norm_or_skip_keeps_all_state(host_step, bad):
         torch.testing.assert_close(before, after, atol=0, rtol=0, equal_nan=True)
 
 
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("offset", [0, 1])
+def test_scaled_update_preserves_counters_and_tails(host_step, dtype, offset):
+    scalar, scaled = [], []
+    for n in (3, 8, 515, 1023, 1024, 1029):
+        ref = _state(n, dtype, seed=2301)
+        scalar.append(ref)
+        # A slice of just one argument must also force safe scalar accesses.
+        grad = torch.empty(n + offset, dtype=dtype)[offset:]
+        grad.copy_(ref.grad)
+        scaled.append(adamw.AdamTensor(ref.param.clone(), grad, ref.exp_avg.clone(), ref.exp_avg_sq.clone(), ref.seed))
+    for step in (1, 2):
+        host_step(scalar, external=3.5, step=step)
+        host_step(scaled, external=3.5, step=step, scaled=True)
+        for a, b in zip(scalar, scaled, strict=True):
+            for x, y in zip(a[:4], b[:4], strict=True):
+                assert torch.equal(x.view(torch.uint8), y.view(torch.uint8))
+
+
 def test_adamw_startup_check(monkeypatch, host_step):
     def step(module, updates, hparams, scale, skip, divisor):
         assert hparams == adamw._coefficients(1, 0.125, (0.5, 0.75), 1e-8, 0.25)
-        host_step(updates, limit=0, skip=bool(skip))
+        host_step(updates, limit=0, skip=bool(skip), scaled=True)
         return True
 
     monkeypatch.setattr(adamw, "bucket_norm_sq", lambda grads: sum(g.float().square().sum() for g in grads))

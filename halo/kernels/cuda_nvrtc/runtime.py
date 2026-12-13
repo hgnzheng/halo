@@ -15,6 +15,8 @@ import torch
 logger = logging.getLogger(__name__)
 _SOURCES = Path(__file__).parent
 _warmed_modules = {}
+# DeepEP resolves its reservation after the startup probe has cached kernel occupancy.
+ep_sms: dict[int, int] = {}
 _candidate = ContextVar("cuda_candidate", default=None)
 
 
@@ -118,18 +120,21 @@ class Module:
             return fn
 
     def capacity(self, name, threads):
-        if (name, threads) in self._capacities:
-            return self._capacities[name, threads]
+        key = name, threads
+        if key not in self._capacities:
+            self._capacities[key] = self._occupancy(name, threads)
+        per_sm, sms = self._capacities[key]
+        return per_sm * max(0, sms - ep_sms.get(self.device.index, 0))
+
+    def _occupancy(self, name, threads):
         d = self.driver
         with torch.cuda.device(self.device):
             dev = _check(d.cuCtxGetDevice())
             attr = d.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_COOPERATIVE_LAUNCH
             if not _check(d.cuDeviceGetAttribute(attr, dev)):
-                return 0
+                return 0, 0
             per_sm = _check(d.cuOccupancyMaxActiveBlocksPerMultiprocessor(self.function(name), threads, 0))
-            value = per_sm * torch.cuda.get_device_properties(self.device).multi_processor_count
-            self._capacities[name, threads] = value
-            return value
+            return per_sm, torch.cuda.get_device_properties(self.device).multi_processor_count
 
     def launch(self, name, blocks, threads, args, *, cooperative=False):
         if blocks <= 0:
@@ -169,14 +174,13 @@ def load_module(name, device):
     return _load(name, device)
 
 
-def check_and_publish(name, device, module, verify):
+def check_module(name, device, module, verify):
     """Limit probe access to this context until the numerical check succeeds."""
     token = _candidate.set((name, device, module))
     try:
         verify(name, device, module)
     finally:
         _candidate.reset(token)
-    _warmed_modules[name, device] = module
 
 
 def warmed(name, tensor):

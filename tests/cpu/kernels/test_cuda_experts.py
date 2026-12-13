@@ -78,13 +78,13 @@ int __reduce_add_sync(unsigned, int x) {
     return sum;
 }
 #include "experts.cu"
-extern "C" void run(void (*invoke)(void**), void** args, int blocks) {
-    pthread_barrier_init(&barrier,nullptr,256);
+extern "C" void run(void (*invoke)(void**), void** args, int blocks, int threads) {
+    pthread_barrier_init(&barrier,nullptr,threads);
     gridDim.x=blocks;
     for(int b=0;b<blocks;++b) {
         blockIdx.x=b;
         std::vector<std::thread> pool;
-        for(int t=0;t<256;++t)
+        for(int t=0;t<threads;++t)
             pool.emplace_back([=](){threadIdx.x=t;invoke(args);});
         for(auto& thread:pool) thread.join();
     }
@@ -101,6 +101,9 @@ ENTRY(route)
 ENTRY(combine)
 ENTRY(scatter_grad)
 ENTRY(glu)
+ENTRY(rmsnorm_fwd)
+ENTRY(rmsnorm_bwd)
+ENTRY(rmsnorm_dw)
 """
 
 
@@ -109,7 +112,8 @@ class Host:
         self.lib = lib
 
     def launch(self, name, blocks, threads, args, *, cooperative=False):
-        assert threads == 256 and (not cooperative or blocks == 1)
+        assert threads == (128 if name == "scatter_grad" else 256)
+        assert not cooperative or blocks == 1
         values = [
             ctypes.c_void_p(t.data_ptr() if t is not None else 0)
             if isinstance(t, torch.Tensor) or t is None
@@ -119,7 +123,7 @@ class Host:
             for t in args
         ]
         table = (ctypes.c_void_p * len(args))(*(ctypes.addressof(v) for v in values))
-        self.lib.run(getattr(self.lib, "host_" + name), table, blocks)
+        self.lib.run(getattr(self.lib, "host_" + name), table, blocks, threads)
 
     def capacity(self, name, threads):
         return 1
@@ -173,7 +177,8 @@ def test_numerical_startup_check_and_fallback(monkeypatch, host):
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _: (9, 0))
     monkeypatch.setattr(runtime, "_warmed_modules", {})
     monkeypatch.setattr(runtime, "load_module", lambda name, _: host)
-    monkeypatch.setattr(host, "function", lambda name: None, raising=False)
+    entries = set()
+    monkeypatch.setattr(host, "function", entries.add, raising=False)
 
     # Simulate an incorrect optimizer result and a valid expert module.
     def mismatch(*args):
@@ -181,6 +186,10 @@ def test_numerical_startup_check_and_fallback(monkeypatch, host):
 
     monkeypatch.setattr(startup, "_verify_adam", mismatch)
     startup._warm.__wrapped__(device)
+    assert entries == {
+        "route", "combine", "scatter_grad", "glu", "rmsnorm_fwd", "rmsnorm_bwd", "rmsnorm_dw",
+        "clip_adamw", "scaled_adamw",
+    }
     x = torch.empty(1)
     assert runtime.warmed("experts", x) is host
     assert runtime.warmed("adamw", x) is None
@@ -264,20 +273,49 @@ def test_route_grads_with_bias_and_empty_expert(native, host, monkeypatch):
         assert mask is None
 
 
-@pytest.mark.parametrize("clamp,interleaved", [(None, False), ((1.702, 2.0), False), ((1.702, 2.0), True)])
-def test_glu_reconstruction(host, monkeypatch, clamp, interleaved):
+@pytest.mark.parametrize("offset", [0, 4])
+def test_scatter_preserves_four_channel_sums_and_tail(monkeypatch, host, offset):
+    monkeypatch.setattr(experts, "warmed", lambda *_: host)
+    y = torch.zeros(2, 1032, dtype=torch.bfloat16)[:, offset : offset + 1028]
+    # Summing eight consecutive channels first would lose the one at column four.
+    y[:, 0], y[:, 4], y[:, 1024] = 2**30, 1, -(2**30)
+    grad = torch.ones_like(y)
+    grad[:, -1] = 3
+    de, dw = experts.scatter(grad, y, torch.ones(2), torch.tensor([1, 2]), packed_k=2)
+    assert torch.equal(de, grad)
+    assert torch.equal(dw, torch.tensor([[0.0, 1.0], [1.0, 0.0]]))
+
+
+@pytest.mark.parametrize(
+    "clamp,interleaved,bias_layout,width",
+    [
+        (None, False, None, 16),
+        ((1.702, 2.0), False, "split", 16),
+        ((1.702, 2.0), True, None, 16),
+        ((1.702, 2.0), True, "split", 16),
+        ((1.702, 2.0), True, "packed", 16),
+        ((1.702, 2.0), True, "packed", 12),
+    ],
+)
+def test_glu_reconstruction(host, monkeypatch, clamp, interleaved, bias_layout, width):
     monkeypatch.setattr(experts, "warmed", lambda *_: host)
     torch.manual_seed(113)
-    x = torch.randn(7, 32).bfloat16()
-    x[0, :] = torch.tensor([-2.0, 2.0, -3.0, 3.0] * 8)
-    g, u = x.chunk(2, 1) if not interleaved else x.view(7, 16, 2).unbind(-1)
-    y, dy = torch.empty(7, 16, dtype=x.dtype), torch.randn(7, 16).bfloat16()
-    bg, bu = torch.randn(2, 3, 16).bfloat16()
+    x = torch.randn(7, 2 * width).bfloat16()
+    x[0, :] = torch.tensor([-2.0, 2.0, -3.0, 3.0] * (width // 2))
+    g, u = x.chunk(2, 1) if not interleaved else x.view(7, width, 2).unbind(-1)
+    y, dy = torch.empty(7, width, dtype=x.dtype), torch.randn(7, width).bfloat16()
+    bg, bu = torch.randn(2, 3, width).bfloat16()
     groups = torch.arange(7) % 3
     bg[0].zero_()
     bu[0].zero_()
-    biases = (bg, bu, groups) if clamp and not interleaved else (None,) * 3
-    a, b = (g + bg[groups], u + bu[groups]) if biases[0] is not None else (g, u)
+    if bias_layout == "packed":
+        bgu = torch.stack((bg, bu), dim=-1).reshape(3, 2 * width).contiguous()
+        biases = (bgu, None, groups)
+    elif bias_layout == "split":
+        biases = (bg, bu, groups)
+    else:
+        biases = (None,) * 3
+    a, b = (g + bg[groups], u + bu[groups]) if bias_layout else (g, u)
     a, b = a.float().requires_grad_(), b.float().requires_grad_()
     if clamp:
         c = a.clamp(max=2.0)
@@ -289,9 +327,27 @@ def test_glu_reconstruction(host, monkeypatch, clamp, interleaved):
     args = (x, None) if interleaved else (g, u)
     assert experts.glu(*args, y, dy, dg, du, biases=biases, clamp=clamp)
     if interleaved:
-        dg, du = dg.view(7, 16, 2).unbind(-1)
+        dg, du = dg.view(7, width, 2).unbind(-1)
     for actual, want in ((y, ref), (dg, a.grad), (du, b.grad)):
         torch.testing.assert_close(actual, want.bfloat16(), rtol=0.008, atol=2.0e-6)
+
+
+@pytest.mark.parametrize("wdtype", [torch.bfloat16, torch.float32])
+def test_host_rmsnorm_fwd_and_bwd(host, monkeypatch, wdtype):
+    monkeypatch.setattr(experts, "warmed", lambda *_: host)
+    torch.manual_seed(321)
+    x = torch.randn(2, 5, 2880, dtype=torch.bfloat16, requires_grad=True)
+    w = torch.randn(2880, dtype=wdtype, requires_grad=True)
+    dy = torch.randn_like(x)
+    y = experts.rmsnorm(x, w, 1e-5)
+    assert y is not None
+    z = x.float()
+    ref = (z * torch.rsqrt(z.square().mean(-1, keepdim=True) + 1e-5) * w.float()).bfloat16()
+    torch.testing.assert_close(y, ref, rtol=1e-2, atol=1e-2)
+    gx, gw = torch.autograd.grad(y, (x, w), dy)
+    rx, rw = torch.autograd.grad(ref, (x, w), dy)
+    torch.testing.assert_close(gx, rx, rtol=2e-2, atol=2e-2)
+    torch.testing.assert_close(gw, rw, rtol=2e-2, atol=2e-2)
 
 
 def test_optimizer_table_and_rollback(monkeypatch):

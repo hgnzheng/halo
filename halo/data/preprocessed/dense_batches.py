@@ -5,6 +5,7 @@ import logging
 import subprocess
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
+from functools import cache
 from pathlib import Path
 
 import numpy as np
@@ -17,19 +18,46 @@ logger = logging.getLogger(__name__)
 _INT_MAX = np.iinfo(np.int32).max
 
 
-def _scatter():
+@cache
+def _library():
     """The dynamic loader holds the mapping after the private build directory is removed."""
     with tempfile.TemporaryDirectory() as folder:
         source = Path(__file__).with_name("scatter.c")
         shared = Path(folder) / "scatter.so"
         subprocess.run(["cc", "-O2", "-std=c99", "-shared", "-fPIC", str(source), "-o", str(shared)], check=True)
-        copy = ctypes.CDLL(str(shared)).scatter
+        lib = ctypes.CDLL(str(shared))
+        copy = lib.scatter
         copy.argtypes = [
             np.ctypeslib.ndpointer(dtype, ndim=dim, flags="C_CONTIGUOUS, ALIGNED")
             for dtype, dim in ((np.uint32, 2), (np.intp, 1), (np.int32, 1), (np.int32, 1))
         ] + [ctypes.c_size_t] * 2
         copy.restype = None
-        return copy
+        vector = np.ctypeslib.ndpointer(np.int32, ndim=1, flags="C_CONTIGUOUS, ALIGNED")
+        order = np.ctypeslib.ndpointer(np.int64, ndim=1, flags="C_CONTIGUOUS, ALIGNED")
+        lib.plan.argtypes = [vector, order, ctypes.c_int32, ctypes.c_int32, vector, vector]
+        lib.plan.restype = ctypes.c_int32
+        return lib
+
+
+def _scatter():
+    return _library().scatter
+
+
+def plan_bins(lengths, order, capacity):
+    """Reuse the encoder's library for an Arrow-sorted block. Never compile just to pack."""
+    if not _library.cache_info().currsize or not 0 < capacity <= _INT_MAX:
+        return None
+    n = len(lengths)
+    if not 0 < n < _INT_MAX or len(order) != n or lengths.dtype != np.int32 or order.dtype != np.int64:
+        return None
+    indices = np.empty(n, np.int32)
+    bounds = np.zeros(n + 1, np.int32)
+    count = _library().plan(lengths, order, n, capacity, indices, bounds)
+    if count == -1:
+        raise MemoryError("Cannot allocate packing workspace")
+    if count < 0:
+        raise ValueError("Invalid document index")
+    return indices[: bounds[count]], bounds[: count + 1]
 
 
 def _groups(sizes):

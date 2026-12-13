@@ -1,4 +1,4 @@
-// BF16 row operations. Each vector carries four adjacent channels.
+// BF16 row operations. Aligned transfers carry eight adjacent channels.
 #ifdef __CUDACC__
 #define _CG_LIMIT_INCLUDED_DEPENDENCIES
 #include <cooperative_groups.h>
@@ -60,23 +60,54 @@ INLINE float rms_grad(float g, float unit, float mean, float inv) {
 
 #if defined(__CUDACC__) || defined(HOST_LANES)
 struct alignas(8) Quad { BF v[4]; };
-union Vec { float4 f; float v[4]; };
-INLINE Vec load(const BF* ptr) {
-    Quad q = *reinterpret_cast<const Quad*>(ptr);
-    return {make_float4(read(q.v[0]), read(q.v[1]), read(q.v[2]), read(q.v[3]))};
+#ifndef __CUDACC__
+struct alignas(16) uint4 { unsigned x, y, z, w; };
+#endif
+union Pack {
+    uint4 raw;
+    Quad half[2];
+    BF v[8];
+};
+
+INLINE bool aligned(const BF* p) { return (reinterpret_cast<I>(p) & 15) == 0; }
+
+// The launcher guarantees four-channel alignment even for sliced projections.
+INLINE Pack fetch8(const BF* p, int left) {
+    Pack a = {};
+    if (left >= 8) {
+        if (aligned(p)) a.raw = *reinterpret_cast<const uint4*>(p);
+        else {
+            a.half[0] = *reinterpret_cast<const Quad*>(p);
+            a.half[1] = *reinterpret_cast<const Quad*>(p+4);
+        }
+    } else {
+        #pragma unroll
+        for (int j=0; j<4; ++j) a.v[j] = p[j];
+    }
+    return a;
 }
-INLINE void store(BF* ptr, Vec a) {
-    *reinterpret_cast<Quad*>(ptr) = {{pack(a.f.x),pack(a.f.y),pack(a.f.z),pack(a.f.w)}};
+
+INLINE void write8(BF* p, Pack a, int left) {
+    if (left >= 8) {
+        if (aligned(p)) *reinterpret_cast<uint4*>(p) = a.raw;
+        else {
+            *reinterpret_cast<Quad*>(p) = a.half[0];
+            *reinterpret_cast<Quad*>(p+4) = a.half[1];
+        }
+    } else {
+        #pragma unroll
+        for (int j=0; j<4; ++j) p[j] = a.v[j];
+    }
 }
-INLINE float sum(float v) {
+
+// Reduce the same eight partial sums for 32 single lanes or 16 pairs per group.
+INLINE float finish_sum(float v, int group_size) {
     __shared__ float parts[8];
-    int lane = threadIdx.x % 32;
-    for (int d=16;d;d>>=1) v += __shfl_xor_sync(warp_mask,v,d);
-    if (!lane) parts[threadIdx.x/32] = v;
+    if (threadIdx.x % group_size == 0) parts[threadIdx.x/group_size] = v;
     __syncthreads();
-    v = parts[lane%8];
+    v = parts[threadIdx.x%8];
     __syncthreads();
-    for (int d=4;d;d>>=1) v += __shfl_xor_sync(warp_mask,v,d);
+    for (int d=4; d; d>>=1) v += __shfl_xor_sync(warp_mask,v,d);
     return v;
 }
 
@@ -87,7 +118,9 @@ extern "C" __global__ void route(const I* ids, const float* weights, const BF* x
     int rows, int k, int experts, int width, int pitch, int live, int packed, int fp) {
     __shared__ int count[256], per_warp[8][256], sums[8];
     const int t = threadIdx.x, w = t / 32, lane = t % 32, b = blockIdx.x;
-    int start = I(rows)*b/gridDim.x, end = I(rows)*(b+1)/gridDim.x;
+    // Give the first remainder blocks one extra row. Every product is bounded by rows.
+    const int blocks = gridDim.x, chunk = rows / blocks, extra = rows % blocks;
+    const int start = chunk*b + min(b, extra), end = start + chunk + (b < extra);
     count[t] = 0;
     __syncthreads();
     {
@@ -161,9 +194,19 @@ extern "C" __global__ void route(const I* ids, const float* weights, const BF* x
     }
     for (int i = start*k+w; i < end*k; i += 8) {
         I dst = inverse[i];
-        if (dst < live)
-            for (int c = lane; c < width/4; c += 32)
-                ((Quad*)sorted)[dst*(width/4)+c] = ((const Quad*)(x+I(i/k)*pitch))[c];
+        if (dst >= live) continue;
+        const BF* src = x + I(i/k)*pitch;
+        BF* out = sorted + dst*width;
+        if (aligned(src) && aligned(out)) {
+            #pragma unroll 2
+            for (int c=lane; c<width/8; c+=32)
+                reinterpret_cast<uint4*>(out)[c] = reinterpret_cast<const uint4*>(src)[c];
+            if (lane < width%8) out[width/8*8+lane] = src[width/8*8+lane];
+        } else {
+            #pragma unroll 1
+            for (int c=lane; c<width/4; c+=32)
+                reinterpret_cast<Quad*>(out)[c] = reinterpret_cast<const Quad*>(src)[c];
+        }
     }
     __syncthreads();
     for (int r=start+t; r<end; r+=256) {
@@ -191,97 +234,237 @@ extern "C" __global__ void route(const I* ids, const float* weights, const BF* x
 INLINE float scale(const void* gates, I p, int fp) {
     return gates ? (fp ? ((const float*)gates)[p] : read(((const BF*)gates)[p])) : 1.f;
 }
-INLINE Vec expert(const BF* y, I p, int stride, int c, const BF* bias, const I* groups, int width) {
-    Vec v = load(y+p*stride+c);
+INLINE Pack expert(const BF* y, I p, int stride, I c, const BF* bias, const I* groups, int width) {
+    Pack v = fetch8(y+p*stride+c, width-c);
     if (bias) {
-        Vec b = load(bias+groups[p]*width+c);
+        Pack b = fetch8(bias+groups[p]*width+c, width-c);
         #pragma unroll
-        for (int j=0;j<4;++j) v.v[j] = bf(v.v[j]+b.v[j]);
+        for (int j=0; j<8; ++j) v.v[j] = pack(read(v.v[j])+read(b.v[j]));
     }
     return v;
 }
 
 extern "C" __global__ void combine(const BF* y, const I* inverse, const void* gates,
     const BF* bias, const I* groups, BF* out, int n, int rows, int k, int width, int stride, int fp) {
-    I i = (I(blockIdx.x)*256+threadIdx.x)*4;
-    if (i >= I(rows)*width) return;
-    I r = i/width;
-    Vec acc = {};
-    for (int j=0;j<k;++j) {
-        I p = inverse[r*k+j];
-        if (p<0 || p>=n) continue;
-        Vec v = expert(y,p,stride,i%width,bias,groups,width);
-        float a = scale(gates,p,fp);
+    I r = blockIdx.x;
+    if (r >= rows) return;
+    for (I c=8*threadIdx.x; c<width; c+=2048) {
+        float acc[8] = {};
+        for (int j=0; j<k; ++j) {
+            I p = inverse[r*k+j];
+            if (p<0 || p>=n) continue;
+            Pack v = expert(y,p,stride,c,bias,groups,width);
+            float a = scale(gates,p,fp);
+            #pragma unroll
+            for (int t=0; t<8; ++t) acc[t] += read(v.v[t])*a;
+        }
+        Pack result;
         #pragma unroll
-        for (int t=0;t<4;++t) acc.v[t] += v.v[t]*a;
+        for (int t=0; t<8; ++t) result.v[t] = pack(acc[t]);
+        write8(out+r*width+c,result,width-c);
     }
-    store(out+i,acc);
 }
 
 extern "C" __global__ void scatter_grad(const BF* grad, const BF* y, const void* gates, const I* idx,
     const BF* bias, const I* groups, BF* de, float* dw, int width, int stride, int pitch, int packed_k, int fp,
     BF* mask, int experts, int rows) {
-    I row = blockIdx.x, slot = idx[row], token = packed_k ? slot/packed_k : slot;
+    I row = blockIdx.x, slot = idx[row];
+    // The launcher bounds packed slot counts. Unpacked row indices stay 64-bit.
+    I token = packed_k ? unsigned(slot)/unsigned(packed_k) : slot;
     // The bias GEMMs use a contiguous [expert, sorted row] indicator.
     // One block owns this row of de and the corresponding mask column.
-    if (mask && threadIdx.x < experts)
-        mask[I(threadIdx.x)*rows+row] = pack(groups[row] == threadIdx.x ? 1.f : 0.f);
-    float dot = 0, a = scale(gates,row,fp);
-    for (int c=4*threadIdx.x; c<width; c+=1024) {
-        Vec g = {}, v = {};
+    if (mask)
+        for (int e=threadIdx.x; e<experts; e+=128)
+            mask[I(e)*rows+row] = pack(groups[row] == e ? 1.f : 0.f);
+    // Keep adjacent four-channel sums separate across successive 1024-channel tiles.
+    float dot[2] = {}, a = scale(gates,row,fp);
+    for (I c=8*threadIdx.x; c<width; c+=1024) {
+        Pack g = {}, v = {};
         if (slot>=0) {
-            g = load(grad+token*pitch+c);
+            g = fetch8(grad+token*pitch+c,width-c);
             v = expert(y,row,stride,c,bias,groups,width);
         }
         #pragma unroll
-        for (int t=0;t<4;++t) {
-            dot += g.v[t]*v.v[t];
-            g.v[t] *= a;
+        for (int t=0; t<8; ++t) {
+            float x = read(g.v[t]);
+            dot[t/4] += x*read(v.v[t]);
+            g.v[t] = pack(x*a);
         }
-        store(de+row*width+c,g);
+        write8(de+row*width+c,g,width-c);
     }
-    float d = sum(dot);
+    // Halving the shuffle distances preserves the original 32-lane tree.
+    // Only the final addition pairs the even and odd sums held by one thread.
+    for (int d=8; d; d>>=1) {
+        dot[0] += __shfl_xor_sync(warp_mask,dot[0],d);
+        dot[1] += __shfl_xor_sync(warp_mask,dot[1],d);
+    }
+    float d = finish_sum(dot[0]+dot[1],16);
     if (!threadIdx.x && slot>=0) dw[packed_k ? slot : row] = packed_k ? bf(d) : d;
+}
+
+// Four remaining channels occupy one complete eight-element interleaved pair vector.
+INLINE void fetch_pairs(const BF* p, int left, Pack& gate, Pack& up) {
+    Pack lo = fetch8(p,8), hi = {};
+    if (left>=8) hi = fetch8(p+8,8);
+    #pragma unroll
+    for (int j=0; j<4; ++j) {
+        gate.v[j] = lo.v[2*j]; up.v[j] = lo.v[2*j+1];
+        gate.v[j+4] = hi.v[2*j]; up.v[j+4] = hi.v[2*j+1];
+    }
 }
 
 // GeGLU accepts separate matrices and row-strided halves. SwiGLU also accepts interleaved pairs.
 extern "C" __global__ void glu(const BF* gate, const BF* up, const BF* bg, const BF* bu, const I* groups,
     BF* y, const BF* dy, BF* dg, BF* du, int rows, int width, int sg, int su, int sdg, int sdu,
     int clamped, float alpha, float limit) {
-    I i = (I(blockIdx.x)*256+threadIdx.x)*4;
-    if (i>=I(rows)*width) return;
-    I r=i/width, c=i%width;
-    Vec g,u,db={},da={},d={},z;
-    if (up) {
-        g=load(gate+r*sg+c);
-        u=load(up+r*su+c);
-    } else {
-        Vec l=load(gate+2*i), h=load(gate+2*i+4);
-        g.f=make_float4(l.f.x,l.f.z,h.f.x,h.f.z);
-        u.f=make_float4(l.f.y,l.f.w,h.f.y,h.f.w);
-    }
-    if (bg) {
-        da=load(bg+groups[r]*width+c);
-        db=load(bu+groups[r]*width+c);
-    }
-    if (dy) d=load(dy+i);
-    #pragma unroll
-    for (int j=0;j<4;++j) {
-        float a=g.v[j], b=u.v[j];
-        if (bg) {a=bf(a+da.v[j]); b=bf(b+db.v[j]);}
-        Activation act = clamped ? swiglu(a,b,d.v[j],alpha,limit) : geglu(a,b,d.v[j]);
-        z.v[j]=act.y; g.v[j]=act.dg; u.v[j]=act.du;
-    }
-    if (y) store(y+i,z);
-    if (dy) {
+    I r = blockIdx.x;
+    if (r >= rows) return;
+    for (I c=8*threadIdx.x; c<width; c+=2048) {
+        I i = r*width+c;
+        int left = width-c;
+        Pack g, u, da={}, db={}, d={}, z;
         if (up) {
-            store(dg+r*sdg+c,g);
-            store(du+r*sdu+c,u);
+            g = fetch8(gate+r*sg+c,left);
+            u = fetch8(up+r*su+c,left);
         } else {
-            store(dg+2*i,{make_float4(g.f.x,u.f.x,g.f.y,u.f.y)});
-            store(dg+2*i+4,{make_float4(g.f.z,u.f.z,g.f.w,u.f.w)});
+            fetch_pairs(gate+2*i,left,g,u);
+        }
+        if (bg) {
+            I offset = groups[r]*width+c;
+            if (bu) {
+                da = fetch8(bg+offset,left);
+                db = fetch8(bu+offset,left);
+            } else {
+                fetch_pairs(bg+2*offset,left,da,db);
+            }
+        }
+        if (dy) d = fetch8(dy+i,left);
+        #pragma unroll
+        for (int j=0; j<8; ++j) {
+            float a=read(g.v[j]), b=read(u.v[j]);
+            if (bg) {a=bf(a+read(da.v[j])); b=bf(b+read(db.v[j]));}
+            Activation act = clamped ? swiglu(a,b,read(d.v[j]),alpha,limit) : geglu(a,b,read(d.v[j]));
+            z.v[j]=pack(act.y); g.v[j]=pack(act.dg); u.v[j]=pack(act.du);
+        }
+        if (y) write8(y+i,z,left);
+        if (dy) {
+            if (up) {
+                write8(dg+r*sdg+c,g,left);
+                write8(du+r*sdu+c,u,left);
+            } else {
+                Pack lo, hi;
+                #pragma unroll
+                for (int j=0; j<4; ++j) {
+                    lo.v[2*j]=g.v[j]; lo.v[2*j+1]=u.v[j];
+                    hi.v[2*j]=g.v[j+4]; hi.v[2*j+1]=u.v[j+4];
+                }
+                write8(dg+2*i,lo,8);
+                if (left>=8) write8(dg+2*i+8,hi,8);
+            }
         }
     }
+}
+
+union Vec { float4 f; float v[4]; };
+INLINE Vec load(const BF* ptr) {
+    Quad q = *reinterpret_cast<const Quad*>(ptr);
+    return {make_float4(read(q.v[0]), read(q.v[1]), read(q.v[2]), read(q.v[3]))};
+}
+INLINE void store(BF* ptr, Vec a) {
+    *reinterpret_cast<Quad*>(ptr) = {{pack(a.f.x),pack(a.f.y),pack(a.f.z),pack(a.f.w)}};
+}
+INLINE float sum(float v) {
+    for (int d=16; d; d>>=1) v += __shfl_xor_sync(warp_mask,v,d);
+    return finish_sum(v,32);
+}
+
+INLINE Vec load_weight(const void* weight, int c, int full) {
+    if (full) return {*reinterpret_cast<const float4*>(reinterpret_cast<const float*>(weight) + c)};
+    return load(reinterpret_cast<const BF*>(weight) + c);
+}
+
+// Up to 3072 channels (3 quads per thread with 256 threads) with zero register spills.
+extern "C" __global__ void rmsnorm_fwd(const BF* x, const void* weight, BF* y, float* inv,
+    int width, float eps, int full) {
+    int t = threadIdx.x;
+    I base = I(blockIdx.x) * width;
+    Vec v[3];
+    float ss = 0.f;
+    #pragma unroll
+    for (int k = 0; k < 3; ++k) {
+        int c = (t + k*256) * 4;
+        if (c < width) {
+            v[k] = load(x + base + c);
+            ss += v[k].f.x*v[k].f.x + v[k].f.y*v[k].f.y + v[k].f.z*v[k].f.z + v[k].f.w*v[k].f.w;
+        }
+    }
+    float r = rsqrtf(sum(ss) / float(width) + eps);
+    if (!t) inv[blockIdx.x] = r;
+    #pragma unroll
+    for (int k = 0; k < 3; ++k) {
+        int c = (t + k*256) * 4;
+        if (c < width) {
+            Vec w = load_weight(weight, c, full), out;
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) out.v[j] = v[k].v[j] * r * w.v[j];
+            store(y + base + c, out);
+        }
+    }
+}
+
+extern "C" __global__ void rmsnorm_bwd(const BF* dy, const BF* x, const void* weight, const float* inv,
+    BF* dx, float* partial, int rows, int width, int full) {
+    int t = threadIdx.x;
+    Vec dw[3] = {};
+    for (int row = blockIdx.x; row < rows; row += gridDim.x) {
+        float r = inv[row], dot = 0.f;
+        I base = I(row) * width;
+        Vec vx[3], vg[3];
+        #pragma unroll
+        for (int k = 0; k < 3; ++k) {
+            int c = (t + k*256) * 4;
+            if (c < width) {
+                vx[k] = load(x + base + c);
+                Vec d = load(dy + base + c);
+                Vec w = load_weight(weight, c, full);
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    float z = vx[k].v[j] * r;
+                    vg[k].v[j] = d.v[j] * w.v[j];
+                    dot += vg[k].v[j] * z;
+                    dw[k].v[j] += d.v[j] * z;
+                }
+            }
+        }
+        float corr = sum(dot) / float(width);
+        #pragma unroll
+        for (int k = 0; k < 3; ++k) {
+            int c = (t + k*256) * 4;
+            if (c < width) {
+                Vec out;
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) out.v[j] = r * (vg[k].v[j] - vx[k].v[j] * r * corr);
+                store(dx + base + c, out);
+            }
+        }
+    }
+    #pragma unroll
+    for (int k = 0; k < 3; ++k) {
+        int c = (t + k*256) * 4;
+        if (c < width) {
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) partial[I(blockIdx.x)*width + c + j] = dw[k].v[j];
+        }
+    }
+}
+
+extern "C" __global__ void rmsnorm_dw(const float* partial, void* dw, int groups, int width, int full) {
+    int c = blockIdx.x * 256 + threadIdx.x;
+    if (c >= width) return;
+    float s = 0.f;
+    for (int g = 0; g < groups; ++g) s += partial[I(g)*width + c];
+    if (full) reinterpret_cast<float*>(dw)[c] = s;
+    else reinterpret_cast<BF*>(dw)[c] = pack(s);
 }
 
 #endif
