@@ -6,6 +6,8 @@ import hashlib
 import logging
 import os
 import tempfile
+import weakref
+from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import cache
 from pathlib import Path
@@ -107,14 +109,31 @@ class Module:
 
         self.driver = driver
         self.device = device
-        self.module = _check(driver.cuModuleLoadData(binary))
+        # PyTorch's device ordinal can already match on a thread with no current
+        # Driver context, including an autograd worker. Modules belong to a context.
+        self.context = _check(driver.cuDevicePrimaryCtxRetain(device.index))
+        weakref.finalize(self, driver.cuDevicePrimaryCtxRelease, device.index)
+        with self._current():
+            self.module = _check(driver.cuModuleLoadData(binary))
         self._functions = {}
         self._capacities = {}
+
+    @contextmanager
+    def _current(self):
+        driver = self.driver
+        if _check(driver.cuCtxGetCurrent()) == self.context:
+            yield
+            return
+        _check(driver.cuCtxPushCurrent(self.context))
+        try:
+            yield
+        finally:
+            _check(driver.cuCtxPopCurrent())
 
     def function(self, name):
         if name in self._functions:
             return self._functions[name]
-        with torch.cuda.device(self.device):
+        with self._current():
             fn = _check(self.driver.cuModuleGetFunction(self.module, name.encode()))
             self._functions[name] = fn
             return fn
@@ -128,7 +147,7 @@ class Module:
 
     def _occupancy(self, name, threads):
         d = self.driver
-        with torch.cuda.device(self.device):
+        with self._current():
             dev = _check(d.cuCtxGetDevice())
             attr = d.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_COOPERATIVE_LAUNCH
             if not _check(d.cuDeviceGetAttribute(attr, dev)):
@@ -142,7 +161,7 @@ class Module:
         d = self.driver
         values = [_argument(x, self.device) for x in args]
         params = (ctypes.c_void_p * len(values))(*(ctypes.addressof(v) for v in values))
-        with torch.cuda.device(self.device):
+        with self._current():
             stream = d.CUstream(torch.cuda.current_stream(self.device).cuda_stream)
             config = (self.function(name), blocks, 1, 1, threads, 1, 1, 0, stream, ctypes.addressof(params))
             if cooperative:
@@ -156,10 +175,9 @@ class Module:
 @cache
 def _load(name, device):
     try:
-        with torch.cuda.device(device):
-            major, minor = torch.cuda.get_device_capability(device)
-            binary = compile_binary(name, 10 * major + minor)
-            return Module(device, binary)
+        major, minor = torch.cuda.get_device_capability(device)
+        binary = compile_binary(name, 10 * major + minor)
+        return Module(device, binary)
     except (ImportError, OSError, RuntimeError) as exc:
         logger.warning("CUDA module %s unavailable on %s, retaining native operations (%s)", name, device, exc)
         return None

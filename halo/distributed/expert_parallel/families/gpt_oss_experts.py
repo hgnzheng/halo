@@ -4,7 +4,7 @@ import torch
 import torch.nn.functional as F
 from torch.autograd.function import once_differentiable
 
-from halo.kernels.cuda_nvrtc.experts import permute, scatter
+from halo.kernels.cuda_nvrtc.experts import permute
 from halo.kernels.fused_glu import _glu_backward, _glu_forward, _gptoss_launch
 from halo.kernels.grouped_mm import grouped_product
 from halo.kernels.lowp.deepgemm import ensure_contiguous_alignment
@@ -94,24 +94,19 @@ def _activation_backward(g, u, da, combine, bg, bu, groups):
 def _route_grads(recv, y, sw, idx, bias, groups, shape):
     # idx holds flattened transport slots. Preserve the BF16 gate gradient
     # rounding before returning FP32 to the reverse dispatch.
-    hot = y.new_empty((len(bias), len(y)))
-    result = scatter(recv, y, sw, idx, packed_k=shape[1], bias=bias, groups=groups, mask=hot)
-    if result is not None:
-        return *result, hot
     tokens = idx // shape[1]
     dy, ds = weighted_unpermute_grads(recv, y, sw, tokens, bias=bias, groups=groups)
     weights = recv.new_zeros(shape, dtype=torch.float32)
     weights.view(-1).scatter_(0, idx, ds.float())
-    return dy, weights, None
+    return dy, weights
 
 
-def _parameter_grads(x, act, dg, du, dy, groups, ends, counts, hot=None):
+def _parameter_grads(x, act, dg, du, dy, groups, ends, counts):
     # For two 2D operands, offs partitions the reduction dimension by expert without padding to the largest.
     ddown = grouped_product(act.T, dy, offs=ends, counts=counts)
     dgate = grouped_product(x.T, dg, offs=ends, counts=counts)
     dup = None if du is None else grouped_product(x.T, du, offs=ends, counts=counts)
-    if hot is None:
-        hot = (torch.arange(ends.numel(), device=groups.device)[:, None] == groups).to(dg.dtype)
+    hot = (torch.arange(ends.numel(), device=groups.device)[:, None] == groups).to(dg.dtype)
     return dgate, dup, ddown, hot @ dg, None if du is None else hot @ du, hot @ dy
 
 
@@ -143,25 +138,31 @@ class GptOssExperts(torch.autograd.Function):
             else:
                 x, idx, sw, groups, ends, inverse, _ = plan
                 dest = None
-            g, u, y = _projections(owner, x, idx, groups, ends, received, gate, up, down, bg, bu)
-            ctx.counts = None if isinstance(received, Received) or owner._fp8_moe else received
-            ctx.save_for_backward(x, gate, up, down, bg, bu, bd, g, u, y, idx, sw, groups, ends, inverse, dest)
             scope = active_recompute_scope()
-            # The dispatcher returns the cached combine on replay, so skip only the last local weighted sum.
-            output = (
-                rx
-                if scope is not None and scope.is_recompute
-                else gather_reduce_rows(y, inverse, sw, bias=bd, groups=groups)
+            replay = scope is not None and scope.is_recompute
+            ctx.counts = None if isinstance(received, Received) or owner._fp8_moe else received
+            ctx.replay_owner = (
+                owner
+                if scope is not None and ctx.counts is not None and hasattr(ctx.backend, "combine_backward_async")
+                else None
             )
+            # Replay returns the cached combine. Rebuild its local projections once the gradient receive is in flight.
+            g = u = y = None
+            if not replay or ctx.replay_owner is None:
+                g, u, y = _projections(owner, x, idx, groups, ends, received, gate, up, down, bg, bu)
+            output = rx if replay else gather_reduce_rows(y, inverse, sw, bias=bd, groups=groups)
+            if ctx.replay_owner is not None:
+                # Save the same slots on both passes of a non-reentrant checkpoint.
+                g = u = y = None
+            ctx.save_for_backward(x, gate, up, down, bg, bu, bd, g, u, y, idx, sw, groups, ends, inverse, dest)
         with owner._perf("ep.combine"):
             return dispatcher.combine(output, rw, handle, owner=owner)
 
     @staticmethod
     @once_differentiable
     def backward(ctx, grad):
-        saved = ctx.saved_tensors
-        recv = ctx.backend.combine_backward(grad.contiguous(), ctx.handle)
         if ctx.empty:
+            recv = ctx.backend.combine_backward(grad.contiguous(), ctx.handle)
             # A rank with no incoming tokens still sends both gradients back to every peer.
             dx, dr, done = ctx.backend.dispatch_backward_async(
                 recv, recv.new_zeros(ctx.weight_shape, dtype=torch.float32), ctx.handle
@@ -169,17 +170,23 @@ class GptOssExperts(torch.autograd.Function):
             done.current_stream_wait()
             return dx, None, dr, *([None] * 7)
 
-        x, gate, up, down, bg, bu, bd, g, u, y, idx, sw, groups, ends, inverse, dest = saved
-        del saved
+        x, gate, up, down, bg, bu, bd, g, u, y, idx, sw, groups, ends, inverse, dest = ctx.saved_tensors
         ctx.maybe_clear_saved_tensors()
-        if dest is None:
-            dy, recv_w, hot = _route_grads(recv, y, sw, idx, bd, groups, ctx.weight_shape)
+        counts = ctx.counts
+        if ctx.replay_owner is None:
+            recv = ctx.backend.combine_backward(grad.contiguous(), ctx.handle)
         else:
-            hot = None
+            recv, pending = ctx.backend.combine_backward_async(grad.contiguous(), ctx.handle)
+            try:
+                g, u, y = _projections(ctx.replay_owner, x, idx, groups, ends, counts, gate, up, down, bg, bu)
+            finally:
+                pending.current_stream_wait()
+        if dest is None:
+            dy, recv_w = _route_grads(recv, y, sw, idx, bd, groups, ctx.weight_shape)
+        else:
             dy, ds = weighted_unpermute_grads(recv, y, sw, idx, bias=bd, groups=groups)
             recv_w = F.pad(ds.float(), (0, 1)).gather(0, dest).view(ctx.weight_shape)
         del recv, y
-        counts = ctx.counts
         da = grouped_product(dy, down.mT, offs=ends, counts=counts)
         dg, du, act = _activation_backward(g, u, da, ctx.combine, bg, bu, groups)
         del g, u, da
@@ -190,7 +197,7 @@ class GptOssExperts(torch.autograd.Function):
         del dx_sorted
         dx, dr, done = ctx.backend.dispatch_backward_async(recv_x, recv_w, ctx.handle)
         try:
-            gradients = _parameter_grads(x, act, dg, du, dy, groups, ends, counts, hot)
+            gradients = _parameter_grads(x, act, dg, du, dy, groups, ends, counts)
         finally:
             done.current_stream_wait()
         return dx, None, dr, *gradients, None

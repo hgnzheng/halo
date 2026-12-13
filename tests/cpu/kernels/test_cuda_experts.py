@@ -4,13 +4,16 @@ import ctypes
 import shutil
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
 
 from halo.distributed.expert_parallel.families.gpt_oss_experts import _route_grads
 from halo.env import cuda_nvrtc_enabled
+from halo.kernels import moe_permute
 from halo.kernels.cuda_nvrtc import experts, runtime, startup
+from halo.models.families.gpt_oss_sft import norm_forward
 from halo.optimizers import adamw_bf16
 
 _HOST = r"""
@@ -261,16 +264,17 @@ def test_route_grads_with_bias_and_empty_expert(native, host, monkeypatch):
     y = torch.randn(5, 32).bfloat16()
     gates = torch.randn(5).bfloat16()
     bias = torch.randn(4, 32).bfloat16()
-    dy, dw, mask = _route_grads(recv, y, gates, slots, bias, groups, (3, 4))
+    if native:
+        mask = y.new_empty((len(bias), len(y)))
+        dy, dw = experts.scatter(recv, y, gates, slots, packed_k=4, bias=bias, groups=groups, mask=mask)
+        assert torch.equal(mask, (torch.arange(4)[:, None] == groups).bfloat16())
+    else:
+        dy, dw = _route_grads(recv, y, gates, slots, bias, groups, (3, 4))
     gathered = recv[slots // 4]
     assert torch.equal(dy, gathered * gates[:, None])
     expected = torch.zeros(12)
     expected[slots] = (gathered.float() * (y + bias[groups]).float()).sum(1).bfloat16().float()
     assert torch.equal(dw, expected.view(3, 4))
-    if native:
-        assert torch.equal(mask, (torch.arange(4)[:, None] == groups).bfloat16())
-    else:
-        assert mask is None
 
 
 @pytest.mark.parametrize("offset", [0, 4])
@@ -330,6 +334,36 @@ def test_glu_reconstruction(host, monkeypatch, clamp, interleaved, bias_layout, 
         dg, du = dg.view(7, width, 2).unbind(-1)
     for actual, want in ((y, ref), (dg, a.grad), (du, b.grad)):
         torch.testing.assert_close(actual, want.bfloat16(), rtol=0.008, atol=2.0e-6)
+
+
+@pytest.mark.parametrize("dtype,expected", [(None, "cuda"), (torch.bfloat16, "triton"), (torch.float32, "triton")])
+def test_combine_preserves_router_multiply_add(monkeypatch, dtype, expected):
+    monkeypatch.setattr(moe_permute, "combine", lambda *args: "cuda")
+    monkeypatch.setattr(moe_permute, "_gather_reduce", lambda *args, **kwargs: "triton")
+    weight = None if dtype is None else torch.ones(1, dtype=dtype)
+    assert moe_permute.gather_reduce_rows(SimpleNamespace(is_cuda=True), None, weight) == expected
+
+
+@pytest.mark.parametrize("quack", [False, True])
+def test_admitting_experts_keeps_the_original_rmsnorm(quack, monkeypatch):
+    calls = []
+
+    class Norm:
+        def forward(self, hidden):
+            calls.append(("stock", hidden))
+            return "stock"
+
+    def quack_norm(hidden, weight, *, eps):
+        calls.append(("quack", hidden, weight, eps))
+        return "quack"
+
+    hidden = SimpleNamespace(is_cuda=True, dtype=torch.bfloat16)
+    norm = Norm()
+    norm.weight, norm.variance_epsilon = object(), 1e-5
+    norm._halo_quack_rmsnorm = quack_norm if quack else None
+    monkeypatch.setattr(experts, "warmed", lambda *_: object())
+    assert norm_forward(norm, hidden) == ("quack" if quack else "stock")
+    assert calls == ([("quack", hidden, norm.weight, 1e-5)] if quack else [("stock", hidden)])
 
 
 @pytest.mark.parametrize("wdtype", [torch.bfloat16, torch.float32])

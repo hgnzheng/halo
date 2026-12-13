@@ -9,7 +9,6 @@ import torch
 from transformers.models.gpt_oss.modeling_gpt_oss import MoeCausalLMOutputWithPast, load_balancing_loss_func
 
 from halo.env import env_flag
-from halo.kernels.cuda_nvrtc.experts import rmsnorm as nvrtc_rmsnorm
 from halo.kernels.cuda_nvrtc.startup import warm_experts
 from halo.kernels.gpt_oss_attention import warm_attention_block
 from halo.kernels.gpt_oss_ce import CompletionCE
@@ -78,12 +77,10 @@ def router_aux_loss(logits, experts, top_k, mask):
 
 def norm_forward(self, hidden_states):
     if hidden_states.is_cuda and hidden_states.dtype == torch.bfloat16:
-        out = nvrtc_rmsnorm(hidden_states, self.weight, self.variance_epsilon)
-        if out is not None:
-            return out
-        fallback = getattr(self, "_halo_quack_rmsnorm", None)
-        if fallback is not None:
-            return fallback(hidden_states, self.weight, eps=self.variance_epsilon)
+        # Keep the same RMSNorm reductions in training and checkpoint replay.
+        quack_rmsnorm = getattr(self, "_halo_quack_rmsnorm", None)
+        if quack_rmsnorm is not None:
+            return quack_rmsnorm(hidden_states, self.weight, eps=self.variance_epsilon)
     return type(self).forward(self, hidden_states)
 
 

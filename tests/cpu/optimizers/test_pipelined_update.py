@@ -10,6 +10,7 @@ import ctypes
 import shutil
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -399,6 +400,36 @@ def test_the_comparison_catches_a_missing_drain(monkeypatch, kernel):
     _, model, opt, _ = _run(monkeypatch, kernel, True, steps=3, set_to_none=False)
     params = {k: v.clone() for k, v in model.state_dict().items()}
     assert any(not torch.equal(reference[0][k], params[k]) for k in params)
+
+
+@pytest.mark.parametrize(
+    ("gpt_oss", "length", "batch", "pipelined"),
+    [
+        (True, 1024, 1, False),
+        (True, 1024, 2, False),
+        (True, 2048, 1, False),
+        (True, 1024, 8, True),
+        (True, 2049, 1, True),
+        (True, None, 1, True),
+        (False, 1024, 1, True),
+    ],
+)
+def test_optimizer_factory_coalesces_short_gpt_oss_forwards(monkeypatch, gpt_oss, length, batch, pipelined):
+    model = nn.Linear(3, 2)
+    model.config = SimpleNamespace(model_type="gpt_oss" if gpt_oss else "llama")
+    args = SimpleNamespace(
+        weight_decay=0.01,
+        learning_rate=1e-3,
+        adam_beta1=0.9,
+        adam_beta2=0.95,
+        adam_epsilon=1e-8,
+        max_length=length,
+        per_device_train_batch_size=batch,
+    )
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    opt = adamw_bf16.adamw_bf16_optimizer_from_args(model, args, ["weight"])
+    assert (opt.update_pipeline is not None) == pipelined
+    assert bool(model._forward_pre_hooks) == pipelined
 
 
 def test_unit_tables_are_slices_of_the_single_table():

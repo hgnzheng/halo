@@ -20,7 +20,7 @@ def retained_layers(tokens, depth, capacity, resident, *, peak=None, previous=0,
 
     A checkpoint frame keeps its input, received rows, layout and combined output.
     The direct path also saves four routed matrices plus attention and norm inputs.
-    Both estimates include routing skew. Keep space for transient gradients, FSDP
+    These are startup estimates. Keep space for transient gradients, FSDP
     all-gathers, the vocabulary head, allocator slack and changes in expert load.
     """
     cached = tokens * 40 * 1024
@@ -30,8 +30,16 @@ def retained_layers(tokens, depth, capacity, resident, *, peak=None, previous=0,
     spare = capacity - workspace - resident - pending - depth * cached
     limit = min(depth, max(0, spare // incremental))
     if peak is not None:
-        # Never increase retention on the strength of an unusually short first batch.
-        measured = previous + (capacity - workspace - peak) // incremental
+        if peak >= capacity:
+            return 0
+        # A direct EP8 layer saves x, gate, up and down output (four BF16
+        # vectors per routed row). Price new layers for all four local experts
+        # receiving six times their uniform load. The static full-batch bound
+        # above still applies when the measured batch was unusually short.
+        room = capacity - workspace - peak
+        routed = tokens * 4 * (4 * 2880 * 2)
+        marginal = incremental + 5 * routed if room > 0 else incremental
+        measured = previous + room // marginal
         limit = min(limit, max(0, measured))
     return limit
 
@@ -59,6 +67,7 @@ class GptOssMemory(TrainerCallback):
 
     def on_train_begin(self, args, state, control, model=None, **kwargs):
         self.steps = 0
+        self.pressure_rollback = False
         self.order = retention_order(model.config, len(plan_layers(model)))
         if not agree_across_ranks((self.tokens, self.order)):
             raise RuntimeError("GPT-OSS activation planning requires matching token bounds and attention layouts")
@@ -66,13 +75,14 @@ class GptOssMemory(TrainerCallback):
 
     def on_step_end(self, args, state, control, model=None, **kwargs):
         self.steps += 1
-        if self.steps == 2:
+        if self.steps == 2 and not self.pressure_rollback:
             self._plan(model, initial=False)
         elif self.retained:
             # No local retry after an EP exchange. Evict between complete steps on every peer.
             remaining = memory_snapshot().remaining(torch.cuda.max_memory_allocated())
             if not rank_min([remaining])[0]:
                 logger.warning("GPT-OSS activation reserve reached, restoring scoped checkpoints")
+                self.pressure_rollback = True
                 self._apply(model, 0)
 
     def _plan(self, model, *, initial):

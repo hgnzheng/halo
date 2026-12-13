@@ -444,6 +444,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
             hparams = _coefficients(step, base["lr"], base["betas"], base["eps"], decay)
         except ValueError:
             return False
+        pipeline = self.update_pipeline
         updates, owners, states, wrappers = [], [], [], []
         for group in groups:
             for p, name in zip(group["params"], group["param_names"], strict=True):
@@ -459,7 +460,8 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                 if local is not p:
                     wrappers.append(p)
                 seed = sr_seed_pair(_SR_KEY, step, sr_param_index(name))[0]
-                owners.append(p)
+                if pipeline is not None:
+                    owners.append(p)
                 updates.append(
                     AdamTensor(
                         local,
@@ -473,7 +475,6 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                 )
         if not updates:
             return False
-        pipeline = self.update_pipeline
         if pipeline is None:
             if not step_with_scale_(module, updates, hparams, scale, skip, divisor):
                 return False
@@ -614,7 +615,12 @@ def adamw_bf16_optimizer_from_args(model: torch.nn.Module, args: Any, decay_para
         eps=args.adam_epsilon,
         weight_decay=args.weight_decay,
     )
-    if torch.cuda.is_available():
+    # Short GPT-OSS forwards use one descriptor table and one launch per optimizer step.
+    length = getattr(args, "max_length", None) or 0
+    rows = getattr(args, "per_device_train_batch_size", None) or 0
+    family = getattr(getattr(model, "config", None), "model_type", None)
+    short_forward = family == "gpt_oss" and 0 < length * rows <= 2048
+    if torch.cuda.is_available() and not short_forward:
         optimizer.update_pipeline = UpdatePipeline(model, [p for g in grouped for p in g["params"]])
     if is_global_main_process():
         bf16_params = [p for g in grouped for p in g["params"] if p.dtype == torch.bfloat16]

@@ -15,6 +15,7 @@ from halo.distributed.expert_parallel.deepep import backends, dispatcher
 from halo.distributed.expert_parallel.families import gpt_oss_experts as experts
 from halo.distributed.expert_parallel.families.gpt_oss import EPGptOssMoELayer
 from halo.kernels.fused_glu import ExpertBiasedGLU, GluCombine
+from halo.kernels.grouped_mm import segmented_product
 from halo.kernels.lowp.routed_fp8 import Received, _cast_nt
 from halo.kernels.moe_permute import _gather_reduce_kernel, _weighted_unpermute_bwd_kernel
 from halo.models.gradient_checkpointing import scoped_checkpoint_func
@@ -207,6 +208,95 @@ for pair in (True, False):
 print('EXPERT_CHECK:')
 """
     assert probe_findings(script, "EXPERT_CHECK:") == []
+
+
+def _check_projection_replay(checkpointed, empty):
+    def run(async_receive):
+        transport = []
+        owner = _owner(transport, False)
+        events = []
+        if async_receive:
+
+            def receive(grad, handle):
+                events.append("issue")
+                recv = torch.full_like(grad, float("nan"))
+
+                def wait():
+                    recv.copy_(grad)
+                    events.append("wait")
+
+                return recv, SimpleNamespace(current_stream_wait=wait)
+
+            owner.dispatcher.backend.combine_backward_async = receive
+
+        project = experts._projections
+
+        def projections(*args):
+            events.append("project")
+            return project(*args)
+
+        gen = torch.Generator().manual_seed(37)
+
+        def rand(*shape):
+            return torch.randn(*shape, generator=gen, dtype=torch.bfloat16, requires_grad=True)
+
+        ids = torch.tensor([[0, 2], [2, -1], [0, 1], [1, -1]])
+        if empty:
+            ids = ids[:0]
+        x = rand(len(ids), 16)
+        w = rand(*ids.shape).float().detach().requires_grad_()
+        banks = rand(4, 16, 32), rand(4, 16, 16), rand(4, 32), rand(4, 16)
+
+        def forward(x, w, gu, down, bg, bd):
+            return experts.GptOssExperts.apply(x, ids, w, gu, None, down, bg, None, bd, owner)
+
+        with (
+            patch.object(dispatcher, "deep_ep", lambda: SimpleNamespace(topk_idx_t=torch.int64)),
+            patch.object(experts, "grouped_product", segmented_product),
+            patch.object(experts, "_projections", projections),
+        ):
+            args = x, w, *banks
+            if checkpointed is None:
+                out = forward(*args)
+            else:
+                out = scoped_checkpoint_func(checkpoint)(forward, *args, use_reentrant=checkpointed)
+            out.backward(rand(*out.shape))
+        if empty:
+            assert [op for op, _, _ in transport] == [
+                "dispatch_forward",
+                "combine_forward",
+                "combine_backward",
+                "dispatch_backward",
+                "wait",
+            ]
+        return events, (out, *(t.grad for t in args))
+
+    _, expected = run(False)
+    events, actual = run(True)
+    if empty:
+        assert events == []
+    elif checkpointed is None:
+        assert events == ["project"]
+    else:
+        assert events == ["project", "issue", "project", "wait"]
+    for old, new in zip(expected, actual, strict=True):
+        if old is None:
+            assert new is None
+        else:
+            assert torch.equal(old, new)
+
+
+def test_projection_replay_overlaps_receive():
+    script = """
+import os
+os.environ["TRITON_INTERPRET"] = "1"
+from tests.cpu.parallelism.test_gpt_oss_experts import _check_projection_replay
+for checkpointed in (None, True, False):
+    for empty in (True, False):
+        _check_projection_replay(checkpointed, empty)
+print("REPLAY_RECEIVE_OK:")
+"""
+    assert probe_findings(script, "REPLAY_RECEIVE_OK:") == []
 
 
 @pytest.mark.parametrize("legacy", [True, False])

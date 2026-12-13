@@ -15,7 +15,6 @@ from triton.language.extra.libdevice import tanh
 
 from halo.env import env_flag
 from halo.kernels.bf16 import round_bf16
-from halo.kernels.cuda_nvrtc.experts import glu
 
 logger = logging.getLogger(__name__)
 
@@ -410,7 +409,8 @@ def _gptoss_launch(gate, up, combine, biases=(None, None, None), grad=None, *, a
     dg = gate.new_empty(gate.shape) if grad is not None else None
     du = gate.new_empty(up.shape) if grad is not None and not packed else None
     block = 1024
-    if rows and width and not glu(gate, up, y, grad, dg, du, biases=biases, clamp=(combine.alpha, combine.limit)):
+    # Use the same Triton sigmoid and gradient rounding during replay.
+    if rows and width:
         _gptoss_swiglu[(triton.cdiv(rows * width, block),)](
             gate,
             up,

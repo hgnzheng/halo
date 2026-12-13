@@ -130,7 +130,7 @@ def _probe(device):
             runtime.check_module(name, device, module, verify)
             checked[name] = module
         except (ImportError, OSError, RuntimeError, ValueError, TypeError, AttributeError, AssertionError) as exc:
-            logger.warning("Keeping native operations for %s on %s (%s)", name, device, exc)
+            logger.warning("Keeping native operations for %s on %s (%s)", name, device, exc, exc_info=True)
     return checked
 
 

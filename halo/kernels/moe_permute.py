@@ -7,7 +7,7 @@ import torch
 import triton
 import triton.language as tl
 
-from halo.kernels.cuda_nvrtc.experts import combine, scatter
+from halo.kernels.cuda_nvrtc.experts import combine
 from halo.kernels.histogram import sync_free_bincount
 
 _BLOCK_H = 1024
@@ -150,9 +150,12 @@ def gather_reduce_rows(
 ) -> torch.Tensor:
     """Sum each output row's ``top_k`` source rows (optionally weighted) through ``inv_map``."""
     if src.is_cuda:
-        result = combine(src, inv_map, weight, bias, groups)
-        if result is not None:
-            return result
+        # The NVRTC build disables contraction. Keep Triton's multiply-add
+        # for weighted rows, including underflow in products of tiny BF16 values.
+        if weight is None:
+            result = combine(src, inv_map, weight, bias, groups)
+            if result is not None:
+                return result
         return _gather_reduce(src, inv_map, weight, bias=bias, groups=groups)
     if bias is not None:
         src = src + bias.index_select(0, groups)
@@ -185,9 +188,7 @@ def weighted_unpermute_grads(grad_out, expert_out, weights, sorted_token_idx, *,
         accumulate = torch.promote_types(expert_out.dtype, torch.float32)
         grad_weights = (gathered.to(accumulate) * expert_out.to(accumulate)).sum(-1)
         return grad_expert, grad_weights.to(weights.dtype)
-    result = scatter(grad_out, expert_out, weights, sorted_token_idx, bias=bias, groups=groups)
-    if result is not None:
-        return result
+    # The router dot product sums each channel across tiles before reducing channels.
     n_sorted, hidden = sorted_token_idx.shape[0], grad_out.shape[-1]
     if grad_out.stride(-1) != 1:
         grad_out = grad_out.contiguous()

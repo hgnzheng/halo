@@ -1,6 +1,5 @@
 """Cross-rank safety of the NVRTC layer: cooperative grids stay off DeepEP's SMs, and a module runs only where every rank passed its probe."""
 
-from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -56,6 +55,9 @@ class _Driver:
     def __init__(self, cooperative=1):
         self.cooperative = cooperative
 
+    def cuCtxGetCurrent(self):  # noqa: N802
+        return 0, 1
+
     def cuCtxGetDevice(self):  # noqa: N802
         return 0, 0
 
@@ -69,8 +71,8 @@ class _Driver:
 def _module(monkeypatch, cooperative=1):
     module = object.__new__(runtime.Module)
     module.driver, module.device = _Driver(cooperative), torch.device("cuda", 0)
+    module.context = 1
     module._functions, module._capacities = {"route": None}, {}
-    monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
     monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: SimpleNamespace(multi_processor_count=132))
     monkeypatch.setitem(runtime.ep_sms, 0, 0)
     return module
