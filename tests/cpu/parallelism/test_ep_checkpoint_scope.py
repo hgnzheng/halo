@@ -188,5 +188,48 @@ def test_a_reentrant_layers_cache_dies_with_its_recompute():
     assert _alive(caches) == [], "a replay cache outlived the backward while the loss is still held"
 
 
+def test_reentrant_recompute_breaks_shared_container_autograd_cycle():
+    """A mutable container captured in a reentrant checkpoint closure and mutated by a later uncheckpointed layer
+    with a grad-tracking tensor must not form an uncollectable C++/Python reference cycle across steps."""
+    layer0 = nn.Linear(HIDDEN, HIDDEN)
+    layer1 = nn.Linear(HIDDEN, HIDDEN)
+    run = scoped_checkpoint_func(functools.partial(checkpoint, use_reentrant=True))
+
+    class _Container(dict):
+        pass
+
+    refs = []
+    for _ in range(4):
+        shared = _Container()
+        refs.append(weakref.ref(shared))
+        x = torch.randn(TOKENS, HIDDEN, requires_grad=True)
+
+        def ckpt_block(inp, *, container):
+            out = layer0(inp)
+            container["k0"] = out.detach()
+            return out
+
+        h = run(functools.partial(ckpt_block, container=shared), x)
+        # Uncheckpointed suffix layer stores a grad-tracking tensor referencing CheckpointFunctionBackward.
+        out = layer1(h)
+        shared["k1"] = out
+        out.sum().backward()
+        del shared, x, h, out
+        gc.collect()
+    assert [r() is None for r in refs] == [True] * len(refs)
+
+
+def test_scoped_checkpoint_keeps_target_under_retain_graph():
+    layer = nn.Linear(HIDDEN, HIDDEN)
+    run = scoped_checkpoint_func(functools.partial(checkpoint, use_reentrant=True))
+    x = torch.randn(TOKENS, HIDDEN, requires_grad=True)
+    loss = run(layer, x).sum()
+    loss.backward(retain_graph=True)
+    first_grad = layer.weight.grad.clone()
+    layer.zero_grad()
+    loss.backward()
+    torch.testing.assert_close(layer.weight.grad, first_grad, atol=0, rtol=0)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

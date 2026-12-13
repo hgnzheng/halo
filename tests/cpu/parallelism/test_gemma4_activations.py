@@ -507,5 +507,68 @@ def test_m1_preserves_h100_8k_safety_and_h200_headroom():
         assert bonus >= 18 * batch * length * 2816
 
 
+@pytest.mark.parametrize("retained", [0, 1, 3, 6])
+def test_gemma4_mixed_retention_does_not_leak_shared_kv_states(retained):
+    """Mixed reentrant checkpoint prefix + retained suffix must release Gemma4's KVSharingDict and all step
+    activations/masks on every step without leaking across steps."""
+    import gc
+    from transformers.models.gemma4.configuration_gemma4 import Gemma4TextConfig
+    from transformers.models.gemma4.modeling_gemma4 import Gemma4TextModel, KVSharingDict
+
+    cfg = Gemma4TextConfig(
+        vocab_size=128,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=6,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        num_global_key_value_heads=2,
+        head_dim=8,
+        global_head_dim=16,
+        attention_k_eq_v=True,
+        sliding_window=16,
+        layer_types=["sliding_attention"] * 5 + ["full_attention"],
+        enable_moe_block=False,
+        hidden_size_per_layer_input=0,
+        num_kv_shared_layers=0,
+    )
+    model = Gemma4TextModel(cfg).to(torch.bfloat16)
+    for layer in model.layers:
+        layer.experts = SimpleNamespace()
+    opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
+
+    def _live_storage_bytes_and_kv_dicts():
+        gc.collect()
+        seen = set()
+        total = 0
+        kv_dicts = 0
+        for obj in gc.get_objects():
+            obj_type = type(obj)
+            if obj_type is KVSharingDict:
+                kv_dicts += 1
+            elif obj_type is torch.Tensor and obj.device.type == "cpu":
+                storage = obj.untyped_storage()
+                ptr = storage.data_ptr()
+                if ptr not in seen:
+                    seen.add(ptr)
+                    total += storage.nbytes()
+        return total, kv_dicts
+
+    plan = sac.ActivationPlan(retained, 0, 1)
+    history = []
+    with sac.decoder_retention(model.layers, plan, 70 * GIB):
+        for _ in range(4):
+            ids = torch.randint(0, 128, (1, 32))
+            out = model(input_ids=ids, use_cache=False)
+            loss = out.last_hidden_state.sum()
+            loss.backward()
+            opt.step()
+            opt.zero_grad(set_to_none=True)
+            del ids, out, loss
+            history.append(_live_storage_bytes_and_kv_dicts())
+    assert all(kv == 0 for _, kv in history), f"leaked KVSharingDict instances: {history}"
+    assert history[-1][0] == history[0][0], f"per-step tensor storage grew across steps: {history}"
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

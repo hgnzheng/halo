@@ -112,14 +112,29 @@ def scoped_checkpoint_func(inner: Callable, *, replay_ep: bool = True) -> Callab
     @functools.wraps(inner)
     def scoped(function: Callable, *args, **kwargs):
         scope = RecomputeScope(replay_ep=replay_ep)
+        target: Callable | None = function
 
         def in_scope(*call_args, **call_kwargs):
+            nonlocal target
             # Only a reentrant checkpoint discards the first autograd graph. A
             # second dispatch would invalidate a non-reentrant backward handle.
+            current = target
+            if current is None:
+                raise RuntimeError("Checkpoint recompute target was already released")
             with scope:
                 if not replay_ep and not scope.is_recompute and torch.is_grad_enabled():
                     raise RuntimeError("Uncached expert exchange requires a reentrant checkpoint")
-                return function(*call_args, **call_kwargs)
+                try:
+                    return current(*call_args, **call_kwargs)
+                finally:
+                    # A reentrant CheckpointFunction keeps ``in_scope`` alive on its C++ autograd node until the node
+                    # is freed. If ``target`` closes over a shared mutable container (such as Gemma 4's
+                    # ``shared_kv_states``) that a later uncheckpointed layer mutates with grad-tracked tensors, the
+                    # C++ autograd graph -> CheckpointFunction -> in_scope -> target -> container -> tensor -> grad_fn
+                    # cycle cannot be collected by Python's GC and leaks every step. Release ``target`` once the
+                    # recompute finishes unless the graph is retained for another backward.
+                    if scope.is_recompute and not torch._C._autograd._get_current_graph_task_keep_graph():
+                        target = None
 
         return inner(in_scope, *args, **kwargs)
 
