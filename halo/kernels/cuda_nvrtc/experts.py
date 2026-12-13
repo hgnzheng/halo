@@ -6,7 +6,7 @@ from halo.kernels.cuda_nvrtc.runtime import warmed
 
 
 def _rows(*args):
-    # Each load is four adjacent BF16 elements, even for a view into a wider projection.
+    # An eight-channel transfer can split into two aligned groups of four on sliced views.
     return all(
         t.dtype == torch.bfloat16
         and t.stride(-1) == 1
@@ -17,10 +17,6 @@ def _rows(*args):
         for t in args
         if t is not None
     )
-
-
-def _grid(t):
-    return (t.numel() + 1023) // 1024
 
 
 def permute(x, ids, weights, experts, counts, *, packed=False, fp=False):
@@ -110,7 +106,7 @@ def combine(y, inverse, gates=None, bias=None, groups=None):
         y.stride(0),
         int(gates is not None and gates.dtype == torch.float32),
     )
-    module.launch("combine", _grid(out), 256, args)
+    module.launch("combine", len(out), 256, args)
     return out
 
 
@@ -119,6 +115,7 @@ def scatter(grad, y, gates, idx, *, packed_k=0, bias=None, groups=None):
     if (
         module is None
         or y is None
+        or not 0 <= len(grad) * packed_k <= 2**32
         or not _rows(grad, y, bias)
         or not _valid_weights(gates)
         or (bias is not None and (groups is None or not bias.is_contiguous()))
@@ -133,7 +130,7 @@ def scatter(grad, y, gates, idx, *, packed_k=0, bias=None, groups=None):
     module.launch(
         "scatter_grad",
         len(y),
-        256,
+        128,
         (
             grad,
             y,
@@ -193,5 +190,5 @@ def glu(gate, up, y, grad=None, dg=None, du=None, *, biases=(None, None, None), 
         float(alpha),
         float(limit),
     )
-    module.launch("glu", (len(gate) * width + 1023) // 1024, 256, args)
+    module.launch("glu", len(gate), 256, args)
     return True

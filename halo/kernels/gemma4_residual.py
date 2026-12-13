@@ -10,6 +10,7 @@ from triton.language.extra.cuda.libdevice import tanh
 
 from halo.kernels.cuda_nvrtc.runtime import warmed
 from halo.kernels.gemma4_tiled_ce import linear_backward
+from halo.kernels.lowp.gemma4_dense import start_dense_backward
 
 
 @triton.jit
@@ -54,52 +55,55 @@ def _residual(
     i = tl.arange(0, BLOCK)
     valid = i < H
     pid = tl.program_id(0)
-    w = tl.load(W + i, valid, 0.0).to(tl.float32)
     scalar = tl.load(Scalar).to(tl.float32)
-    if PAIR:
-        wa = tl.load(Wa + i, valid, 0.0).to(tl.float32)
-        wb = tl.load(Wb + i, valid, 0.0).to(tl.float32)
-    dw = tl.zeros((BLOCK,), tl.float32)
     dwa = tl.zeros((BLOCK,), tl.float32)
     dwb = tl.zeros((BLOCK,), tl.float32)
-    for r in range(pid, rows, tl.num_programs(0)):
+    # Reload weights at use so the paired backward can keep the same four-warp reduction.
+    for r in tl.range(pid, rows, tl.num_programs(0), disable_licm=BACK, num_stages=1):
         off = r * H + i
         a = tl.load(A + off, valid, 0.0).to(tl.float32)
         if PAIR:
             b = tl.load(B + off, valid, 0.0).to(tl.float32)
             ua, ia = _rms(a, eps, H)
             ub, ib = _rms(b, eps, H)
+            wa = tl.load(Wa + i, valid, 0.0).to(tl.float32)
+            wb = tl.load(Wb + i, valid, 0.0).to(tl.float32)
             a = _bf16(_bf16(ua * wa) + _bf16(ub * wb))
         u, inv = _rms(a, eps, H)
+        w = tl.load(W + i, valid, 0.0).to(tl.float32)
         if BACK:
             dy = _bf16(tl.load(Grad + off, valid, 0.0).to(tl.float32) * scalar)
             tl.store(Dr + off, dy, valid)
-            dw += dy * u
+            # Each program owns one FP32 partial. Only later rows read its previous contribution.
+            base = Partial + pid * H + i
+            dw = tl.load(base, valid & (r != pid), 0.0)
+            tl.store(base, dw + dy * u, valid)
             dx = _rms_grad(dy, w, u, inv, H)
             if PAIR:
                 g = _bf16(dx)
                 dwa += g * ua
                 dwb += g * ub
+                wa = tl.load(Wa + i, valid, 0.0, volatile=True).to(tl.float32)
                 dx = _rms_grad(g, wa, ua, ia, H)
+                wb = tl.load(Wb + i, valid, 0.0, volatile=True).to(tl.float32)
                 tl.store(Db + off, _rms_grad(g, wb, ub, ib, H), valid)
             tl.store(Da + off, dx, valid)
         else:
             residual = tl.load(R + off, valid, 0.0).to(tl.float32)
             tl.store(Out + off, _bf16(residual + _bf16(u * w)) * scalar, valid)
-    if BACK:
+    if BACK and PAIR:
         base = Partial + pid * H + i
-        tl.store(base, dw, valid)
-        if PAIR:
-            step = tl.num_programs(0) * H
-            tl.store(base + step, dwa, valid)
-            tl.store(base + 2 * step, dwb, valid)
+        step = tl.num_programs(0) * H
+        tl.store(base + step, dwa, valid)
+        tl.store(base + 2 * step, dwb, valid)
 
 
 class GemmaResidual(torch.autograd.Function):
     """One or two feed-forward branches. Recompute their normalization in registers for backward."""
 
     @staticmethod
-    def forward(ctx, a, b, residual, wa, wb, w, scalar, eps, pool=None):
+    def forward(ctx, a, b, residual, wa, wb, w, scalar, eps, pool=None, overlap=False):
+        ctx.overlap = overlap
         ctx.pool = pool if b is not None and getattr(pool, "branch_backward", False) else None
         a = a.contiguous()
         b = b.contiguous() if b is not None else None
@@ -143,6 +147,8 @@ class GemmaResidual(torch.autograd.Function):
         run = _backward_segment(ctx.params, ctx.module, getattr(ctx, "shape", None))
         inputs = a, b, wa, wb, w, scalar, grad.contiguous()
         grads = run(*inputs) if ctx.pool is None else ctx.pool.run(run, *inputs)
+        if ctx.overlap:
+            start_dense_backward(a, grads[0])
         return *grads, None, None, *([None] * (len(ctx.needs_input_grad) - 8))
 
 

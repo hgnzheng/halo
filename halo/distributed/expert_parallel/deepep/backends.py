@@ -49,6 +49,7 @@ _warned_env: set = set()
 # Keys apart the private per-layer arenas built when sharing is off.
 _arena_serial = itertools.count()
 _deepep_env_configured = False
+_reserved_sms: dict[int | None, int] = {}
 
 
 @lru_cache(maxsize=1)
@@ -62,6 +63,9 @@ def deep_ep_available() -> bool:
     try:
         deep_ep()
     except (ImportError, OSError):
+        return False
+    except RuntimeError as exc:
+        logger.warning("DeepEP initialization failed: %s", exc)
         return False
     return True
 
@@ -89,6 +93,14 @@ class _Arena:
         self.buffer = None
         self._users = 0
         self.num_sms = 0
+        self.device_index = None
+
+    def reserve_sms(self, count: int) -> None:
+        # A shared buffer must accommodate the largest reservation across its users.
+        if count > self.num_sms:
+            self.device_index = torch.cuda.current_device() if torch.cuda.is_available() else None
+            self.num_sms = count
+            _reserved_sms[self.device_index] = max(count, _reserved_sms.get(self.device_index, 0))
 
     @classmethod
     def is_shared(cls) -> bool:
@@ -124,6 +136,14 @@ class _Arena:
     def _free(self) -> None:
         """Destroy every buffer this arena holds (collective; host-aligned callers only)."""
         _Arena._registry.pop(self.key, None)
+        if self.num_sms:
+            remaining = max(
+                (a.num_sms for a in _Arena._registry.values() if a.device_index == self.device_index), default=0
+            )
+            if remaining:
+                _reserved_sms[self.device_index] = remaining
+            else:
+                _reserved_sms.pop(self.device_index, None)
         _destroy(self._owned_buffers())
         self.buffer = None
 
@@ -275,7 +295,6 @@ class _ElasticBackend(DeepEPBackend):
 
     def __init__(self, dispatcher: DeepEPDispatcher):
         super().__init__(dispatcher)
-        self._resolved_num_sms = 0
         self._num_topk = 0
         self._resolved_num_sms = 0
         self._padded_hidden = padded_wire_hidden(dispatcher.hidden_dim)
@@ -308,7 +327,7 @@ class _ElasticBackend(DeepEPBackend):
         built = self._arena.ensure(target)
         self._num_topk = num_topk
         self._resolved_num_sms = self._resolve_num_sms(num_topk)
-        self._arena.num_sms = self._resolved_num_sms
+        self._arena.reserve_sms(self._resolved_num_sms)
         if built:
             self._log_built(self._arena.capacity, deterministic)
 
@@ -493,8 +512,9 @@ class _LegacyBackend(DeepEPBackend):
         # The byte size is the whole shape: it already folds in hidden, ep_size and the SM pin.
         self._arena = _LegacyArena.acquire(d.dispatch_group, num_nvl_bytes)
         self._resolved_num_sms = resolved_sms
-        self._arena.num_sms = resolved_sms
-        if self._arena.ensure():
+        built = self._arena.ensure()
+        self._arena.reserve_sms(resolved_sms)
+        if built:
             logger.info(
                 f"DeepEP legacy Buffer (intranode CUDA-IPC, shared by every MoE layer): "
                 f"ep_size={d.ep_size}, hidden={d.hidden_dim}, num_nvl_bytes={num_nvl_bytes:,} "
@@ -660,9 +680,9 @@ def free_retired_ep_buffers() -> int:
     return sum(arena.free_retired() for arena in list(_Arena._registry.values()))
 
 
-def resolved_deepep_sms() -> int:
-    """Return SMs reserved by active DeepEP arenas (or explicit HALO_DEEPEP_NUM_SMS pin)."""
-    return max((arena.num_sms for arena in _Arena._registry.values()), default=0) or DEEPEP_NUM_SMS
+def resolved_deepep_sms(device_index=None) -> int:
+    """Read the largest live reservation on this device, or the explicit pin before buffer setup."""
+    return _reserved_sms.get(device_index, DEEPEP_NUM_SMS)
 
 
 register_reserved_sms_provider(resolved_deepep_sms)

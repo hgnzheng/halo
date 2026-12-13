@@ -8,6 +8,7 @@ import pytest
 import torch
 import torch.distributed as dist
 
+from halo.distributed.expert_parallel.deepep import backends
 from halo.distributed.expert_parallel.deepep.collective_ep import CollectiveEP
 from halo.distributed.expert_parallel.deepep.dispatcher import DeepEPDispatcher
 from halo.kernels.gemma4_retention import plan_retention
@@ -31,6 +32,18 @@ PROFILES = [
 
 def profile(sm, sms, gib, peer, **kwargs):
     return json.dumps(dict(sm=sm, sms=sms, p2p=peer, total_bytes=gib * GIB, **kwargs))
+
+
+def test_deepep_initialization_error_selects_collectives(monkeypatch):
+    def unavailable():
+        raise RuntimeError("DeepEP initialization failed")
+
+    monkeypatch.setattr(backends, "deep_ep", unavailable)
+    monkeypatch.setenv(KEY, profile(*PROFILES[0]))
+    cfg = SimpleNamespace(dispatch_ep_group=None, ep_size=2, spans_domains=False, ep_buffer_backend="auto")
+    dispatcher = DeepEPDispatcher(cfg, 4, 3)
+    assert isinstance(dispatcher.backend, CollectiveEP)
+    assert not dispatcher.hopper_ep
 
 
 def test_live_constraints():

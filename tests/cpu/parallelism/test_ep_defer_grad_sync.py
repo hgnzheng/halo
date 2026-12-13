@@ -331,6 +331,7 @@ def test_the_fsdp_norm_reduce_falls_back_to_the_stage_not_the_world():
         _tp_sharded_plain_param_ids=lambda: set(),
         _fsdp_shard_group=lambda mesh: pytest.fail("no DTensor param exists to derive a group from"),
     )
+    host._packed_ep_norm = MethodType(DistributedTrainerMixin._packed_ep_norm, host)
     host._bucket_grad_shards = MethodType(DistributedTrainerMixin._bucket_grad_shards, host)
     groups: list = []
     with patch(

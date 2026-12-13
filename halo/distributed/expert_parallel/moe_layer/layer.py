@@ -14,6 +14,7 @@ import torch.nn as nn
 
 from halo.distributed.expert_parallel.config import EPConfig
 from halo.distributed.expert_parallel.deepep.dispatcher import DeepEPDispatcher
+from halo.distributed.expert_parallel.moe_layer.backward_overlap import GemmaExpertBlock
 from halo.distributed.expert_parallel.moe_layer.balancing_bias import EPBalancingBiasMixin
 from halo.distributed.expert_parallel.moe_layer.compute import EPExpertComputeMixin
 from halo.distributed.expert_parallel.moe_layer.expert_lora import EPExpertLoraMixin
@@ -330,8 +331,6 @@ class EPMoELayerBase(
         flat = self._rank_uniform_dispatch_input(flat, weights)
 
         if self._use_backward_overlap(flat, weights):
-            from halo.distributed.expert_parallel.moe_layer.backward_overlap import GemmaExpertBlock
-
             with self._perf("ep.expert_block"):
                 args = (flat, experts, weights, self.gate_up_proj, self.down_proj, self)
                 if not torch.is_grad_enabled():

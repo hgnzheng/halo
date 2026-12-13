@@ -285,8 +285,14 @@ class EPExpertComputeMixin:
         if self._can_use_fused_packed_moe_tail(sorted_tokens) and sorted_weights.requires_grad:
             recompute, lease = expert_output_admission(sorted_tokens.numel(), sorted_tokens.element_size(), input_tokens)
         if ledger is not None:
-            ledger.experts.append(dict(received_rows=tokens.shape[0], assignments=sorted_tokens.shape[0],
-                                       recompute=recompute, overlap=False))
+            ledger.experts.append(
+                {
+                    "received_rows": tokens.shape[0],
+                    "assignments": sorted_tokens.shape[0],
+                    "recompute": recompute,
+                    "overlap": False,
+                }
+            )
         with torch.amp.autocast("cuda", dtype=output_dtype):
             if recompute or lease is not None:
                 gate_up = self._expert_base_proj(sorted_tokens, "gate_up_proj", offs, output_dtype)

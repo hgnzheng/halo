@@ -1,19 +1,22 @@
 """Run the same vector loads, stores and arithmetic on CPU. One host thread per CUDA lane."""
 
-from contextlib import nullcontext
 import ctypes
 import shutil
 import subprocess
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 import torch
 
+from halo.distributed.expert_parallel.deepep import backends as backends_mod
+from halo.distributed.expert_parallel.families import gemma4 as gemma4_family
 from halo.env import cuda_nvrtc_enabled
 from halo.kernels import gemma4_residual
 from halo.kernels.cuda_nvrtc import experts, runtime, startup
 from halo.optimizers import adamw_bf16
+from halo.runtime.consensus import rank_min
 
 _HOST = r"""
 #include <algorithm>
@@ -80,13 +83,13 @@ int __reduce_add_sync(unsigned, int x) {
     return sum;
 }
 #include "experts.cu"
-extern "C" void run(void (*invoke)(void**), void** args, int blocks) {
-    pthread_barrier_init(&barrier,nullptr,256);
+extern "C" void run(void (*invoke)(void**), void** args, int blocks, int threads) {
+    pthread_barrier_init(&barrier,nullptr,threads);
     gridDim.x=blocks;
     for(int b=0;b<blocks;++b) {
         blockIdx.x=b;
         std::vector<std::thread> pool;
-        for(int t=0;t<256;++t)
+        for(int t=0;t<threads;++t)
             pool.emplace_back([=](){threadIdx.x=t;invoke(args);});
         for(auto& thread:pool) thread.join();
     }
@@ -112,7 +115,8 @@ class Host:
         self.lib = lib
 
     def launch(self, name, blocks, threads, args, *, cooperative=False):
-        assert threads == 256 and (not cooperative or blocks == 1)
+        assert threads == (128 if name == "scatter_grad" else 256)
+        assert not cooperative or blocks == 1
         values = [
             ctypes.c_void_p(t.data_ptr() if t is not None else 0)
             if isinstance(t, torch.Tensor) or t is None
@@ -122,7 +126,7 @@ class Host:
             for t in args
         ]
         table = (ctypes.c_void_p * len(args))(*(ctypes.addressof(v) for v in values))
-        self.lib.run(getattr(self.lib, "host_" + name), table, blocks)
+        self.lib.run(getattr(self.lib, "host_" + name), table, blocks, threads)
 
     def capacity(self, name, threads):
         return 1
@@ -245,6 +249,19 @@ def test_permute_and_reverse(packed, fp, monkeypatch, host):
     torch.testing.assert_close(dw.float(), ref_dw.float())
 
 
+@pytest.mark.parametrize("offset", [0, 4])
+def test_scatter_preserves_four_channel_sums_and_tail(monkeypatch, host, offset):
+    monkeypatch.setattr(experts, "warmed", lambda *_: host)
+    y = torch.zeros(2, 1032, dtype=torch.bfloat16)[:, offset : offset + 1028]
+    # Summing eight consecutive channels first would lose the one at column four.
+    y[:, 0], y[:, 4], y[:, 1024] = 2**30, 1, -(2**30)
+    grad = torch.ones_like(y)
+    grad[:, -1] = 3
+    de, dw = experts.scatter(grad, y, torch.ones(2), torch.tensor([1, 2]), packed_k=2)
+    assert torch.equal(de, grad)
+    assert torch.equal(dw, torch.tensor([[0.0, 1.0], [1.0, 0.0]]))
+
+
 @pytest.mark.parametrize("clamp,interleaved", [(None, False), ((1.702, 2.0), False), ((1.702, 2.0), True)])
 def test_glu_reconstruction(host, monkeypatch, clamp, interleaved):
     monkeypatch.setattr(experts, "warmed", lambda *_: host)
@@ -341,9 +358,6 @@ def test_residual_and_norm_gradients(monkeypatch, host, pair):
 
 
 def test_startup_cross_rank_min_vote_declines_divergent_unit(monkeypatch, host):
-    from halo.distributed.expert_parallel.families import gemma4 as gemma4_family
-    from halo.runtime.consensus import rank_min
-
     device = torch.device("cpu")
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _: (9, 0))
     monkeypatch.setattr(runtime, "_warmed_modules", {})
@@ -439,17 +453,18 @@ def test_cooperative_capacity_respects_deepep_reserved_sms(monkeypatch):
     module._sm_count = None
 
     reserved = [0]
-    monkeypatch.setattr(runtime, "_reserved_sms_provider", lambda: reserved[0])
+    monkeypatch.setattr(runtime, "_reserved_sms_provider", lambda device_index: reserved[0])
 
     assert module.capacity("route", 256) == 4 * 132
     reserved[0] = 24
     assert module.capacity("route", 256) == 4 * (132 - 24)
     reserved[0] = 80
     assert module.capacity("route", 256) == 4 * (132 - 80)
+    # No safe cooperative grid remains when communication reserves every SM.
     reserved[0] = 132
-    assert module.capacity("route", 256) == 4
+    assert module.capacity("route", 256) == 0
     reserved[0] = 200
-    assert module.capacity("route", 256) == 4
+    assert module.capacity("route", 256) == 0
     # per_sm occupancy is queried once and cached while SM reservation stays live.
     assert occupancy_calls == [(b"route", 256)]
 
@@ -461,8 +476,6 @@ def test_cooperative_capacity_respects_deepep_reserved_sms(monkeypatch):
 
 
 def test_deepep_backends_drive_cooperative_sm_reservation(monkeypatch):
-    from halo.distributed.expert_parallel.deepep import backends as backends_mod
-
     class _FakeElastic:
         def __init__(self, group, *, num_max_tokens_per_rank, **kwargs):
             self.capacity = num_max_tokens_per_rank

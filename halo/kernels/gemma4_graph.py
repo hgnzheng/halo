@@ -16,9 +16,11 @@ class _DenseGraph:
         # buffers and refresh every input, including weights, on every replay.
         self.inputs = tuple(torch.empty_like(x, memory_format=torch.contiguous_format) for x in inputs)
         torch._foreach_copy_(self.inputs, inputs)
+        self.pending = None
         self.graph = torch.cuda.CUDAGraph()
         stream = torch.cuda.Stream(device=inputs[0].device)
         replay_stream = torch.cuda.current_stream(inputs[0].device)
+        self.owner = replay_stream
         stream.wait_stream(replay_stream)
         try:
             with torch.cuda.stream(stream):
@@ -35,10 +37,37 @@ class _DenseGraph:
         for out in self.outputs:
             out.record_stream(replay_stream)
 
+    def start(self, inputs, side):
+        # Stage live FSDP tensors on their owner stream. Only private graph buffers cross streams.
+        torch._foreach_copy_(self.inputs, inputs)
+        current = torch.cuda.current_stream(inputs[0].device)
+        side.wait_stream(current)
+        try:
+            with torch.cuda.stream(side):
+                self.graph.replay()
+                self.pending = side.record_event()
+        except BaseException:
+            current.wait_stream(side)
+            raise
+        return self.pending
+
+    def finish(self, event=None):
+        # An abandoned backward can leave a launch pending. Drain it before reusing the slot.
+        pending, self.pending = self.pending, None
+        if pending is not None:
+            self.owner.wait_event(pending)
+            if event is pending:
+                return self.copy_outputs()
+        return None
+
     def replay(self, inputs, live=None):
+        self.finish()
         if inputs is not None:
             torch._foreach_copy_(self.inputs, inputs)
         self.graph.replay()
+        return self.copy_outputs(live)
+
+    def copy_outputs(self, live=None):
         # The next layer overwrites the same slots before backward consumes these results.
         if live is None:
             live = tuple(torch.empty_like(output) for output in self.outputs)
@@ -74,7 +103,14 @@ class DenseGraphPool:
     def admits(self, shape):
         return not self._disabled and self.supports_shape(shape, self.byte_budget)
 
+    def drain(self):
+        # A failed routed backward may skip the dense consumer entirely.
+        for slot in self._slots.values():
+            if getattr(slot, "pending", None) is not None:
+                slot.finish()
+
     def _disable(self):
+        self.drain()
         self._slots.clear()
         self._charged = 0
         self._disabled = True
@@ -90,7 +126,28 @@ class DenseGraphPool:
             return None
         return self
 
-    def run(self, op, *inputs, live=None):
+    @staticmethod
+    def _key(op, inputs):
+        device = inputs[0].device
+        stream = torch.cuda.current_stream(device)
+        return op, device, stream.cuda_stream, tuple((x.shape, x.dtype) for x in inputs)
+
+    def start_backward(self, op, side, *inputs):
+        if self._disabled or torch.cuda.is_current_stream_capturing():
+            return None
+        slot = self._slots.get(self._key(op, inputs))
+        if slot is not None and slot.pending is None:
+            try:
+                event = slot.start(inputs, side)
+            except torch.OutOfMemoryError:
+                self._disable()
+                return None
+            if getattr(self, "counts", None) is not None:
+                self.counts["parallel_backward"] += 1
+            return event
+        return None
+
+    def run(self, op, *inputs, live=None, event=None):
         def eager():
             if live is None:
                 return op(*inputs)
@@ -99,8 +156,7 @@ class DenseGraphPool:
         if self._disabled or self._batch_shape is None or torch.cuda.is_current_stream_capturing():
             return eager()
         device = inputs[0].device
-        stream = torch.cuda.current_stream(device)
-        key = (op, device, stream.cuda_stream, tuple((x.shape, x.dtype) for x in inputs))
+        key = self._key(op, inputs)
         slot = self._slots.get(key)
         if slot is None:
             # Allow two more input sets for outputs and intermediate activations.
@@ -139,7 +195,9 @@ class DenseGraphPool:
         else:
             refresh = inputs
         try:
-            result = slot.replay(refresh, live)
+            result = slot.finish(event) if event is not None else None
+            if result is None:
+                result = slot.replay(refresh, live)
         except torch.OutOfMemoryError:
             # The first capture already copied its inputs. Retry with the original tensors.
             self._disable()

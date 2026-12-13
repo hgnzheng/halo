@@ -164,8 +164,8 @@ def _encode(column, encoder, eos, include_mask, workers, byte_fallback):
         return _finish(_native_ids(encoder, strings, parallel=not byte_fallback), eos)
 
     dense = None
-    if not byte_fallback and column.nbytes >= 16 << 20:
-        dense = encode_batches(column, encoder, eos, workers)
+    if column.nbytes >= 16 << 20:
+        dense = encode_batches(column, encoder, eos, workers, byte_fallback=byte_fallback)
     if dense is not None:
         arrays = [dense]
     elif byte_fallback:

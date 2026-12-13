@@ -1,9 +1,9 @@
 """Exercise the two Gemma stream joins with CPU tensors and ordered launch traces."""
 
+import weakref
 from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import patch
-import weakref
 
 import pytest
 import torch

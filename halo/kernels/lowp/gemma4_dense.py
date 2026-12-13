@@ -195,13 +195,28 @@ class _SharedGeGLU(torch.autograd.Function):
             counts["graph_forward"] += pool.replays - previous
         ctx.save_for_backward(flat, gate, up, down, gu)
         ctx.pool = pool
+        ctx.side = dense_stream
+        ctx.event = None
         return y.view_as(x)
 
     @staticmethod
     @once_differentiable
     def backward(ctx, dy):
-        dx, dg, du, dd = ctx.pool.run(_mlp_backward, dy.reshape(-1, dy.shape[-1]), *ctx.saved_tensors)
+        inputs = dy.reshape(-1, dy.shape[-1]), *ctx.saved_tensors
+        event, ctx.event = ctx.event, None
+        dx, dg, du, dd = ctx.pool.run(_mlp_backward, *inputs, event=event)
         return dx.view_as(dy), dg, du, dd, None, None
+
+
+def start_dense_backward(dense, grad):
+    """Only the fused residual consumes this projection. Its first gradient is the complete dense seed."""
+    node = dense.grad_fn
+    if (
+        isinstance(node, _SharedGeGLU._backward_cls)
+        and node.side is not None
+        and not torch._C._autograd._get_current_graph_task_keep_graph()
+    ):
+        node.event = node.pool.start_backward(_mlp_backward, node.side, grad.flatten(0, 1), *node.saved_tensors)
 
 
 def _plain_projection(layer):

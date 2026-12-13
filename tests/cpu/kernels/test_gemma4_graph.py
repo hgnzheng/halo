@@ -147,6 +147,60 @@ def test_replay_refreshes_weights_and_copies_outputs():
     assert torch.equal(b, x @ weight.T)
 
 
+@pytest.mark.parametrize("finish", ["consume", "abandon", "disable", "teardown", "error", "oom"])
+def test_backward_replay_is_joined_once(monkeypatch, finish):
+    calls = []
+    done = object()
+    owner = SimpleNamespace(cuda_stream=1, wait_event=calls.append, wait_stream=lambda stream: calls.append("error"))
+    side = SimpleNamespace(wait_stream=lambda stream: calls.append("fork"), record_event=lambda: done)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: owner)
+    monkeypatch.setattr(torch.cuda, "stream", lambda stream: nullcontext())
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    x = torch.arange(5.0)
+    pool = graph.DenseGraphPool()
+    pool.for_shape((1, 5))
+    assert pool.start_backward(torch.neg, side, x) is None
+    slot = object.__new__(graph._DenseGraph)
+    slot.owner = owner
+    slot.pending = None
+    slot.inputs, slot.outputs = (x.clone(),), (x.clone(),)
+
+    def launch():
+        calls.append("launch")
+        if finish == "oom":
+            raise torch.OutOfMemoryError()
+        if finish == "error":
+            raise RuntimeError("replay failed")
+        slot.outputs[0].copy_(-slot.inputs[0])
+
+    slot.graph = SimpleNamespace(replay=launch)
+    pool._slots[pool._key(torch.neg, (x,))] = slot
+    if finish == "oom":
+        assert pool.start_backward(torch.neg, side, x) is None and pool._disabled
+        assert calls == ["fork", "launch", "error"]
+        return
+    if finish == "error":
+        with pytest.raises(RuntimeError, match="replay failed"):
+            pool.start_backward(torch.neg, side, x)
+        assert calls == ["fork", "launch", "error"]
+        return
+    event = pool.start_backward(torch.neg, side, x)
+    assert event is done and pool.start_backward(torch.neg, side, x) is None
+    assert calls == ["fork", "launch"]
+    if finish == "teardown":
+        pool.drain()
+        pool.drain()
+        assert slot.pending is None and not pool._disabled
+    elif finish == "disable":
+        pool.for_shape((2, 5))
+        assert not pool._slots
+    else:
+        seed = x if finish == "consume" else x + 1
+        (y,) = pool.run(torch.neg, seed, event=event if finish == "consume" else None)
+        assert torch.equal(y, -seed) and y.data_ptr() != slot.outputs[0].data_ptr()
+    assert calls == ["fork", "launch", done] + (["launch"] if finish == "abandon" else [])
+
+
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_packed_mlp_gradients_match_separate_projections(monkeypatch, dtype):
     # Emulate just the Triton pointwise kernels. Check both dense backward branches and dW.

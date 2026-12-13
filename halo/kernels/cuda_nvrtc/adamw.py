@@ -1,6 +1,7 @@
 """One cooperative CUDA launch for a complete gradient set or one ordinary launch after a distributed norm."""
 
 import ctypes
+import functools
 import math
 from collections.abc import Sequence
 from typing import NamedTuple
@@ -163,49 +164,78 @@ def bucket_norm_sq(shards):
     return _launch(module, shards, rows, tiles, (0.0,) * 8, None, None, 0.0, norm_only=True)
 
 
-def step_with_scale_(module, updates, hparams, scale, skip, divisor):
-    """Consume the trainer's globally reduced clip coefficient. Never infer it from local shards."""
+def _device_table(rows, device):
+    return torch.tensor(rows, dtype=torch.int64, device="cpu", pin_memory=True).to(device, non_blocking=True)
+
+
+def _mark_updated(updates):
+    # CUDA driver stores bypass ATen. Invalidate every cached reader, including on a device-side skip.
+    torch.autograd.graph.increment_version([t for u in updates for t in (u.param, u.exp_avg, u.exp_avg_sq)])
+
+
+def _scaled_rows(updates, scale, skip):
     device = updates[0].param.device
     if any(
         t is not None
         and (type(t) is not Tensor or t.device != device or t.dtype != dt or t.numel() != 1 or t.is_neg())
         for t, dt in ((scale, torch.float32), (skip, torch.bool))
     ):
-        return False
+        return None
     try:
         rows, tiles = _descriptors(updates, scale, skip)
     except ValueError:
-        return False
-    if not tiles:
-        return False
-    return (
-        _launch(module, updates, rows, tiles, hparams, None, skip, 0.0, deferred=True, scale=scale, divisor=divisor)
-        is not None
-    )
+        return None
+    return (rows, tiles) if tiles else None
 
 
-def _launch(
-    module,
-    updates,
-    rows,
-    tiles,
-    hparams,
-    global_norm,
-    skip,
-    max_norm,
-    *,
-    deferred=False,
-    scale=None,
-    divisor=1,
-    norm_only=False,
-):
+def step_with_scale_(module, updates, hparams, scale, skip, divisor):
+    """Consume the trainer's globally reduced clip coefficient. Never infer it from local shards."""
+    table = _scaled_rows(updates, scale, skip)
+    if table is None:
+        return False
+    return _launch_scaled(module, updates, *table, hparams, scale, skip, divisor)
+
+
+def _launch_scaled(module, updates, rows, tiles, hparams, scale, skip, divisor):
+    device = updates[0].param.device
+    with torch.cuda.device(device):
+        table = _device_table(rows, device)
+        args = (table, len(rows), ctypes.c_uint64(tiles), scale, 1.0 / divisor, skip, *map(float, hparams))
+        module.launch("scaled_adamw", min(tiles, 2**31 - 1), _TILE // 8, args)
+    _mark_updated(updates)
+    return True
+
+
+def unit_launches(module, units, hparams, scale, skip, divisor):
+    """Validate ``units`` (lists of updates) as one set, as :func:`step_with_scale_` would, and return one
+    ``(index, launch)`` per nonempty unit over its slice of the same descriptor table, or None where the single launch
+    would decline. The scaled update is pointwise per tile and draws noise per parameter, so slicing changes no value."""
+    table = _scaled_rows([u for unit in units for u in unit], scale, skip)
+    if table is None:
+        return None
+    rows, start, launches = table[0], 0, []
+    for index, unit in enumerate(units):
+        part = [list(row) for row in rows[start : start + sum(1 for u in unit if u.param.numel())]]
+        if not part:
+            continue
+        start += len(part)
+        first = part[0][5]
+        for row in part:
+            row[5] -= first
+        tiles = sum((row[4] + _TILE - 1) // _TILE for row in part)
+        launch = functools.partial(_launch_scaled, module, unit, part, tiles, hparams, scale, skip, divisor)
+        launches.append((index, launch))
+    return launches
+
+
+def _launch(module, updates, rows, tiles, hparams, global_norm, skip, max_norm, *, norm_only=False):
     device = updates[0].device if norm_only else updates[0].param.device
     with torch.cuda.device(device):
-        cooperative = global_norm is None and not deferred
+        cooperative = global_norm is None
         blocks = min(tiles, module.capacity("clip_adamw", _THREADS)) if cooperative else min(tiles, 2**31 - 1)
         if not blocks:
             return None
-        table = torch.tensor(rows, dtype=torch.int64, device="cpu", pin_memory=True).to(device, non_blocking=True)
+        table = _device_table(rows, device)
         partial = torch.empty(blocks if cooperative else 0, dtype=torch.float32, device=device)
         norm = torch.empty((), dtype=torch.float32, device=device)
         args = (
@@ -218,13 +248,9 @@ def _launch(
             skip,
             float(max_norm),
             *map(float, hparams),
-            scale,
-            1.0 / divisor,
-            2 if norm_only else int(deferred),
+            int(norm_only),
         )
         module.launch("clip_adamw", blocks, _THREADS, args, cooperative=cooperative)
-    if norm_only:
-        return norm
-    # CUDA driver stores bypass ATen. Invalidate every cached reader, including on a device-side skip.
-    torch.autograd.graph.increment_version([t for u in updates for t in (u.param, u.exp_avg, u.exp_avg_sq)])
+    if not norm_only:
+        _mark_updated(updates)
     return norm

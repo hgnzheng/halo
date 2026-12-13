@@ -1,4 +1,4 @@
-// BF16 row operations. Each vector carries four adjacent channels.
+// BF16 row operations. Aligned transfers carry eight adjacent channels.
 #ifdef __CUDACC__
 #define _CG_LIMIT_INCLUDED_DEPENDENCIES
 #include <cooperative_groups.h>
@@ -68,15 +68,54 @@ INLINE Vec load(const BF* ptr) {
 INLINE void store(BF* ptr, Vec a) {
     *reinterpret_cast<Quad*>(ptr) = {{pack(a.f.x),pack(a.f.y),pack(a.f.z),pack(a.f.w)}};
 }
-INLINE float sum(float v) {
+#ifndef __CUDACC__
+struct alignas(16) uint4 { unsigned x, y, z, w; };
+#endif
+union Pack {
+    uint4 raw;
+    Quad half[2];
+    BF v[8];
+};
+
+INLINE bool aligned(const BF* p) { return (reinterpret_cast<I>(p) & 15) == 0; }
+
+// The launcher guarantees four-channel alignment even for sliced projections.
+INLINE Pack fetch8(const BF* p, int left) {
+    Pack a = {};
+    if (left >= 8) {
+        if (aligned(p)) a.raw = *reinterpret_cast<const uint4*>(p);
+        else {
+            a.half[0] = *reinterpret_cast<const Quad*>(p);
+            a.half[1] = *reinterpret_cast<const Quad*>(p+4);
+        }
+    } else {
+        #pragma unroll
+        for (int j=0; j<4; ++j) a.v[j] = p[j];
+    }
+    return a;
+}
+
+INLINE void write8(BF* p, Pack a, int left) {
+    if (left >= 8) {
+        if (aligned(p)) *reinterpret_cast<uint4*>(p) = a.raw;
+        else {
+            *reinterpret_cast<Quad*>(p) = a.half[0];
+            *reinterpret_cast<Quad*>(p+4) = a.half[1];
+        }
+    } else {
+        #pragma unroll
+        for (int j=0; j<4; ++j) p[j] = a.v[j];
+    }
+}
+
+// Reduce the same eight partial sums for 32 single lanes or 16 pairs per group.
+INLINE float finish_sum(float v, int group_size) {
     __shared__ float parts[8];
-    int lane = threadIdx.x % 32;
-    for (int d=16;d;d>>=1) v += __shfl_xor_sync(warp_mask,v,d);
-    if (!lane) parts[threadIdx.x/32] = v;
+    if (threadIdx.x % group_size == 0) parts[threadIdx.x/group_size] = v;
     __syncthreads();
-    v = parts[lane%8];
+    v = parts[threadIdx.x%8];
     __syncthreads();
-    for (int d=4;d;d>>=1) v += __shfl_xor_sync(warp_mask,v,d);
+    for (int d=4; d; d>>=1) v += __shfl_xor_sync(warp_mask,v,d);
     return v;
 }
 
@@ -87,7 +126,9 @@ extern "C" __global__ void route(const I* ids, const float* weights, const BF* x
     int rows, int k, int experts, int width, int pitch, int live, int packed, int fp) {
     __shared__ int count[256], per_warp[8][256], sums[8];
     const int t = threadIdx.x, w = t / 32, lane = t % 32, b = blockIdx.x;
-    int start = I(rows)*b/gridDim.x, end = I(rows)*(b+1)/gridDim.x;
+    // Give the first remainder blocks one extra row. Every product is bounded by rows.
+    const int blocks = gridDim.x, chunk = rows / blocks, extra = rows % blocks;
+    const int start = chunk*b + min(b, extra), end = start + chunk + (b < extra);
     count[t] = 0;
     __syncthreads();
     {
@@ -161,9 +202,19 @@ extern "C" __global__ void route(const I* ids, const float* weights, const BF* x
     }
     for (int i = start*k+w; i < end*k; i += 8) {
         I dst = inverse[i];
-        if (dst < live)
-            for (int c = lane; c < width/4; c += 32)
-                ((Quad*)sorted)[dst*(width/4)+c] = ((const Quad*)(x+I(i/k)*pitch))[c];
+        if (dst >= live) continue;
+        const BF* src = x + I(i/k)*pitch;
+        BF* out = sorted + dst*width;
+        if (aligned(src) && aligned(out)) {
+            #pragma unroll 2
+            for (int c=lane; c<width/8; c+=32)
+                reinterpret_cast<uint4*>(out)[c] = reinterpret_cast<const uint4*>(src)[c];
+            if (lane < width%8) out[width/8*8+lane] = src[width/8*8+lane];
+        } else {
+            #pragma unroll 1
+            for (int c=lane; c<width/4; c+=32)
+                reinterpret_cast<Quad*>(out)[c] = reinterpret_cast<const Quad*>(src)[c];
+        }
     }
     __syncthreads();
     for (int r=start+t; r<end; r+=256) {
@@ -191,51 +242,65 @@ extern "C" __global__ void route(const I* ids, const float* weights, const BF* x
 INLINE float scale(const void* gates, I p, int fp) {
     return gates ? (fp ? ((const float*)gates)[p] : read(((const BF*)gates)[p])) : 1.f;
 }
-INLINE Vec expert(const BF* y, I p, int stride, int c, const BF* bias, const I* groups, int width) {
-    Vec v = load(y+p*stride+c);
+INLINE Pack expert(const BF* y, I p, int stride, I c, const BF* bias, const I* groups, int width) {
+    Pack v = fetch8(y+p*stride+c, width-c);
     if (bias) {
-        Vec b = load(bias+groups[p]*width+c);
+        Pack b = fetch8(bias+groups[p]*width+c, width-c);
         #pragma unroll
-        for (int j=0;j<4;++j) v.v[j] = bf(v.v[j]+b.v[j]);
+        for (int j=0; j<8; ++j) v.v[j] = pack(read(v.v[j])+read(b.v[j]));
     }
     return v;
 }
 
 extern "C" __global__ void combine(const BF* y, const I* inverse, const void* gates,
     const BF* bias, const I* groups, BF* out, int n, int rows, int k, int width, int stride, int fp) {
-    I i = (I(blockIdx.x)*256+threadIdx.x)*4;
-    if (i >= I(rows)*width) return;
-    I r = i/width;
-    Vec acc = {};
-    for (int j=0;j<k;++j) {
-        I p = inverse[r*k+j];
-        if (p<0 || p>=n) continue;
-        Vec v = expert(y,p,stride,i%width,bias,groups,width);
-        float a = scale(gates,p,fp);
+    I r = blockIdx.x;
+    if (r >= rows) return;
+    for (I c=8*threadIdx.x; c<width; c+=2048) {
+        float acc[8] = {};
+        for (int j=0; j<k; ++j) {
+            I p = inverse[r*k+j];
+            if (p<0 || p>=n) continue;
+            Pack v = expert(y,p,stride,c,bias,groups,width);
+            float a = scale(gates,p,fp);
+            #pragma unroll
+            for (int t=0; t<8; ++t) acc[t] += read(v.v[t])*a;
+        }
+        Pack result;
         #pragma unroll
-        for (int t=0;t<4;++t) acc.v[t] += v.v[t]*a;
+        for (int t=0; t<8; ++t) result.v[t] = pack(acc[t]);
+        write8(out+r*width+c,result,width-c);
     }
-    store(out+i,acc);
 }
 
 extern "C" __global__ void scatter_grad(const BF* grad, const BF* y, const void* gates, const I* idx,
     const BF* bias, const I* groups, BF* de, float* dw, int width, int stride, int pitch, int packed_k, int fp) {
-    I row = blockIdx.x, slot = idx[row], token = packed_k ? slot/packed_k : slot;
-    float dot = 0, a = scale(gates,row,fp);
-    for (int c=4*threadIdx.x; c<width; c+=1024) {
-        Vec g = {}, v = {};
+    I row = blockIdx.x, slot = idx[row];
+    // The launcher bounds packed slot counts. Unpacked row indices stay 64-bit.
+    I token = packed_k ? unsigned(slot)/unsigned(packed_k) : slot;
+    // Keep adjacent four-channel sums separate across successive 1024-channel tiles.
+    float dot[2] = {}, a = scale(gates,row,fp);
+    for (I c=8*threadIdx.x; c<width; c+=1024) {
+        Pack g = {}, v = {};
         if (slot>=0) {
-            g = load(grad+token*pitch+c);
+            g = fetch8(grad+token*pitch+c,width-c);
             v = expert(y,row,stride,c,bias,groups,width);
         }
         #pragma unroll
-        for (int t=0;t<4;++t) {
-            dot += g.v[t]*v.v[t];
-            g.v[t] *= a;
+        for (int t=0; t<8; ++t) {
+            float x = read(g.v[t]);
+            dot[t/4] += x*read(v.v[t]);
+            g.v[t] = pack(x*a);
         }
-        store(de+row*width+c,g);
+        write8(de+row*width+c,g,width-c);
     }
-    float d = sum(dot);
+    // Halving the shuffle distances preserves the original 32-lane tree.
+    // Only the final addition pairs the even and odd sums held by one thread.
+    for (int d=8; d; d>>=1) {
+        dot[0] += __shfl_xor_sync(warp_mask,dot[0],d);
+        dot[1] += __shfl_xor_sync(warp_mask,dot[1],d);
+    }
+    float d = finish_sum(dot[0]+dot[1],16);
     if (!threadIdx.x && slot>=0) dw[packed_k ? slot : row] = packed_k ? bf(d) : d;
 }
 
@@ -243,38 +308,51 @@ extern "C" __global__ void scatter_grad(const BF* grad, const BF* y, const void*
 extern "C" __global__ void glu(const BF* gate, const BF* up, const BF* bg, const BF* bu, const I* groups,
     BF* y, const BF* dy, BF* dg, BF* du, int rows, int width, int sg, int su, int sdg, int sdu,
     int clamped, float alpha, float limit) {
-    I i = (I(blockIdx.x)*256+threadIdx.x)*4;
-    if (i>=I(rows)*width) return;
-    I r=i/width, c=i%width;
-    Vec g,u,db={},da={},d={},z;
-    if (up) {
-        g=load(gate+r*sg+c);
-        u=load(up+r*su+c);
-    } else {
-        Vec l=load(gate+2*i), h=load(gate+2*i+4);
-        g.f=make_float4(l.f.x,l.f.z,h.f.x,h.f.z);
-        u.f=make_float4(l.f.y,l.f.w,h.f.y,h.f.w);
-    }
-    if (bg) {
-        da=load(bg+groups[r]*width+c);
-        db=load(bu+groups[r]*width+c);
-    }
-    if (dy) d=load(dy+i);
-    #pragma unroll
-    for (int j=0;j<4;++j) {
-        float a=g.v[j], b=u.v[j];
-        if (bg) {a=bf(a+da.v[j]); b=bf(b+db.v[j]);}
-        Activation act = clamped ? swiglu(a,b,d.v[j],alpha,limit) : geglu(a,b,d.v[j]);
-        z.v[j]=act.y; g.v[j]=act.dg; u.v[j]=act.du;
-    }
-    if (y) store(y+i,z);
-    if (dy) {
+    I r = blockIdx.x;
+    if (r >= rows) return;
+    for (I c=8*threadIdx.x; c<width; c+=2048) {
+        I i = r*width+c;
+        int left = width-c;
+        Pack g, u, da={}, db={}, d={}, z;
         if (up) {
-            store(dg+r*sdg+c,g);
-            store(du+r*sdu+c,u);
+            g = fetch8(gate+r*sg+c,left);
+            u = fetch8(up+r*su+c,left);
         } else {
-            store(dg+2*i,{make_float4(g.f.x,u.f.x,g.f.y,u.f.y)});
-            store(dg+2*i+4,{make_float4(g.f.z,u.f.z,g.f.w,u.f.w)});
+            Pack lo = fetch8(gate+2*i,8), hi = {};
+            if (left>=8) hi = fetch8(gate+2*i+8,8);
+            #pragma unroll
+            for (int j=0; j<4; ++j) {
+                g.v[j] = lo.v[2*j]; u.v[j] = lo.v[2*j+1];
+                g.v[j+4] = hi.v[2*j]; u.v[j+4] = hi.v[2*j+1];
+            }
+        }
+        if (bg) {
+            da = fetch8(bg+groups[r]*width+c,left);
+            db = fetch8(bu+groups[r]*width+c,left);
+        }
+        if (dy) d = fetch8(dy+i,left);
+        #pragma unroll
+        for (int j=0; j<8; ++j) {
+            float a=read(g.v[j]), b=read(u.v[j]);
+            if (bg) {a=bf(a+read(da.v[j])); b=bf(b+read(db.v[j]));}
+            Activation act = clamped ? swiglu(a,b,read(d.v[j]),alpha,limit) : geglu(a,b,read(d.v[j]));
+            z.v[j]=pack(act.y); g.v[j]=pack(act.dg); u.v[j]=pack(act.du);
+        }
+        if (y) write8(y+i,z,left);
+        if (dy) {
+            if (up) {
+                write8(dg+r*sdg+c,g,left);
+                write8(du+r*sdu+c,u,left);
+            } else {
+                Pack lo, hi;
+                #pragma unroll
+                for (int j=0; j<4; ++j) {
+                    lo.v[2*j]=g.v[j]; lo.v[2*j+1]=u.v[j];
+                    hi.v[2*j]=g.v[j+4]; hi.v[2*j+1]=u.v[j+4];
+                }
+                write8(dg+2*i,lo,8);
+                if (left>=8) write8(dg+2*i+8,hi,8);
+            }
         }
     }
 }
@@ -288,7 +366,8 @@ struct Row {
         for (int j=0;j<4;++j)
             #pragma unroll
             for (int h=0;h<4;++h) v+=q[j].v[h]*b.q[j].v[h];
-        return sum(v);
+        for (int d=16; d; d>>=1) v += __shfl_xor_sync(warp_mask,v,d);
+        return finish_sum(v,32);
     }
     INLINE float normalize(float eps,int width) {
         float inv=rsqrtf(dot(*this)/width+eps);

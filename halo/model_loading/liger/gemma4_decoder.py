@@ -123,6 +123,7 @@ def _decoder(layer, hidden, emb, shared_kv_states, position_embeddings, attentio
     eps = layer.config.rms_norm_eps
     scale = layer.layer_scalar
     factor = torch.ones_like(scale) if layer.hidden_size_per_layer_input else scale
+    dispatcher = getattr(layer.experts, "dispatcher", None) if stream is not None else None
     out = GemmaResidual.apply(
         dense,
         routed,
@@ -133,6 +134,7 @@ def _decoder(layer, hidden, emb, shared_kv_states, position_embeddings, attentio
         factor,
         eps,
         getattr(layer.mlp, "_halo_graph_pool", None),
+        dispatcher is not None and getattr(dispatcher.backend, "buffer", None) is not None,
     )
     if layer.hidden_size_per_layer_input:
         gated = GemmaInputGate.apply(out, layer.per_layer_input_gate.weight, emb)

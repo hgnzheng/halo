@@ -30,7 +30,9 @@ When a BF16 job retains every layer, the trainer first budgets up to 3 GiB for t
 
 A rank that receives too many expert assignments can discard the down projection or keep just the received tokens and routing indices. Rebuilding these tensors changes no collective. The allocator limit covers PyTorch memory. CUDA libraries and communication buffers also use device memory. See [configuration](../reference/configuration-reference.md#environment-variables) for the controls.
 
-The dense branch can run on a separate CUDA stream while the router selects experts and DeepEP exchanges tokens. The decoder joins both streams before adding the branches. During backward, the down projection can start its weight gradient as soon as the activation is available. The gate and up projections compute their weight gradients during the reverse exchange. The training log reports execution counts on rank zero. Host time in dispatch includes waits for earlier work and other ranks.
+The dense branch can run on a separate CUDA stream while the router selects experts and DeepEP exchanges tokens. The decoder joins both streams before adding the branches. With a live DeepEP buffer, the residual gradient starts the dense backward graph on that stream before the experts exchange output gradients. The dense layer waits for completion before copying its gradients. A missing graph runs through the usual capture or eager path. The routed gate and up projections can still compute their weight gradients during the final exchange. The training log reports execution counts on rank zero. Host time in dispatch includes waits for earlier work and other ranks.
+
+Both dense outputs stay allocated until the stream finishes, even when checkpointing drops the saved activation. Each compiled module must pass its startup check on every rank. Cooperative launches exclude the multiprocessors that DeepEP reserves on the same device. When none remain, the caller uses the fallback.
 
 ### Precision flags
 

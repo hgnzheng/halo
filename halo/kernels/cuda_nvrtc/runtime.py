@@ -20,13 +20,13 @@ _reserved_sms_provider = None
 
 
 def register_reserved_sms_provider(provider) -> None:
-    """Register a zero-arg callable returning SMs reserved for concurrent comm kernels (e.g., DeepEP)."""
+    """Register the per-device SM reservation for concurrent communication."""
     global _reserved_sms_provider
     _reserved_sms_provider = provider
 
 
-def reserved_sms() -> int:
-    return max(0, int(_reserved_sms_provider())) if _reserved_sms_provider is not None else 0
+def reserved_sms(device_index=None) -> int:
+    return max(0, int(_reserved_sms_provider(device_index))) if _reserved_sms_provider is not None else 0
 
 
 def _check(result):
@@ -151,7 +151,7 @@ class Module:
             self._sm_count = sm_count
         if sm_count <= 0:
             return 0
-        return per_sm * max(1, sm_count - reserved_sms())
+        return per_sm * max(0, sm_count - reserved_sms(self.device.index))
 
     def launch(self, name, blocks, threads, args, *, cooperative=False):
         if blocks <= 0:
@@ -206,12 +206,6 @@ def publish(name, device, module):
 
 def unpublish(name, device):
     _warmed_modules.pop((name, device), None)
-
-
-def check_and_publish(name, device, module, verify):
-    """Limit probe access to this context until the numerical check succeeds."""
-    check_module(name, device, module, verify)
-    publish(name, device, module)
 
 
 def warmed(name, tensor):

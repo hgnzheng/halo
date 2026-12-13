@@ -68,13 +68,13 @@ def _verify_experts(device):
 def _verify_adam(device, module):
     # Binary fractions give exact answers even with stochastic BF16 rounding.
     p = torch.ones(1027, dtype=torch.float32, device=device)
-    q = torch.ones(7, dtype=torch.bfloat16, device=device)
+    q = torch.ones(15, dtype=torch.bfloat16, device=device)
     updates = [
         adamw.AdamTensor(t, torch.full_like(t, g), torch.zeros_like(t), torch.zeros_like(t), seed=7)
         for t, g in ((p, 2), (q, -2))
     ]
     norm_sq = adamw.bucket_norm_sq([u.grad for u in updates])
-    _check(norm_sq, torch.tensor(4136.0, dtype=torch.float32, device="cpu"))
+    _check(norm_sq, torch.tensor(4168.0, dtype=torch.float32, device="cpu"))
     hparams = adamw._coefficients(1, 0.125, (0.5, 0.75), 1e-8, 0.25)
     for skip in (False, True):
         if not adamw.step_with_scale_(module, updates, hparams, None, torch.tensor(skip, device=device), 1):
@@ -95,14 +95,23 @@ def verify(name, device, module):
 
 _UNITS = (
     ("experts", ("route", "combine", "scatter_grad", "glu", "residual"), "route"),
-    ("adamw", ("clip_adamw",), "clip_adamw"),
+    ("adamw", ("clip_adamw", "scaled_adamw"), "clip_adamw"),
 )
 
 
 @cache
 def _warm(device, agree=None):
     candidates = {}
-    if torch.cuda.get_device_capability(device) in BF16_TARGETS:
+    try:
+        supported = (
+            cuda_nvrtc_enabled()
+            and (device.type != "cuda" or (device.index is not None and torch.cuda.is_available()))
+            and torch.cuda.get_device_capability(device) in BF16_TARGETS
+        )
+    except (RuntimeError, OSError) as exc:
+        logger.warning("Cannot query CUDA capability on %s (%s)", device, exc)
+        supported = False
+    if supported:
         for name, entries, cooperative in _UNITS:
             try:
                 module = runtime.load_module(name, device)
@@ -129,8 +138,14 @@ def _warm(device, agree=None):
 
 
 def warm_experts(device, agree=None):
+    """Collectively admit each module once, even if a peer cannot probe its device."""
     device = torch.device(device)
-    if device.type == "cuda" and torch.cuda.is_available() and cuda_nvrtc_enabled():
-        if device.index is None:
-            device = torch.device("cuda", torch.cuda.current_device())
-        _warm(device, agree)
+    if device.type != "cuda":
+        return
+    if device.index is None:
+        try:
+            if torch.cuda.is_available():
+                device = torch.device("cuda", torch.cuda.current_device())
+        except (RuntimeError, OSError) as exc:
+            logger.warning("Cannot resolve the current CUDA device (%s)", exc)
+    _warm(device, agree)

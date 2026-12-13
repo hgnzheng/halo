@@ -250,6 +250,7 @@ def gemma_activation_budget(trainer):
             _set_during(stack, model, "_gemma_head_budget", (plan.head_bytes, limit))
             pool = getattr(getattr(layers[0], "mlp", None), "_halo_graph_pool", None)
             if pool is not None:
+                stack.callback(pool.drain)
                 _set_during(stack, pool, "capture_ceiling", limit - limit // 16)
                 # Preserve the same allocator reserve as activation_plan. Charge only
                 # uncommitted bytes beyond the already budgeted dense pair.

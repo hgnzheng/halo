@@ -11,6 +11,7 @@ import pyarrow.compute as pc
 from datasets import Dataset
 
 from halo.data.pipeline.arrow_table import table_dataset
+from halo.data.preprocessed.dense_batches import plan_bins
 from halo.runtime.ranks import is_multi_rank_run
 
 # The rows TRL's ``pack_dataset`` packs as one unit: its batched map leaves ``batch_size`` at the datasets default.
@@ -65,11 +66,41 @@ def pack_bfd(examples, seq_length, *, pool=None):
     lengths = np.minimum(np.diff(offsets), seq_length)
     # Use TRL's Arrow sort, including its ordering of equal-length documents.
     order = pc.make_struct(lengths, np.arange(len(ids))).sort("descending", by=0).field(1)
+    order = order.to_numpy()
+    plan = plan_bins(lengths, order, seq_length) if pool is not None else None
+    indices, boundaries = plan if plan is not None else _python_bins(lengths, order, seq_length)
+    if not len(indices):
+        return _truncate(examples, seq_length)
+
+    # Copy retained prefixes directly into their final bins.
+    sizes = lengths[indices]
+    starts = np.empty(len(sizes) + 1, np.int64)
+    starts[0] = 0
+    np.cumsum(sizes, out=starts[1:])
+    # Offsets still refer to the original child array, including for a sliced input.
+    spans = pa.ListViewArray.from_arrays(offsets[indices], sizes, ids.values)
+    if pool is not None:
+        return pool.submit(_materialize, spans, boundaries, starts, sizes)
+    return _materialize(spans, boundaries, starts, sizes)
+
+
+def _materialize(spans, boundaries, starts, sizes):
+    packed = spans.flatten()
+    return pa.table(
+        {
+            "input_ids": pa.ListArray.from_arrays(starts[boundaries].astype(np.int32), packed),
+            "seq_lengths": pa.ListArray.from_arrays(boundaries, sizes),
+        }
+    )
+
+
+def _python_bins(lengths, order, seq_length):
     free = []
     by_space = defaultdict(deque)
     bins = []
-    for index in order.to_pylist():
-        length = int(lengths[index])
+    row_lengths = lengths.tolist()
+    for index in order.tolist():
+        length = row_lengths[index]
         if length == 0:
             break
         pos = bisect_left(free, length)
@@ -89,29 +120,6 @@ def pack_bfd(examples, seq_length, *, pool=None):
                 insort(free, remaining)
             by_space[remaining].append(slot)
 
-    if not bins:
-        return _truncate(examples, seq_length)
-
-    # Copy each retained prefix directly into its final bin. Overlength tails
-    # never enter a temporary flattened or reordered token buffer.
     indices = [index for slot in bins for index in slot]
-    sizes = lengths[indices]
-    starts = np.empty(len(sizes) + 1, np.int64)
-    starts[0] = 0
-    np.cumsum(sizes, out=starts[1:])
-    # Offsets still refer to the original child array, including for a sliced input.
-    spans = pa.ListViewArray.from_arrays(offsets[indices], sizes, ids.values)
     boundaries = np.cumsum([0] + [len(slot) for slot in bins], dtype=np.int32)
-    if pool is not None:
-        return pool.submit(_materialize, spans, boundaries, starts, sizes)
-    return _materialize(spans, boundaries, starts, sizes)
-
-
-def _materialize(spans, boundaries, starts, sizes):
-    packed = spans.flatten()
-    return pa.table(
-        {
-            "input_ids": pa.ListArray.from_arrays(starts[boundaries].astype(np.int32), packed),
-            "seq_lengths": pa.ListArray.from_arrays(boundaries, sizes),
-        }
-    )
+    return indices, boundaries

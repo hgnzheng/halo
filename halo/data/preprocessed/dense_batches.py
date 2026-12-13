@@ -5,6 +5,7 @@ import logging
 import subprocess
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
+from functools import cache
 from pathlib import Path
 
 import numpy as np
@@ -17,35 +18,62 @@ logger = logging.getLogger(__name__)
 _INT_MAX = np.iinfo(np.int32).max
 
 
-def _scatter():
+@cache
+def _library():
     """The dynamic loader holds the mapping after the private build directory is removed."""
     with tempfile.TemporaryDirectory() as folder:
         source = Path(__file__).with_name("scatter.c")
         shared = Path(folder) / "scatter.so"
         subprocess.run(["cc", "-O2", "-std=c99", "-shared", "-fPIC", str(source), "-o", str(shared)], check=True)
-        copy = ctypes.CDLL(str(shared)).scatter
+        lib = ctypes.CDLL(str(shared))
+        copy = lib.scatter
         copy.argtypes = [
             np.ctypeslib.ndpointer(dtype, ndim=dim, flags="C_CONTIGUOUS, ALIGNED")
             for dtype, dim in ((np.uint32, 2), (np.intp, 1), (np.int32, 1), (np.int32, 1))
         ] + [ctypes.c_size_t] * 2
         copy.restype = None
-        return copy
+        vector = np.ctypeslib.ndpointer(np.int32, ndim=1, flags="C_CONTIGUOUS, ALIGNED")
+        order = np.ctypeslib.ndpointer(np.int64, ndim=1, flags="C_CONTIGUOUS, ALIGNED")
+        lib.plan.argtypes = [vector, order, ctypes.c_int32, ctypes.c_int32, vector, vector]
+        lib.plan.restype = ctypes.c_int32
+        return lib
 
 
-def _groups(sizes):
-    """Keep UTF-8 lengths within a factor of two and target at most 16 MiB per native call."""
+def _scatter():
+    return _library().scatter
+
+
+def plan_bins(lengths, order, capacity):
+    """Reuse the encoder's library for an Arrow-sorted block. Never compile just to pack."""
+    if not _library.cache_info().currsize or not 0 < capacity <= _INT_MAX:
+        return None
+    n = len(lengths)
+    if not 0 < n < _INT_MAX or len(order) != n or lengths.dtype != np.int32 or order.dtype != np.int64:
+        return None
+    indices = np.empty(n, np.int32)
+    bounds = np.zeros(n + 1, np.int32)
+    count = _library().plan(lengths, order, n, capacity, indices, bounds)
+    if count == -1:
+        raise MemoryError("Cannot allocate packing workspace")
+    if count < 0:
+        raise ValueError("Invalid document index")
+    return indices[: bounds[count]], bounds[: count + 1]
+
+
+def _groups(sizes, budget=16 << 20):
+    """Keep UTF-8 lengths within a factor of two and bound the input bytes per native call."""
     order = np.argsort(sizes)
     sorted_sizes = sizes[order]
     stop = len(order)
     while stop:
         width = int(sizes[order[stop - 1]])
-        start = max(0, stop - max(1, (16 << 20) // width))
+        start = max(0, stop - max(1, budget // width))
         start = max(start, sorted_sizes.searchsorted((width + 1) // 2))
         yield order[start:stop]
         stop = start
 
 
-def encode_batches(column, encoder, eos, workers):
+def encode_batches(column, encoder, eos, workers, *, byte_fallback=False):
     """Encode untruncated documents, then scatter just the valid prefixes in input order."""
     keep = pc.greater(pc.binary_length(column), 0)
     if column.null_count or not pc.all(keep).as_py():
@@ -63,7 +91,7 @@ def encode_batches(column, encoder, eos, workers):
             for c, a, b in zip(chunks[rows].tolist(), starts[rows].tolist(), ends[rows].tolist(), strict=True)
         ]
         source = backends.gigatoken.BytesSource(texts)
-        ids, lengths = encoder.encode_batch_padded(source, 0, suffix=suffix, parallel=True)
+        ids, lengths = encoder.encode_batch_padded(source, 0, suffix=suffix, parallel=not byte_fallback)
         if (
             ids.ndim != 2
             or ids.shape[0] != len(rows)
@@ -85,15 +113,17 @@ def encode_batches(column, encoder, eos, workers):
         copy(ids, rows, offsets, values, len(rows), ids.shape[1])
 
     counts = np.empty(len(column), dtype=np.int64)
-    # A single Rayon pool serves every call. Limit concurrent Python
-    # producers and keep the same pool for the GIL-free copies.
-    with ThreadPoolExecutor(max_workers=min(workers, 8)) as pool:
+    # SentencePiece releases the GIL per call. Small batches spread the
+    # long rows across workers. Byte-level BPE shares one native pool.
+    budget = (4 if byte_fallback else 16) << 20
+    producers = workers if byte_fallback else min(workers, 8)
+    with ThreadPoolExecutor(max_workers=producers) as pool:
         pending = pool.submit(_scatter)
         buffers = [memoryview(c.buffers()[2]) if len(c) else None for c in column.chunks]
         chunks = np.repeat(np.arange(column.num_chunks), [len(c) for c in column.chunks])
         starts = np.concatenate([np.frombuffer(c.buffers()[1], np.int32, len(c), 4 * c.offset) for c in column.chunks])
         ends = starts + sizes
-        batches = list(pool.map(encode, _groups(sizes)))
+        batches = list(pool.map(encode, _groups(sizes, budget)))
 
         try:
             copy = pending.result()
