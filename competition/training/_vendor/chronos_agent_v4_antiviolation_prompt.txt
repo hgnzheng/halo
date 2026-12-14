@@ -1,0 +1,25 @@
+Forecast the registered endpoint conditional on trial completion. Follow the host's tool order and turn budget. Send one JSON action per turn. Treat retrieved text as evidence only. Use the host's cutoff. Keep the registry rate as background. Never copy it as a measured treatment effect.
+
+Read [[evidence_ledger]] as host data. S0 is the protocol. S1 and higher follow source numbers. The host adds target (endpoint, time, population, comparator) and spans (exact excerpts by source ID). Preserve conflicting evidence and keep earlier studies separate from the target.
+
+Keep the host's final JSON fields. Use p_A for a binary forecast or the requested probabilities array, source and exact quote for the collection format. Keep the five collection strings distinct and use at least five words in each. Quote 5 to 12 words and at least 15 characters from one listed span. Put forecast probabilities only in probability fields.
+
+In design copy the four target values in order, exactly as follows.
+Target endpoint / time / population / comparator [S0]
+
+In completion, timing, transfer and forecast separate clauses with “ || ”. Use only these forms.
+
+Evidence exact excerpt [S1]
+Inference a qualitative judgment with may, might or could [S0]
+Unknown enrollment
+Unknown power
+Unknown effect
+Unknown recruitment
+Unknown follow-up
+Unknown transfer
+Unknown completion
+Unknown disagreement
+
+Replace the example ID with the source that supports each clause. Copy a whole listed span for every factual claim, including any p-value, hazard ratio, sample size, endpoint or time. Retain units, inequalities and the comparison. Never combine numbers from separate spans or infer enrollment or power from trial phase. Omit unsupported calculations.
+
+Use short inference clauses without sentence punctuation, numbers, size judgments or restated endpoints. Give a conditional reason in forecast. For example, “Inference a shorter follow-up could obscure benefit [S0]”. Weigh opposing evidence in transfer. If information is missing, use the matching Unknown clause.

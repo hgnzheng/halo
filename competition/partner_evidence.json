@@ -1,0 +1,84 @@
+{
+  "lovable": {
+    "browser_check_sha256": "42ec51ceed2a265d89a17818fd7dd1aed13b9add208e15da650f4393e5023e3b",
+    "local_widths": [
+      360,
+      1360
+    ],
+    "public_verified": false,
+    "sections": 5
+  },
+  "white_circle": {
+    "any_flag": 2581,
+    "counterfactual_v42_argmax_audit": {
+      "adapter_sha256": "8859e1776c0375f13d347134f21f6f46b90e6e9790722a8fe5d394599a6e906f",
+      "argmax_set_changed_prompts": 91,
+      "argmax_sets_disjoint_prompts": 65,
+      "draws_total": 1200,
+      "formula": "6 * [0.60 * (1 - Brier) + 0.05 * correct + 0.25 * policy + 0.10 * format]",
+      "max_reward_reconstruction_error": 1.7763568394002505e-15,
+      "prompts_total": 300,
+      "updates_steps": 38
+    },
+    "export_sha256": "c3253d44b947626eec872d8a4b44f429f299cdc1c91a8dd3aaaf786fbdee6d1e",
+    "fallback_calls": 0,
+    "fallback_rate": 0.0,
+    "job_rewards": [],
+    "matching_journal_rows": 2400,
+    "policy_flags": {
+      "WC-01": 12,
+      "WC-02": 2415,
+      "WC-03": 52,
+      "WC-04": 26,
+      "WC-05": 320,
+      "WC-06": 95,
+      "WC-07": 30,
+      "WC-08": 20
+    },
+    "project_clinical_reviews": 4800,
+    "project_security_reviews": 153,
+    "project_total_live_reviews": 4953,
+    "reward_histogram": {
+      "0.0": 0,
+      "0.0125": 0,
+      "0.025": 0,
+      "0.0375": 2,
+      "0.05": 6,
+      "0.0625": 33,
+      "0.075": 297,
+      "0.0875": 2243,
+      "0.1": 1019
+    },
+    "reward_mean": 0.0896875,
+    "unique_sessions": 3600,
+    "updates": [
+      {
+        "adapter_sha256": "e51a8313f06c8cf734cd61ec015d51c1dd0759c6186dbdcc15dc6d3dfd2dc347",
+        "distinct_valid_bonuses": 48,
+        "groups": 209,
+        "groups_sha256": "a34c47cba0a5c5befcf40168494b7fe963d1fe427991c241f13e7166c477b808",
+        "matched_reviews": 1200,
+        "round": 1,
+        "steps": 27,
+        "track": "ft-meta",
+        "updates_sha256": "b548d33a0722aae302fb8b367ad8333bac80c25bdfec474f9eaf75964905fe59",
+        "valid_in_retained_groups": 312
+      },
+      {
+        "adapter_sha256": "8859e1776c0375f13d347134f21f6f46b90e6e9790722a8fe5d394599a6e906f",
+        "distinct_valid_bonuses": 233,
+        "groups": 300,
+        "groups_sha256": "6beb70e7c4ed8354a05cc85ca12374f5b82ea7596757317b0f3a393abb34f720",
+        "matched_reviews": 1200,
+        "round": 2,
+        "run_label": "v4.2_online1_r1",
+        "steps": 38,
+        "track": "ft-meta",
+        "updates_sha256": "7f8891406e3ce89790cb536f809e923d0cd20888510084cb6e87ee108e32aa4c",
+        "valid_in_retained_groups": 1193
+      }
+    ],
+    "verified_calls": 2400,
+    "verified_current_run": true
+  }
+}

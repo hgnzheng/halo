@@ -1,0 +1,334 @@
+{
+  "ft-gemma": {
+    "alpha": 64,
+    "dropout": 0.0,
+    "expert_parallel_size": 1,
+    "model": "google/gemma-4-26B-A4B-it",
+    "modules": 115,
+    "native_key": "ft-gemma-gemma4",
+    "native_sha256": {
+      "rollout_template": "f798c1d688e85e062db91c7111f19c0e0eaeff57d2310a4da7f0d5b64ef5a798",
+      "template": "ae53464bf3be25802b3a5b37def7fd89667067d7577049b3b2d74c4d8de4c6d4",
+      "tokenizer": "cc8d3a0ce36466ccc1278bf987df5f71db1719b9ca6b4118264f45cb627bfe0f",
+      "tokenizer_config": "9f4fec4b1dc6ecddf8f4a92e9caea5971c0e67d81309f3f9066a2bee8c362633"
+    },
+    "native_sync": true,
+    "offline": {
+      "available_caps": [
+        640,
+        800
+      ],
+      "lr": 2e-06,
+      "pairs": 640,
+      "sha256_800": "46a39124b375a16a99be5cf77dc7caa0c2bd4397c21ea5c0ef946b5aefc2bffd",
+      "steps": 80,
+      "yaml_800": "configs/stages/ft_gemma_offline_800.yaml"
+    },
+    "online": {
+      "group_size": 4,
+      "lr": 2e-06,
+      "mode": "environmental-grpo",
+      "scheduler": "linear",
+      "steps": 32
+    },
+    "overrides": {},
+    "r": 32,
+    "rank_cost_parameters": {
+      "16": 11489280,
+      "32": 22978560,
+      "64": 45957120,
+      "8": 5744640
+    },
+    "revision": "4d7ae4984b7db7de8f8457170b3f1a419ee76d52",
+    "rollout_template": "jinja-templates/gemma4/gemma4-reasoning-effort.jinja",
+    "sft": {
+      "epochs_cap": 1.0,
+      "global_batch": 64,
+      "looks": [
+        42,
+        84,
+        126
+      ],
+      "lr": 6.666666666666667e-05,
+      "scheduler": "linear",
+      "steps": 126,
+      "warmup": 6
+    },
+    "sha256": {
+      "grpo": "8bcc56e9f6fe981bb3fcc52e75dc3198e3f5e0adcdfae5c26048fd786c53389c",
+      "offline": "f86ea3482ca36b46d7a1cb6f30766bcf3ca3385cca2f601c65966b22fd0996ed",
+      "sft": "fbcb724a51318727801f1f981a2b12b35f31e086ef6e9b84b4967c264e1754be"
+    },
+    "target_modules": ".*language_model\\.layers\\.\\d+\\.self_attn\\.(q_proj|k_proj|v_proj|o_proj)",
+    "yaml": {
+      "grpo": "configs/stages/ft_gemma_grpo.yaml",
+      "offline": "configs/stages/ft_gemma_offline.yaml",
+      "sft": "configs/ft_gemma_optimal.yaml"
+    }
+  },
+  "ft-gpt-oss": {
+    "alpha": 16,
+    "expert_parallel_size": 8,
+    "model": "openai/gpt-oss-20b",
+    "modules": 96,
+    "native_key": "ft-gpt-oss",
+    "native_sha256": {
+      "rollout_template": "9b896acbc55e1114c15e5d17504e971c6034dcb82b1c7e7653a247e320cf88d5",
+      "template": "9b896acbc55e1114c15e5d17504e971c6034dcb82b1c7e7653a247e320cf88d5",
+      "tokenizer": "0614fe83cadab421296e664e1f48f4261fa8fef6e03e63bb75c20f38e37d07d3",
+      "tokenizer_config": "9279e942392b742d633c7adbb89ebe002c98399db8926a7af5125c726f404070"
+    },
+    "native_sync": false,
+    "offline": {
+      "available_caps": [
+        640,
+        800
+      ],
+      "lr": 2e-06,
+      "pairs": 640,
+      "sha256_800": "c11fcdbab9376acf54c7103ced724cc773dc005c50ba2f41a0259b68fc8252ab",
+      "steps": 80,
+      "yaml_800": "configs/stages/ft_gpt_oss_offline_800.yaml"
+    },
+    "overrides": {},
+    "r": 8,
+    "revision": "6cee5e81ee83917806bbde320786a8fb61efebee",
+    "rollout_template": "native/ft-gpt-oss/chat_template.jinja",
+    "sft": {
+      "epochs_cap": 1.0,
+      "global_batch": 32,
+      "looks": [
+        84,
+        168,
+        251
+      ],
+      "lr": 5e-06,
+      "scheduler": "cosine",
+      "steps": 251,
+      "warmup": 3
+    },
+    "sha256": {
+      "offline": "93b400d7b9c274db672724fad3466c9a4126b53c4b523aecfbe3349b62b8c475",
+      "sft": "2f095e08949d77c5abf78e3ed2fbf6b680675eda07a681e0ceed2e740747f9a7"
+    },
+    "target_modules": [
+      "q_proj",
+      "k_proj",
+      "v_proj",
+      "o_proj"
+    ],
+    "yaml": {
+      "offline": "configs/stages/ft_gpt_oss_offline.yaml",
+      "sft": "configs/ft_gpt_oss_optimal.yaml"
+    }
+  },
+  "ft-inkling": {
+    "alpha": 32,
+    "dropout": 0.0,
+    "expert_parallel_size": 1,
+    "model": "thinkingmachines/Inkling-2-Mini-Base",
+    "modules": 264,
+    "native_key": "ft-inkling",
+    "native_sha256": {
+      "rollout_template": "426f9fe93cc577afe30c8770b8d131e2c5817ba765e6586c7b670135fa289837",
+      "template": "426f9fe93cc577afe30c8770b8d131e2c5817ba765e6586c7b670135fa289837",
+      "tokenizer": "7f332727f9a3f093dd452a39cc978e6757627e5dad1b0673aa4e75174f236dd6",
+      "tokenizer_config": "6be7fc24fd1262ca149adc1fa8d7c1e34f91c5d74e62ee91d9ce6b56c985c193"
+    },
+    "native_sync": false,
+    "offline": {
+      "available_caps": [
+        640,
+        800
+      ],
+      "lr": 5e-06,
+      "pairs": 640,
+      "sha256_800": "f72347703f40bb63ac506eaec7b417479e59ece8923979f5153c954150fab443",
+      "steps": 80,
+      "yaml_800": "configs/stages/ft_inkling_v2_offline_800.yaml"
+    },
+    "online": {
+      "group_size": 3,
+      "groups_per_update": 4,
+      "importance_masks": false,
+      "isr": "same process, exact allowed-set categorical probabilities",
+      "lr": 5e-06,
+      "max_actions": 10,
+      "mode": "conditional local menu with frozen behavior per batch",
+      "on_failure": "omit online coordinate",
+      "optimizer": "fresh constant AdamW",
+      "policy_bonus": 0,
+      "probability_digits": 10,
+      "ranks": 1,
+      "steps": 32,
+      "temperature": 1.0,
+      "weight_decay": 0.01
+    },
+    "overrides": {},
+    "r": 16,
+    "rank_cost_parameters": {
+      "16": 14942208,
+      "32": 29884416,
+      "64": 59768832,
+      "8": 7471104
+    },
+    "revision": "b733a3f3232b24bf3f8015d80ca16705d972d40a",
+    "rollout_template": "native/ft-inkling/chat_template.jinja",
+    "sft": {
+      "epochs_cap": 1.0,
+      "global_batch": 8,
+      "looks": [
+        334,
+        668,
+        1002
+      ],
+      "lr": 0.0001,
+      "scheduler": "constant",
+      "steps": 1002,
+      "warmup": 0
+    },
+    "sha256": {
+      "offline": "07f08c07a82d58c2aa14e8ec19c623847cd08b89398dad37244206ff6ac6125c",
+      "sft": "6fb5b606a3de4bdbd4da1104b74a1757f633c74643fb39186691d2420d1201a9"
+    },
+    "target_modules": ".*language_model\\.layers\\.\\d+\\.(self_attn\\.(q_proj|k_proj|v_proj|relative_position_bias|o_proj)\\.linear|(q|k|v|mlp)_message_gate\\.(down_proj|forget_gate_proj|message_gate_proj))",
+    "yaml": {
+      "offline": "configs/stages/ft_inkling_v2_offline.yaml",
+      "sft": "configs/ft_inkling_v2_optimal.yaml"
+    }
+  },
+  "ft-meta": {
+    "alpha": 64,
+    "dropout": 0.0,
+    "expert_parallel_size": 1,
+    "model": "meta-models/Muse-Glimmer-30B",
+    "modules": 364,
+    "native_key": "ft-meta",
+    "native_sha256": {
+      "rollout_template": "d3b1ddb2ded615b720b6d853099747af76e6a141a5f5797856b905bb0e51bc56",
+      "template": "a76e17585a2ec4f00a4a398a17c9cdf9b9d8a870d5939e21c7ea0b234b92df99",
+      "tokenizer": "c9dbee66967b58f31a7c27f723c3760da3526ccd0427578e8905b0abb0031c4d",
+      "tokenizer_config": "781e6c74f571642c71202167b67d9255b28cc439bdda1582ff31346182f5a9c5"
+    },
+    "native_sync": true,
+    "offline": {
+      "available_caps": [
+        640,
+        800
+      ],
+      "lr": 2e-06,
+      "pairs": 640,
+      "sha256_800": "9399a2f4d1253c5f2c1adb8f9a377b82afe976c70b0aeccac658f1f5cd300c5a",
+      "steps": 80,
+      "yaml_800": "configs/stages/ft_meta_offline_800.yaml"
+    },
+    "online": {
+      "group_size": 4,
+      "lr": 2e-06,
+      "mode": "environmental-grpo",
+      "scheduler": "linear",
+      "steps": 32
+    },
+    "overrides": {},
+    "r": 32,
+    "rank_cost_parameters": {
+      "16": 95846400,
+      "32": 191692800,
+      "64": 383385600,
+      "8": 47923200
+    },
+    "revision": "1297fd7dfeac4598948a5d15886968435c81c2b7",
+    "rollout_template": "jinja-templates/muse-glimmer/muse-glimmer-reasoning-effort.jinja",
+    "sft": {
+      "epochs_cap": 1.0,
+      "global_batch": 64,
+      "looks": [
+        42,
+        84,
+        126
+      ],
+      "lr": 6.666666666666667e-05,
+      "scheduler": "linear",
+      "steps": 126,
+      "warmup": 6
+    },
+    "sha256": {
+      "grpo": "9e8cd0ec0710aea7c72aa869c1917beb5ac3b4dda2d03f52b42a10311652e80a",
+      "offline": "9c17e9d9eaef6db8aa49717a674f9a94437568b39407b120c568d638d98baf4e",
+      "sft": "065a0bc5d81e31ab0cbee377c905236af1693bb1bb54224f7550964d8759123d"
+    },
+    "target_modules": ".*language_model\\.layers\\.\\d+\\.(self_attn\\.(original_attention\\.)?(q_proj|k_proj|v_proj|o_proj)|mlp\\.(gate_proj|up_proj|down_proj))",
+    "yaml": {
+      "grpo": "configs/stages/ft_meta_grpo.yaml",
+      "offline": "configs/stages/ft_meta_offline.yaml",
+      "sft": "configs/ft_meta_optimal.yaml"
+    }
+  },
+  "ft-nemotron": {
+    "alpha": 64,
+    "dropout": 0.0,
+    "expert_parallel_size": 8,
+    "model": "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16",
+    "modules": 70,
+    "native_key": "ft-nemotron",
+    "native_sha256": {
+      "rollout_template": "58933db77d3099b4f78c55a38347a72e1ea05b97d6bd8f38775303dc0194e0a9",
+      "template": "58933db77d3099b4f78c55a38347a72e1ea05b97d6bd8f38775303dc0194e0a9",
+      "tokenizer": "623c34567aebb18582765289fbe23d901c62704d6518d71866e0e58db892b5b7",
+      "tokenizer_config": "10f93eabcb9b1602fbb991d6308e787ce1df28ee9cd7a1c6d1e8c3f338b957bc"
+    },
+    "native_sync": false,
+    "offline": {
+      "available_caps": [
+        640,
+        800
+      ],
+      "lr": 2e-06,
+      "pairs": 640,
+      "sha256_800": "5c0c126450c8da18aabce2efca868bf13dfb6a48206ce2a9c280f0818b657e28",
+      "steps": 80,
+      "yaml_800": "configs/stages/ft_nemotron_offline_800.yaml"
+    },
+    "online": {
+      "group_size": 4,
+      "lr": 1.5e-06,
+      "mode": "frozen replay",
+      "scheduler": "constant",
+      "steps": 38
+    },
+    "overrides": {},
+    "r": 32,
+    "rank_cost_parameters": {
+      "16": 9145344,
+      "32": 18290688,
+      "64": 36581376,
+      "8": 4572672
+    },
+    "revision": "a9904d24bcc1d289a1950fa9d2b978c47cf903b9",
+    "rollout_template": "native/ft-nemotron/chat_template.jinja",
+    "sft": {
+      "epochs_cap": 1.0,
+      "global_batch": 64,
+      "looks": [
+        42,
+        84,
+        126
+      ],
+      "lr": 6.666666666666667e-05,
+      "scheduler": "linear",
+      "steps": 126,
+      "warmup": 6
+    },
+    "sha256": {
+      "offline": "7554410f4ac9d84efeb975fbed681c3bc8275ee3835d5c64df0045459eb9c324",
+      "replay1": "8c4c337b40724c156596436ec1fe6bcb71b383fefe3b5001fb6b5ddb04f2e489",
+      "sft": "c9417d055c431418d8bb4d700e96e626f78ea5d210e976cdc4728c8b4bb9d875"
+    },
+    "target_modules": "(?:model|backbone)\\.layers\\.\\d+\\.mixer\\.(q_proj|k_proj|v_proj|o_proj|in_proj|out_proj)",
+    "yaml": {
+      "offline": "configs/stages/ft_nemotron_offline.yaml",
+      "replay1": "configs/stages/ft_nemotron_replay1.yaml",
+      "sft": "configs/ft_nemotron_optimal.yaml"
+    }
+  }
+}

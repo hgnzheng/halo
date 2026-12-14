@@ -1,0 +1,15 @@
+track: ft-meta
+model: meta-models/Muse-Glimmer-30B
+revision: 1297fd7dfeac4598948a5d15886968435c81c2b7
+image: public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.0
+partners:
+- lovable
+- nebius
+- white-circle
+seeds:
+- 0
+- 1
+- 2
+requests_per_seed: 4256
+budget_seconds: 7100
+retention: 400

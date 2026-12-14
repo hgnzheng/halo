@@ -1,0 +1,42 @@
+{
+  "arm": "offline",
+  "checkpoint_sha256": "44b4891bb4d4575157af1ef018184ec9e9d0d43c4477d741b1602e77889401d3",
+  "details": [
+    [
+      0.586275,
+      0.58675,
+      0.513301,
+      0.395556,
+      0.679167
+    ],
+    [
+      0.779823,
+      0.737163,
+      0.715372,
+      0.635714,
+      0.735
+    ]
+  ],
+  "missing": [
+    "timings/finetuned-0.timing.json",
+    "timings/finetuned-1.timing.json",
+    "timings/finetuned-2.timing.json"
+  ],
+  "release_eligible": true,
+  "selected_path": "offline/merged",
+  "source_sha256": "41a73f9393218a84d557e8ea5304bd45a6bad51108ce231ead19d711cc660d94",
+  "status": "VERIFIED_SCORES_TIMING_PENDING",
+  "timings": {},
+  "values": [
+    [
+      0.705045278137,
+      0.702457956016,
+      0.711513583441
+    ],
+    [
+      0.781371280724,
+      0.782664941785,
+      0.781371280724
+    ]
+  ]
+}

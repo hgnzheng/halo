@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 340" width="600" height="340" role="img" aria-labelledby="fig-title fig-desc">
+  <title id="fig-title">Muse-Glimmer-30B held-out 2026 clinical forecasting</title>
+  <desc id="fig-desc">Muse-Glimmer-30B (offline/merged): pooled 773-question accuracy rose from 70.6% to 78.2%, Summer 2026 binary macro-F1 rose from 58.6% to 78.0%, and Fall 2026 macro-F1 rose from 58.7% to 73.7%.</desc>
+  <rect x="1" y="1" width="598" height="338" rx="12" fill="#fafaf8" stroke="#e2e8f0" stroke-width="2"/>
+  <text id="lbl_title" x="24" y="42" font-family="DejaVu Sans, Liberation Sans, Arial, Helvetica, sans-serif" font-size="24" font-weight="700" fill="#0f172a">Muse-Glimmer-30B</text>
+  <rect x="332" y="25" width="18" height="18" rx="4" fill="#94a3b8"/>
+  <text id="lbl_leg_b" x="356" y="41" font-family="DejaVu Sans, Liberation Sans, Arial, Helvetica, sans-serif" font-size="21" font-weight="600" fill="#475569">Base</text>
+  <rect x="444" y="25" width="18" height="18" rx="4" fill="#0f766e"/>
+  <text id="lbl_leg_f" x="468" y="41" font-family="DejaVu Sans, Liberation Sans, Arial, Helvetica, sans-serif" font-size="21" font-weight="700" fill="#0f172a">Tuned</text>
+  <line x1="24" y1="58" x2="576" y2="58" stroke="#e2e8f0" stroke-width="2"/>
+  <line x1="186.0" y1="70" x2="186.0" y2="322" stroke="#cbd5e1" stroke-width="2"/>
+  <text id="lbl_acc" x="24" y="116" font-family="DejaVu Sans, Liberation Sans, Arial, Helvetica, sans-serif" font-size="21" font-weight="700" fill="#0f172a">Pooled 773</text>
+  <rect id="bar_acc_b" x="186.0" y="78" width="211.9" height="28" rx="5" fill="#94a3b8"/>
+  <text id="val_acc_b" x="407.9" y="99" font-family="DejaVu Sans, Liberation Sans, Arial, Helvetica, sans-serif" font-size="21" font-weight="600" fill="#475569">70.6%</text>
+  <rect id="bar_acc_f" x="186.0" y="112" width="234.5" height="28" rx="5" fill="#0f766e"/>
+  <text id="val_acc_f" x="430.5" y="133" font-family="DejaVu Sans, Liberation Sans, Arial, Helvetica, sans-serif" font-size="21" font-weight="700" fill="#0f172a">78.2%</text>
+  <text id="lbl_s26" x="24" y="204" font-family="DejaVu Sans, Liberation Sans, Arial, Helvetica, sans-serif" font-size="21" font-weight="700" fill="#0f172a">Summer F1</text>
+  <rect id="bar_s26_b" x="186.0" y="166" width="175.9" height="28" rx="5" fill="#94a3b8"/>
+  <text id="val_s26_b" x="371.9" y="187" font-family="DejaVu Sans, Liberation Sans, Arial, Helvetica, sans-serif" font-size="21" font-weight="600" fill="#475569">58.6%</text>
+  <rect id="bar_s26_f" x="186.0" y="200" width="233.9" height="28" rx="5" fill="#0f766e"/>
+  <text id="val_s26_f" x="429.9" y="221" font-family="DejaVu Sans, Liberation Sans, Arial, Helvetica, sans-serif" font-size="21" font-weight="700" fill="#0f172a">78.0%</text>
+  <text id="lbl_f26" x="24" y="292" font-family="DejaVu Sans, Liberation Sans, Arial, Helvetica, sans-serif" font-size="21" font-weight="700" fill="#0f172a">Fall F1</text>
+  <rect id="bar_f26_b" x="186.0" y="254" width="176.0" height="28" rx="5" fill="#94a3b8"/>
+  <text id="val_f26_b" x="372.0" y="275" font-family="DejaVu Sans, Liberation Sans, Arial, Helvetica, sans-serif" font-size="21" font-weight="600" fill="#475569">58.7%</text>
+  <rect id="bar_f26_f" x="186.0" y="288" width="221.1" height="28" rx="5" fill="#0f766e"/>
+  <text id="val_f26_f" x="417.1" y="309" font-family="DejaVu Sans, Liberation Sans, Arial, Helvetica, sans-serif" font-size="21" font-weight="700" fill="#0f172a">73.7%</text>
+</svg>

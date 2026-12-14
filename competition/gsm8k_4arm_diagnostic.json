@@ -1,0 +1,82 @@
+{
+  "arm_d_skill_intact": true,
+  "arms": {
+    "A": {
+      "base_cot_written_pct": 92.0,
+      "base_flexible_pct": 94.0,
+      "base_median_chars": 182.5,
+      "base_strict_pct": 94.0,
+      "description": "Completion-style wrapper (User/Assistant + numeric answer alone), reasoning OFF",
+      "flexible_delta_pp": -64.0,
+      "n": 100,
+      "sft_cot_written_pct": 0.0,
+      "sft_flexible_pct": 30.0,
+      "sft_median_chars": 8.5,
+      "sft_strict_pct": 26.0,
+      "strict_delta_pp": -68.0
+    },
+    "B": {
+      "base_cot_written_pct": 99.0,
+      "base_flexible_pct": 79.0,
+      "base_median_chars": 261.5,
+      "base_strict_pct": 0.0,
+      "description": "Plain question in standard user chat turn, reasoning OFF",
+      "flexible_delta_pp": -5.0,
+      "n": 100,
+      "sft_cot_written_pct": 98.0,
+      "sft_flexible_pct": 74.0,
+      "sft_median_chars": 173.0,
+      "sft_strict_pct": 0.0,
+      "strict_delta_pp": 0.0
+    },
+    "C": {
+      "base_cot_written_pct": 100.0,
+      "base_flexible_pct": 40.0,
+      "base_median_chars": 307.5,
+      "base_median_thinking_chars": 1515.5,
+      "base_strict_pct": 0.0,
+      "base_thinking_truncated": 9,
+      "description": "Plain question in standard user chat turn, reasoning ON (1,024-token thinking budget)",
+      "flexible_delta_pp": 26.0,
+      "n": 100,
+      "sft_cot_written_pct": 100.0,
+      "sft_flexible_pct": 66.0,
+      "sft_median_chars": 207.0,
+      "sft_median_thinking_chars": 709.0,
+      "sft_strict_pct": 0.0,
+      "sft_thinking_truncated": 2,
+      "strict_delta_pp": 0.0,
+      "thinking_budget_tokens": 1024
+    },
+    "D": {
+      "base_cot_written_pct": 100.0,
+      "base_flexible_pct": 97.0,
+      "base_median_chars": 244.5,
+      "base_strict_pct": 96.0,
+      "description": "Plain question with explicit step-by-step working and #### instruction, reasoning OFF",
+      "flexible_delta_pp": 1.0,
+      "n": 100,
+      "sft_cot_written_pct": 100.0,
+      "sft_flexible_pct": 98.0,
+      "sft_median_chars": 207.5,
+      "sft_strict_pct": 98.0,
+      "strict_delta_pp": 2.0
+    }
+  },
+  "branch": "C_HOLDS_B_COLLAPSES_REASONING_OFF_EXPOSURE",
+  "checkpoint_tested": "ft-meta v4.1 supervised checkpoint (sft)",
+  "interpretation": "Arithmetic skill stayed intact in the fine-tuned weights (Arm D 98.0% vs 96.0% strict; Arm C 66.0% vs 40.0% flexible with 1,024-token reasoning budget; Arm B 74.0% vs 79.0% plain chat). The Arm A drop (94.0% to 26.0% strict, 8.5-character median, 0% CoT) is triggered by the completion-style wrapper with reasoning off.",
+  "items_per_arm": 100,
+  "panel_sha256": "724f00969fb49c5279c70257ec5616b0d0dccbfb1989db6fe00aa08c417fc22c",
+  "parent_model": "meta-models/Muse-Glimmer-30B",
+  "seed": 0,
+  "source_probe_report_sha256": "691fd693b67589cd4dbf62bc30129c4926c82b6e8ed001d53bc3c8b33e7ed6b3",
+  "summary_pp": {
+    "arm_a_strict_delta_pp": -68.0,
+    "arm_b_flexible_delta_pp": -5.0,
+    "arm_c_flexible_delta_pp": 26.0,
+    "arm_d_strict_delta_pp": 2.0
+  },
+  "template_sha256": "a76e17585a2ec4f00a4a398a17c9cdf9b9d8a870d5939e21c7ea0b234b92df99",
+  "track": "ft-meta"
+}
