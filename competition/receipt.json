@@ -1,0 +1,63 @@
+{
+  "arm": "s25",
+  "checkpoint_sha256": "c7c69696c505a3d27c5550658aaa8a3f5403ff205d8c016b7f38be98db031886",
+  "details": [
+    [
+      0.534823,
+      0.465412,
+      0.453735,
+      0.509874,
+      0.5275
+    ],
+    [
+      0.594933,
+      0.581675,
+      0.587716,
+      0.615476,
+      0.535833
+    ]
+  ],
+  "missing": [],
+  "release_eligible": true,
+  "selected_path": "s25/merged",
+  "source_sha256": "2fb40fda4443b7e64eb860182eaa6f242680421caa0fab10ac2b1466b9231b97",
+  "status": "VERIFIED_RECEIPT",
+  "timings": {
+    "finetuned-0.timing.json": {
+      "elapsed_seconds": 178.312,
+      "protocol_sha256": "334a08412a8d3c55516a0cf8d92c83bdd34383becceb44bd9d254c1b5a18b419",
+      "role": "finetuned",
+      "score": 0.703751617076,
+      "seed": 0,
+      "sha256": "581d56fc498e39b2439f14d5e8eac697d480017b708430d097e91c245ff83825"
+    },
+    "finetuned-1.timing.json": {
+      "elapsed_seconds": 179.725,
+      "protocol_sha256": "334a08412a8d3c55516a0cf8d92c83bdd34383becceb44bd9d254c1b5a18b419",
+      "role": "finetuned",
+      "score": 0.705045278137,
+      "seed": 1,
+      "sha256": "204d7319572b9e259076d79bb29a7fcacd311072afd7536707258f06dc307c45"
+    },
+    "finetuned-2.timing.json": {
+      "elapsed_seconds": 179.289,
+      "protocol_sha256": "334a08412a8d3c55516a0cf8d92c83bdd34383becceb44bd9d254c1b5a18b419",
+      "role": "finetuned",
+      "score": 0.702457956016,
+      "seed": 2,
+      "sha256": "ca271b94cc0e3eecc9583fd5de2f92b98294332d9fa3697c41f358af120eafec"
+    }
+  },
+  "values": [
+    [
+      0.683053040103,
+      0.672703751617,
+      0.681759379043
+    ],
+    [
+      0.703751617076,
+      0.705045278137,
+      0.702457956016
+    ]
+  ]
+}

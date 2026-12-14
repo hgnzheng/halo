@@ -1,0 +1,14 @@
+track: ft-gpt-oss
+model: openai/gpt-oss-20b
+revision: 6cee5e81ee83917806bbde320786a8fb61efebee
+image: public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.0
+partners:
+- lovable
+- nebius
+seeds:
+- 0
+- 1
+- 2
+requests_per_seed: 4000
+budget_seconds: 7100
+retention: 400

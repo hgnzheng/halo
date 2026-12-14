@@ -1,0 +1,1 @@
+{"elapsed_seconds": 179.725, "engine": "vllm", "model": "HargenZ/ft-gpt-oss", "protocol_sha256": "334a08412a8d3c55516a0cf8d92c83bdd34383becceb44bd9d254c1b5a18b419", "requests": 4000, "retention": 0.545, "role": "finetuned", "score": 0.705045278137, "seed": 1, "track": "ft-gpt-oss"}

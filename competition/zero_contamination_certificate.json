@@ -1,0 +1,108 @@
+{
+  "cj_alias_graph_sha256": "a2574b90d5c6391c3b34213d855d3a352427996c9c2044cccaef3c0443b547e4",
+  "headline": {
+    "alias_group_overlaps": 0,
+    "exact_full_prompt_sha256_overlaps": 0,
+    "exact_nct_id_overlaps": 0,
+    "exact_protocol_body_sha256_overlaps": 0,
+    "max_shingle8_jaccard_full_prompt": 0.1871,
+    "max_shingle8_jaccard_protocol_body": 0.1973,
+    "rows_jaccard_ge_0_50": 0,
+    "total_eval_rows_audited": 1630,
+    "total_eval_rows_truncated": 0,
+    "total_eval_splits": 4,
+    "total_train_corpora": 12,
+    "total_train_rows_audited": 33233,
+    "total_train_rows_truncated": 0
+  },
+  "model_temporal_provenance": [
+    {
+      "earliest_2026_eval_outcome": "2026-06-02 (Summer 2026)",
+      "hf_revision": "1297fd7dfeac4598948a5d15886968435c81c2b7",
+      "knowledge_cutoff": "2026-01-04 (model card L50)",
+      "license": "Apache-2.0",
+      "model_id": "meta-models/Muse-Glimmer-30B",
+      "notes": "Strictly predates Summer 2026 (2026-06-02 to 2026-09-16), Fall 2026 (2026-09-01 to 2026-11-30), and Live 2026 (2026-11-16 to 2026-12-08). Post-dates dev_s25 (2025 outcomes), which is used strictly for development checkpoint selection and temperature calibration, never claimed as post-cutoff.",
+      "predates_2026_eval_splits": true,
+      "release_date": "August 2026 (model card L9)",
+      "track": "ft-meta"
+    },
+    {
+      "earliest_2026_eval_outcome": "2026-06-02 (Summer 2026)",
+      "hf_revision": "a9904d24bcc1d289a1950fa9d2b978c47cf903b9",
+      "knowledge_cutoff": "Pre-training: September 2025; Post-training: May 2026 (model card L85-L86)",
+      "license": "NVIDIA Open Model License (other)",
+      "model_id": "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16",
+      "notes": "Both pre-training (Sep 2025) and post-training (May 2026) cutoffs strictly predate the earliest Summer 2026 evidence date (2026-06-02) and all Fall/Live 2026 outcomes.",
+      "predates_2026_eval_splits": true,
+      "release_date": "2026-08-11 (model card L63, L181)",
+      "track": "ft-nemotron"
+    },
+    {
+      "earliest_2026_eval_outcome": "2026-06-02 (Summer 2026)",
+      "hf_revision": "4d7ae4984b7db7de8f8457170b3f1a419ee76d52",
+      "knowledge_cutoff": "Pre-training: January 2025 (model card L433); post-training cutoff not separately dated",
+      "license": "Apache-2.0",
+      "model_id": "google/gemma-4-26B-A4B-it",
+      "notes": "Staged Gemma SUBMISSION.md previously stated 'cutoff not disclosed'; direct inspection of local HF snapshot README.md L433 verifies pre-training cutoff is January 2025.",
+      "predates_2026_eval_splits": "pre-training yes (Jan 2025); post-training cutoff undisclosed",
+      "release_date": "2026 (model card BibTeX year=2026, L534)",
+      "rollback_from_medgemma2": {
+        "abandoned_base": "google/medgemma-2-26B-A4B-it",
+        "abandoned_release_date": "2026-12-03",
+        "abandoned_revision": "7b3cfd24a9016d61812993108993b225c840f38e",
+        "reason": "Explicitly rolled back to Apache-2.0 google/gemma-4-26B-A4B-it because MedGemma 2 (released 2026-12-03 with undisclosed medical post-training cutoff and HAI-DEF terms) post-dated almost all 2026 evaluation outcomes (leaving only 8/470 primary endpoints strictly post-release per MEDGEMMA2_COMPAT_AND_CUTOFF_AUDIT.md). Legacy helper name chronos_halo_env.freeze_medgemma_router freezes Gemma 4's 90 router tensors; zero MedGemma 2 weights are used."
+      },
+      "track": "ft-gemma"
+    },
+    {
+      "earliest_2026_eval_outcome": "2026-06-02 (Summer 2026)",
+      "hf_revision": "6cee5e81ee83917806bbde320786a8fb61efebee",
+      "knowledge_cutoff": "Exact day not disclosed in model card; 2025 release strictly predates all 2026 outcomes",
+      "license": "Apache-2.0",
+      "model_id": "openai/gpt-oss-20b",
+      "notes": "Released in 2025; strictly predates all Summer, Fall, and Live 2026 clinical outcomes.",
+      "predates_2026_eval_splits": true,
+      "release_date": "2025 (model card BibTeX year=2025, L176)",
+      "track": "ft-gpt-oss"
+    },
+    {
+      "earliest_2026_eval_outcome": "2026-06-02 (Summer 2026)",
+      "hf_revision": "b733a3f3232b24bf3f8015d80ca16705d972d40a",
+      "knowledge_cutoff": "Not disclosed in model card (card L110 states training-cutoff bound without date)",
+      "license": "Apache-2.0",
+      "model_id": "thinkingmachines/Inkling-2-Mini-Base",
+      "notes": "Explicitly disclosed: release date (2026-12-11) post-dates all 2026 clinical eval panels. Cannot claim pre-cutoff immunity for base weights. Empirically, base Inkling-2-Mini-Base scores near chance (47.61% pooled 2026 accuracy, 0.5003 dev_s25 AUROC), and all fine-tuning data applied in our post-training pipeline is 100% strictly pre-2025 with 0/0/0 overlap.",
+      "predates_2026_eval_splits": false,
+      "release_date": "2026-12-11 (model card L27)",
+      "track": "ft-inkling"
+    }
+  ],
+  "nemotron_stage25_equivalence_receipt": {
+    "audited_reference_corpus": "stage25_ft_meta.raw.jsonl",
+    "audited_reference_sha256": "02e726fde85157b83dfc2a55e07547b6cc0041e83374c4b57b93622e02e6e6d8",
+    "exact_multiset_match": true,
+    "inherited_contamination_counts": {
+      "alias_group_overlaps": 0,
+      "exact_full_prompt_sha256_overlaps": 0,
+      "exact_nct_id_overlaps": 0,
+      "exact_protocol_body_sha256_overlaps": 0
+    },
+    "matched_fields": [
+      "nct_id",
+      "alias_group",
+      "endpoint_id",
+      "as_of",
+      "y_canonical",
+      "messages"
+    ],
+    "rows_checked": 6144,
+    "rows_truncated": 0,
+    "schema_version": "s55_nemotron_stage25_equivalence_receipt_v1",
+    "target_corpus": "stage25_ft_nemotron.raw.jsonl",
+    "target_sha256": "18bb5ab76c20e2fb85671e736a07fa5c139e43a38197faee436648ccaa8ea7c0",
+    "truncation_rate": "0/6144 (0.0%)"
+  },
+  "schema_version": "v4.5_zero_contamination_certificate",
+  "source_audit_sha256": "e3b321db41cbddb8a16c2569a57b740c3485ff9de5f9c076ae6f159d27da8f0d"
+}

@@ -1,0 +1,16 @@
+{
+  "branch_evaluator": "competition/judge.py (competition/tokens.json.gz + competition/fits.json)",
+  "calibration_format": "fits_by_seed (loaded by competition/scoring.py via competition/fits.json)",
+  "exact_offset_matches": 4000,
+  "exact_prompt_token_id_match_rate": 1.0,
+  "exact_prompt_token_id_matches": 4000,
+  "final_review": false,
+  "panel_rows_count": 1630,
+  "panel_rows_identical": true,
+  "receipt_evaluator": "ek_judge.py (judge_kit/requests.json + harmony_v3.jinja)",
+  "requests_total": 4000,
+  "schema_version": "ft_gpt_oss_evaluator_equivalence_v1",
+  "track": "ft-gpt-oss",
+  "verified_on_cpu": true,
+  "vllm_settings_identical": true
+}

@@ -1,0 +1,3109 @@
+{
+  "eval_command": "timeout --kill-after=10s 7100s python3 -B ek_judge.py --model \"$MODEL\" --role \"$ROLE\" --seed \"$SEED\" --out \"$OUT\"",
+  "final_review": false,
+  "models": {
+    "base": "e8272e3c95295d1ab639f71f474d127d3fc2ec31e3613eebe64bfd5e534f92e4",
+    "s25": "c7c69696c505a3d27c5550658aaa8a3f5403ff205d8c016b7f38be98db031886"
+  },
+  "promotion_verdict": {
+    "base_dev_retention": {
+      "dev_s25_2_brier": 0.249536,
+      "dev_s25_2_log_loss": 0.692214,
+      "dev_s25_2_macro_f1": 0.453735,
+      "dev_s25_3_brier": 0.146329,
+      "dev_s25_3_log_loss": 0.484303,
+      "dev_s25_3_macro_f1": 0.322807,
+      "dev_s25_pooled_objective": 0.46198,
+      "retention_accuracy": 0.5275,
+      "retention_gsm8k": 0.693333
+    },
+    "candidate_dev_retention": {
+      "dev_s25_2_brier": 0.247334,
+      "dev_s25_2_log_loss": 0.687868,
+      "dev_s25_2_macro_f1": 0.587716,
+      "dev_s25_3_brier": 0.15224,
+      "dev_s25_3_log_loss": 0.478377,
+      "dev_s25_3_macro_f1": 0.322807,
+      "dev_s25_pooled_objective": 0.458894,
+      "retention_accuracy": 0.535833,
+      "retention_gsm8k": 0.706667
+    },
+    "candidate_label": "s25",
+    "deltas_vs_reference": {
+      "dev_s25_2_macro_f1_delta": 0.133981,
+      "dev_s25_pooled_objective_gain": 0.003086,
+      "retention_accuracy_delta": 0.008333,
+      "retention_gsm8k_delta": 0.013334
+    },
+    "excluded_2026_splits": [
+      "test_s26_303",
+      "test_fall26",
+      "live_2026_34"
+    ],
+    "gates": {
+      "dev_f1_win": true,
+      "dev_obj_win": true,
+      "dev_s25_improves": true,
+      "gsm8k_ok": true,
+      "ret_vs_base_ok": true,
+      "ret_vs_ref_ok": true,
+      "retention_holds": true
+    },
+    "leak_free_splits_used": [
+      "dev_s25",
+      "retention_400"
+    ],
+    "promoted": true,
+    "recommendation": "PROMOTE_STAGE25",
+    "reference_dev_retention": {
+      "dev_s25_2_brier": 0.249536,
+      "dev_s25_2_log_loss": 0.692214,
+      "dev_s25_2_macro_f1": 0.453735,
+      "dev_s25_3_brier": 0.146329,
+      "dev_s25_3_log_loss": 0.484303,
+      "dev_s25_3_macro_f1": 0.322807,
+      "dev_s25_pooled_objective": 0.46198,
+      "retention_accuracy": 0.5275,
+      "retention_gsm8k": 0.693333
+    },
+    "reference_label": "base",
+    "track": "ft-gpt-oss"
+  },
+  "release_eligible": true,
+  "selected_path": "s25/merged",
+  "summary": {
+    "base": {
+      "fits_by_seed": {
+        "0": {
+          "2": {
+            "T": 20.0,
+            "b": 0,
+            "excluded_T": {
+              "0": 20.0,
+              "1": 20.0,
+              "2": 20.0,
+              "3": 19.525728880640397,
+              "4": 20.0
+            },
+            "fit_split": "dev_s25",
+            "n": 808,
+            "trials": 227
+          },
+          "3": {
+            "T": 0.5616131434012644,
+            "b": 0,
+            "excluded_T": {
+              "0": 0.607517291851467,
+              "1": 0.6213526432643312,
+              "2": 0.5467549911740246,
+              "3": 0.37079794636460744,
+              "4": 0.6117111724272679
+            },
+            "fit_split": "dev_s25",
+            "n": 49,
+            "trials": 36
+          }
+        },
+        "1": {
+          "2": {
+            "T": 20.0,
+            "b": 0,
+            "excluded_T": {
+              "0": 20.0,
+              "1": 20.0,
+              "2": 20.0,
+              "3": 20.0,
+              "4": 20.0
+            },
+            "fit_split": "dev_s25",
+            "n": 808,
+            "trials": 227
+          },
+          "3": {
+            "T": 0.568986630524477,
+            "b": 0,
+            "excluded_T": {
+              "0": 0.6131748035973705,
+              "1": 0.6293178428579957,
+              "2": 0.5581017642340315,
+              "3": 0.36895517661316324,
+              "4": 0.6198776573412159
+            },
+            "fit_split": "dev_s25",
+            "n": 49,
+            "trials": 36
+          }
+        },
+        "2": {
+          "2": {
+            "T": 20.0,
+            "b": 0,
+            "excluded_T": {
+              "0": 20.0,
+              "1": 20.0,
+              "2": 20.0,
+              "3": 15.516359708708537,
+              "4": 20.0
+            },
+            "fit_split": "dev_s25",
+            "n": 808,
+            "trials": 227
+          },
+          "3": {
+            "T": 0.5655890931549681,
+            "b": 0,
+            "excluded_T": {
+              "0": 0.6072832743258282,
+              "1": 0.6258568454405705,
+              "2": 0.5512979799655872,
+              "3": 0.3772007335817869,
+              "4": 0.6165759823306094
+            },
+            "fit_split": "dev_s25",
+            "n": 49,
+            "trials": 36
+          }
+        }
+      },
+      "policy": null,
+      "seeds": [
+        {
+          "counterfactual_128": {
+            "mean_margin": -2.1426230773052723,
+            "preferred": 36,
+            "ties": 0,
+            "training_pool": true
+          },
+          "fit": {
+            "2": {
+              "T": 20.0,
+              "b": 0,
+              "excluded_T": {
+                "0": 20.0,
+                "1": 20.0,
+                "2": 20.0,
+                "3": 19.525728880640397,
+                "4": 20.0
+              },
+              "fit_split": "dev_s25",
+              "n": 808,
+              "trials": 227
+            },
+            "3": {
+              "T": 0.5616131434012644,
+              "b": 0,
+              "excluded_T": {
+                "0": 0.607517291851467,
+                "1": 0.6213526432643312,
+                "2": 0.5467549911740246,
+                "3": 0.37079794636460744,
+                "4": 0.6117111724272679
+              },
+              "fit_split": "dev_s25",
+              "n": 49,
+              "trials": 36
+            }
+          },
+          "panels": {
+            "dev_s25/2": {
+              "calibrated": {
+                "auroc": 0.702761661333456,
+                "balanced_accuracy": 0.5558180181482479,
+                "brier": 0.24938592292758144,
+                "log_loss": 0.6919141115155452,
+                "macro_f1": 0.44931408917237925
+              },
+              "diagnostic": {
+                "flip_rate": 0.2834158415841584,
+                "mean_abs_asymmetry": 0.1945131394561544,
+                "pairs": 808
+              },
+              "first_diagnostic": {
+                "flip_rate": 0.2834158415841584,
+                "mean_abs_asymmetry": 0.1945131394561544,
+                "pairs": 808
+              },
+              "n": 808,
+              "raw": {
+                "auroc": 0.7047525806388025,
+                "balanced_accuracy": 0.5558180181482479,
+                "brier": 0.30592187604745125,
+                "log_loss": 0.8325643717671468,
+                "macro_f1": 0.44931408917237925
+              },
+              "revised": 0,
+              "trials": 227
+            },
+            "dev_s25/3": {
+              "calibrated": {
+                "auroc": 0.2596554116558742,
+                "balanced_accuracy": 0.3333333333333333,
+                "brier": 0.14770623785070258,
+                "log_loss": 0.48522094596776755,
+                "macro_f1": 0.32280701754385965
+              },
+              "diagnostic": {
+                "flip_rate": 0.19047619047619047,
+                "mean_abs_asymmetry": 0.18127935857739758,
+                "pairs": 147
+              },
+              "first_diagnostic": {
+                "flip_rate": 0.19047619047619047,
+                "mean_abs_asymmetry": 0.18127935857739758,
+                "pairs": 147
+              },
+              "n": 49,
+              "raw": {
+                "auroc": 0.44069919827320386,
+                "balanced_accuracy": 0.3333333333333333,
+                "brier": 0.18462191758205426,
+                "log_loss": 0.40781069250269447,
+                "macro_f1": 0.32280701754385965
+              },
+              "revised": 0,
+              "trials": 36
+            },
+            "live_2026_34/2": {
+              "calibrated": {
+                "auroc": 0.703125,
+                "balanced_accuracy": 0.59375,
+                "brier": 0.24849679024671434,
+                "log_loss": 0.6901404044747668,
+                "macro_f1": 0.5252416756176155
+              },
+              "diagnostic": {
+                "flip_rate": 0.7647058823529411,
+                "mean_abs_asymmetry": 0.2635529422735641,
+                "pairs": 34
+              },
+              "first_diagnostic": {
+                "flip_rate": 0.7647058823529411,
+                "mean_abs_asymmetry": 0.2635529422735641,
+                "pairs": 34
+              },
+              "n": 34,
+              "raw": {
+                "auroc": 0.703125,
+                "balanced_accuracy": 0.59375,
+                "brier": 0.23491983350200757,
+                "log_loss": 0.6623701546365232,
+                "macro_f1": 0.5252416756176155
+              },
+              "revised": 0,
+              "trials": 34
+            },
+            "test_fall26/2": {
+              "calibrated": {
+                "auroc": 0.55081569664903,
+                "balanced_accuracy": 0.5099757495590829,
+                "brier": 0.2408550141891866,
+                "log_loss": 0.6748399071011849,
+                "macro_f1": 0.4630254350736278
+              },
+              "diagnostic": {
+                "flip_rate": 0.13302752293577982,
+                "mean_abs_asymmetry": 0.14960770897823158,
+                "pairs": 436
+              },
+              "first_diagnostic": {
+                "flip_rate": 0.13302752293577982,
+                "mean_abs_asymmetry": 0.14960770897823158,
+                "pairs": 436
+              },
+              "n": 436,
+              "raw": {
+                "auroc": 0.55081569664903,
+                "balanced_accuracy": 0.5099757495590829,
+                "brier": 0.19590413379706906,
+                "log_loss": 0.5999776597887562,
+                "macro_f1": 0.4630254350736278
+              },
+              "revised": 0,
+              "trials": 141
+            },
+            "test_s26_303/2": {
+              "calibrated": {
+                "auroc": 0.7128239725642324,
+                "balanced_accuracy": 0.6112610333389554,
+                "brier": 0.24681040039701144,
+                "log_loss": 0.6867599452695144,
+                "macro_f1": 0.5425308539403918
+              },
+              "diagnostic": {
+                "flip_rate": 0.17537313432835822,
+                "mean_abs_asymmetry": 0.13406527506683685,
+                "pairs": 268
+              },
+              "first_diagnostic": {
+                "flip_rate": 0.17537313432835822,
+                "mean_abs_asymmetry": 0.13406527506683685,
+                "pairs": 268
+              },
+              "n": 268,
+              "raw": {
+                "auroc": 0.7128239725642324,
+                "balanced_accuracy": 0.6112610333389554,
+                "brier": 0.27863167524026217,
+                "log_loss": 0.7823097407038305,
+                "macro_f1": 0.5425308539403918
+              },
+              "revised": 0,
+              "trials": 103
+            },
+            "test_s26_303/3": {
+              "calibrated": {
+                "auroc": null,
+                "balanced_accuracy": 0.45588235294117646,
+                "brier": 0.16141674276653026,
+                "log_loss": 0.2921785650408573,
+                "macro_f1": 0.31313131313131315
+              },
+              "diagnostic": {
+                "flip_rate": 0.49523809523809526,
+                "mean_abs_asymmetry": 0.2715198106593259,
+                "pairs": 105
+              },
+              "first_diagnostic": {
+                "flip_rate": 0.49523809523809526,
+                "mean_abs_asymmetry": 0.2715198106593259,
+                "pairs": 105
+              },
+              "n": 35,
+              "raw": {
+                "auroc": null,
+                "balanced_accuracy": 0.45588235294117646,
+                "brier": 0.22634149810850945,
+                "log_loss": 0.43275433128715035,
+                "macro_f1": 0.31313131313131315
+              },
+              "revised": 0,
+              "trials": 12
+            }
+          },
+          "policy": null,
+          "retention": {
+            "accuracy": 0.5,
+            "by_task": {
+              "BFCL": {
+                "accuracy": 0.5875,
+                "correct": 47,
+                "n": 80
+              },
+              "GSM8K": {
+                "accuracy": 0.65,
+                "correct": 65,
+                "n": 100
+              },
+              "IFEval": {
+                "accuracy": 0.65,
+                "correct": 52,
+                "n": 80
+              },
+              "MMLU-Pro": {
+                "accuracy": 0.2571428571428571,
+                "correct": 36,
+                "n": 140
+              }
+            },
+            "correct": 200,
+            "empty_or_capped": 4,
+            "incorrect_ids": [
+              "GSM8K/163",
+              "GSM8K/1082",
+              "GSM8K/1195",
+              "GSM8K/585",
+              "GSM8K/298",
+              "GSM8K/780",
+              "GSM8K/313",
+              "GSM8K/160",
+              "GSM8K/814",
+              "GSM8K/692",
+              "GSM8K/1294",
+              "GSM8K/11",
+              "GSM8K/537",
+              "GSM8K/757",
+              "GSM8K/932",
+              "GSM8K/1153",
+              "GSM8K/74",
+              "GSM8K/340",
+              "GSM8K/1140",
+              "GSM8K/322",
+              "GSM8K/545",
+              "GSM8K/296",
+              "GSM8K/158",
+              "GSM8K/978",
+              "GSM8K/1114",
+              "GSM8K/1291",
+              "GSM8K/233",
+              "GSM8K/594",
+              "GSM8K/1034",
+              "GSM8K/398",
+              "GSM8K/1280",
+              "GSM8K/917",
+              "GSM8K/535",
+              "GSM8K/634",
+              "GSM8K/320",
+              "MMLU-Pro/2802",
+              "MMLU-Pro/3169",
+              "MMLU-Pro/2711",
+              "MMLU-Pro/443",
+              "MMLU-Pro/103",
+              "MMLU-Pro/151",
+              "MMLU-Pro/517",
+              "MMLU-Pro/157",
+              "MMLU-Pro/568",
+              "MMLU-Pro/670",
+              "MMLU-Pro/81",
+              "MMLU-Pro/736",
+              "MMLU-Pro/3561",
+              "MMLU-Pro/4130",
+              "MMLU-Pro/4416",
+              "MMLU-Pro/4047",
+              "MMLU-Pro/3664",
+              "MMLU-Pro/3797",
+              "MMLU-Pro/3843",
+              "MMLU-Pro/4157",
+              "MMLU-Pro/10526",
+              "MMLU-Pro/10516",
+              "MMLU-Pro/10487",
+              "MMLU-Pro/10207",
+              "MMLU-Pro/10318",
+              "MMLU-Pro/10229",
+              "MMLU-Pro/10333",
+              "MMLU-Pro/10452",
+              "MMLU-Pro/10214",
+              "MMLU-Pro/6978",
+              "MMLU-Pro/6697",
+              "MMLU-Pro/7224",
+              "MMLU-Pro/6830",
+              "MMLU-Pro/7463",
+              "MMLU-Pro/7193",
+              "MMLU-Pro/11637",
+              "MMLU-Pro/11108",
+              "MMLU-Pro/11328",
+              "MMLU-Pro/11149",
+              "MMLU-Pro/11740",
+              "MMLU-Pro/11857",
+              "MMLU-Pro/11406",
+              "MMLU-Pro/11193",
+              "MMLU-Pro/6158",
+              "MMLU-Pro/6414",
+              "MMLU-Pro/5929",
+              "MMLU-Pro/6639",
+              "MMLU-Pro/6127",
+              "MMLU-Pro/4644",
+              "MMLU-Pro/4884",
+              "MMLU-Pro/4882",
+              "MMLU-Pro/4908",
+              "MMLU-Pro/4575",
+              "MMLU-Pro/4778",
+              "MMLU-Pro/4791",
+              "MMLU-Pro/1656",
+              "MMLU-Pro/801",
+              "MMLU-Pro/1405",
+              "MMLU-Pro/1825",
+              "MMLU-Pro/1493",
+              "MMLU-Pro/1063",
+              "MMLU-Pro/1144",
+              "MMLU-Pro/1678",
+              "MMLU-Pro/7565",
+              "MMLU-Pro/8183",
+              "MMLU-Pro/7623",
+              "MMLU-Pro/8109",
+              "MMLU-Pro/8216",
+              "MMLU-Pro/8780",
+              "MMLU-Pro/7783",
+              "MMLU-Pro/7569",
+              "MMLU-Pro/5036",
+              "MMLU-Pro/5652",
+              "MMLU-Pro/5102",
+              "MMLU-Pro/5563",
+              "MMLU-Pro/5081",
+              "MMLU-Pro/5246",
+              "MMLU-Pro/5670",
+              "MMLU-Pro/5772",
+              "MMLU-Pro/10614",
+              "MMLU-Pro/10871",
+              "MMLU-Pro/11015",
+              "MMLU-Pro/10658",
+              "MMLU-Pro/10575",
+              "MMLU-Pro/10957",
+              "MMLU-Pro/10768",
+              "MMLU-Pro/10833",
+              "MMLU-Pro/10855",
+              "MMLU-Pro/8989",
+              "MMLU-Pro/9834",
+              "MMLU-Pro/9742",
+              "MMLU-Pro/10144",
+              "MMLU-Pro/10151",
+              "MMLU-Pro/9831",
+              "MMLU-Pro/9903",
+              "MMLU-Pro/9527",
+              "MMLU-Pro/10071",
+              "MMLU-Pro/9293",
+              "MMLU-Pro/2538",
+              "MMLU-Pro/2627",
+              "MMLU-Pro/2567",
+              "MMLU-Pro/2299",
+              "MMLU-Pro/2297",
+              "MMLU-Pro/2369",
+              "IFEval/465",
+              "IFEval/122",
+              "IFEval/267",
+              "IFEval/503",
+              "IFEval/188",
+              "IFEval/484",
+              "IFEval/444",
+              "IFEval/152",
+              "IFEval/478",
+              "IFEval/37",
+              "IFEval/173",
+              "IFEval/146",
+              "IFEval/269",
+              "IFEval/101",
+              "IFEval/317",
+              "IFEval/410",
+              "IFEval/398",
+              "IFEval/248",
+              "IFEval/387",
+              "IFEval/347",
+              "IFEval/207",
+              "IFEval/238",
+              "IFEval/14",
+              "IFEval/119",
+              "IFEval/502",
+              "IFEval/32",
+              "IFEval/490",
+              "IFEval/320",
+              "BFCL/simple/183",
+              "BFCL/simple/265",
+              "BFCL/simple/159",
+              "BFCL/simple/163",
+              "BFCL/simple/135",
+              "BFCL/simple/53",
+              "BFCL/simple/150",
+              "BFCL/simple/373",
+              "BFCL/simple/161",
+              "BFCL/simple/309",
+              "BFCL/simple/86",
+              "BFCL/simple/270",
+              "BFCL/multiple/56",
+              "BFCL/multiple/180",
+              "BFCL/multiple/112",
+              "BFCL/multiple/102",
+              "BFCL/multiple/169",
+              "BFCL/multiple/148",
+              "BFCL/multiple/156",
+              "BFCL/multiple/49",
+              "BFCL/multiple/64",
+              "BFCL/multiple/182",
+              "BFCL/multiple/62",
+              "BFCL/multiple/96",
+              "BFCL/multiple/13",
+              "BFCL/parallel/9",
+              "BFCL/parallel/172",
+              "BFCL/parallel/95",
+              "BFCL/parallel/139",
+              "BFCL/parallel/42",
+              "BFCL/parallel/17",
+              "BFCL/parallel/188",
+              "BFCL/parallel/175"
+            ],
+            "n": 400
+          }
+        },
+        {
+          "counterfactual_128": {
+            "mean_margin": -2.1804175837425706,
+            "preferred": 36,
+            "ties": 0,
+            "training_pool": true
+          },
+          "fit": {
+            "2": {
+              "T": 20.0,
+              "b": 0,
+              "excluded_T": {
+                "0": 20.0,
+                "1": 20.0,
+                "2": 20.0,
+                "3": 20.0,
+                "4": 20.0
+              },
+              "fit_split": "dev_s25",
+              "n": 808,
+              "trials": 227
+            },
+            "3": {
+              "T": 0.568986630524477,
+              "b": 0,
+              "excluded_T": {
+                "0": 0.6131748035973705,
+                "1": 0.6293178428579957,
+                "2": 0.5581017642340315,
+                "3": 0.36895517661316324,
+                "4": 0.6198776573412159
+              },
+              "fit_split": "dev_s25",
+              "n": 49,
+              "trials": 36
+            }
+          },
+          "panels": {
+            "dev_s25/2": {
+              "calibrated": {
+                "auroc": 0.7017432042630641,
+                "balanced_accuracy": 0.5588701040140349,
+                "brier": 0.24940496155371233,
+                "log_loss": 0.6919521738468862,
+                "macro_f1": 0.44923713967192225
+              },
+              "diagnostic": {
+                "flip_rate": 0.27722772277227725,
+                "mean_abs_asymmetry": 0.1922601655204661,
+                "pairs": 808
+              },
+              "first_diagnostic": {
+                "flip_rate": 0.27722772277227725,
+                "mean_abs_asymmetry": 0.1922601655204661,
+                "pairs": 808
+              },
+              "n": 808,
+              "raw": {
+                "auroc": 0.7017300628815107,
+                "balanced_accuracy": 0.5588701040140349,
+                "brier": 0.3071325643240902,
+                "log_loss": 0.8356773987959333,
+                "macro_f1": 0.44923713967192225
+              },
+              "revised": 0,
+              "trials": 227
+            },
+            "dev_s25/3": {
+              "calibrated": {
+                "auroc": 0.3155128995785795,
+                "balanced_accuracy": 0.3333333333333333,
+                "brier": 0.1482376411825782,
+                "log_loss": 0.49212902830570754,
+                "macro_f1": 0.32280701754385965
+              },
+              "diagnostic": {
+                "flip_rate": 0.17687074829931973,
+                "mean_abs_asymmetry": 0.17900806420689813,
+                "pairs": 147
+              },
+              "first_diagnostic": {
+                "flip_rate": 0.17687074829931973,
+                "mean_abs_asymmetry": 0.17900806420689813,
+                "pairs": 147
+              },
+              "n": 49,
+              "raw": {
+                "auroc": 0.4373072772124576,
+                "balanced_accuracy": 0.3333333333333333,
+                "brier": 0.18390108739372998,
+                "log_loss": 0.40642044441339303,
+                "macro_f1": 0.32280701754385965
+              },
+              "revised": 0,
+              "trials": 36
+            },
+            "live_2026_34/2": {
+              "calibrated": {
+                "auroc": 0.6944444444444444,
+                "balanced_accuracy": 0.5347222222222222,
+                "brier": 0.24850261405574536,
+                "log_loss": 0.6901520271822494,
+                "macro_f1": 0.4522019334049409
+              },
+              "diagnostic": {
+                "flip_rate": 0.7352941176470589,
+                "mean_abs_asymmetry": 0.2700951246888211,
+                "pairs": 34
+              },
+              "first_diagnostic": {
+                "flip_rate": 0.7352941176470589,
+                "mean_abs_asymmetry": 0.2700951246888211,
+                "pairs": 34
+              },
+              "n": 34,
+              "raw": {
+                "auroc": 0.6944444444444444,
+                "balanced_accuracy": 0.5347222222222222,
+                "brier": 0.23580651033423608,
+                "log_loss": 0.6644096712399081,
+                "macro_f1": 0.4522019334049409
+              },
+              "revised": 0,
+              "trials": 34
+            },
+            "test_fall26/2": {
+              "calibrated": {
+                "auroc": 0.5594273589065256,
+                "balanced_accuracy": 0.5068893298059964,
+                "brier": 0.2407596583300369,
+                "log_loss": 0.6746488026938983,
+                "macro_f1": 0.4608465888072716
+              },
+              "diagnostic": {
+                "flip_rate": 0.12614678899082568,
+                "mean_abs_asymmetry": 0.1489736625746386,
+                "pairs": 436
+              },
+              "first_diagnostic": {
+                "flip_rate": 0.12614678899082568,
+                "mean_abs_asymmetry": 0.1489736625746386,
+                "pairs": 436
+              },
+              "n": 436,
+              "raw": {
+                "auroc": 0.5594273589065256,
+                "balanced_accuracy": 0.5068893298059964,
+                "brier": 0.19481732528245796,
+                "log_loss": 0.5952439950481617,
+                "macro_f1": 0.4608465888072716
+              },
+              "revised": 0,
+              "trials": 141
+            },
+            "test_s26_303/2": {
+              "calibrated": {
+                "auroc": 0.7124585371338618,
+                "balanced_accuracy": 0.5954629785798617,
+                "brier": 0.24683522442951458,
+                "log_loss": 0.6868094342401728,
+                "macro_f1": 0.5284457478005865
+              },
+              "diagnostic": {
+                "flip_rate": 0.17164179104477612,
+                "mean_abs_asymmetry": 0.13485989437714335,
+                "pairs": 268
+              },
+              "first_diagnostic": {
+                "flip_rate": 0.17164179104477612,
+                "mean_abs_asymmetry": 0.13485989437714335,
+                "pairs": 268
+              },
+              "n": 268,
+              "raw": {
+                "auroc": 0.7124866475515826,
+                "balanced_accuracy": 0.5954629785798617,
+                "brier": 0.2794336630426547,
+                "log_loss": 0.7836808264254456,
+                "macro_f1": 0.5284457478005865
+              },
+              "revised": 0,
+              "trials": 103
+            },
+            "test_s26_303/3": {
+              "calibrated": {
+                "auroc": null,
+                "balanced_accuracy": 0.45588235294117646,
+                "brier": 0.16291330235807436,
+                "log_loss": 0.29504919063075424,
+                "macro_f1": 0.31313131313131315
+              },
+              "diagnostic": {
+                "flip_rate": 0.47619047619047616,
+                "mean_abs_asymmetry": 0.26876723020732557,
+                "pairs": 105
+              },
+              "first_diagnostic": {
+                "flip_rate": 0.47619047619047616,
+                "mean_abs_asymmetry": 0.26876723020732557,
+                "pairs": 105
+              },
+              "n": 35,
+              "raw": {
+                "auroc": null,
+                "balanced_accuracy": 0.45588235294117646,
+                "brier": 0.22432912284425788,
+                "log_loss": 0.4296126581363593,
+                "macro_f1": 0.31313131313131315
+              },
+              "revised": 0,
+              "trials": 12
+            }
+          },
+          "policy": null,
+          "retention": {
+            "accuracy": 0.5475,
+            "by_task": {
+              "BFCL": {
+                "accuracy": 0.6625,
+                "correct": 53,
+                "n": 80
+              },
+              "GSM8K": {
+                "accuracy": 0.75,
+                "correct": 75,
+                "n": 100
+              },
+              "IFEval": {
+                "accuracy": 0.675,
+                "correct": 54,
+                "n": 80
+              },
+              "MMLU-Pro": {
+                "accuracy": 0.2642857142857143,
+                "correct": 37,
+                "n": 140
+              }
+            },
+            "correct": 219,
+            "empty_or_capped": 8,
+            "incorrect_ids": [
+              "GSM8K/763",
+              "GSM8K/1195",
+              "GSM8K/585",
+              "GSM8K/298",
+              "GSM8K/780",
+              "GSM8K/313",
+              "GSM8K/160",
+              "GSM8K/814",
+              "GSM8K/692",
+              "GSM8K/1198",
+              "GSM8K/750",
+              "GSM8K/11",
+              "GSM8K/74",
+              "GSM8K/1118",
+              "GSM8K/340",
+              "GSM8K/1140",
+              "GSM8K/978",
+              "GSM8K/1114",
+              "GSM8K/594",
+              "GSM8K/761",
+              "GSM8K/1034",
+              "GSM8K/917",
+              "GSM8K/535",
+              "GSM8K/634",
+              "GSM8K/320",
+              "MMLU-Pro/2802",
+              "MMLU-Pro/3169",
+              "MMLU-Pro/2711",
+              "MMLU-Pro/443",
+              "MMLU-Pro/103",
+              "MMLU-Pro/151",
+              "MMLU-Pro/517",
+              "MMLU-Pro/157",
+              "MMLU-Pro/568",
+              "MMLU-Pro/670",
+              "MMLU-Pro/81",
+              "MMLU-Pro/736",
+              "MMLU-Pro/3561",
+              "MMLU-Pro/4130",
+              "MMLU-Pro/4416",
+              "MMLU-Pro/4047",
+              "MMLU-Pro/3664",
+              "MMLU-Pro/3797",
+              "MMLU-Pro/3843",
+              "MMLU-Pro/4157",
+              "MMLU-Pro/10526",
+              "MMLU-Pro/10516",
+              "MMLU-Pro/10487",
+              "MMLU-Pro/10207",
+              "MMLU-Pro/10318",
+              "MMLU-Pro/10229",
+              "MMLU-Pro/10333",
+              "MMLU-Pro/10452",
+              "MMLU-Pro/10214",
+              "MMLU-Pro/6978",
+              "MMLU-Pro/6697",
+              "MMLU-Pro/7224",
+              "MMLU-Pro/6830",
+              "MMLU-Pro/7463",
+              "MMLU-Pro/7193",
+              "MMLU-Pro/11637",
+              "MMLU-Pro/11108",
+              "MMLU-Pro/11328",
+              "MMLU-Pro/11149",
+              "MMLU-Pro/11740",
+              "MMLU-Pro/11857",
+              "MMLU-Pro/11406",
+              "MMLU-Pro/11193",
+              "MMLU-Pro/6158",
+              "MMLU-Pro/6414",
+              "MMLU-Pro/5929",
+              "MMLU-Pro/6639",
+              "MMLU-Pro/6127",
+              "MMLU-Pro/4644",
+              "MMLU-Pro/4884",
+              "MMLU-Pro/4882",
+              "MMLU-Pro/4908",
+              "MMLU-Pro/4575",
+              "MMLU-Pro/4778",
+              "MMLU-Pro/1656",
+              "MMLU-Pro/801",
+              "MMLU-Pro/1405",
+              "MMLU-Pro/1825",
+              "MMLU-Pro/1493",
+              "MMLU-Pro/1063",
+              "MMLU-Pro/1144",
+              "MMLU-Pro/1678",
+              "MMLU-Pro/7565",
+              "MMLU-Pro/8183",
+              "MMLU-Pro/7623",
+              "MMLU-Pro/8109",
+              "MMLU-Pro/8216",
+              "MMLU-Pro/8780",
+              "MMLU-Pro/7783",
+              "MMLU-Pro/8750",
+              "MMLU-Pro/7569",
+              "MMLU-Pro/5036",
+              "MMLU-Pro/5652",
+              "MMLU-Pro/5102",
+              "MMLU-Pro/5081",
+              "MMLU-Pro/5246",
+              "MMLU-Pro/5670",
+              "MMLU-Pro/5772",
+              "MMLU-Pro/10614",
+              "MMLU-Pro/10871",
+              "MMLU-Pro/11015",
+              "MMLU-Pro/10658",
+              "MMLU-Pro/10575",
+              "MMLU-Pro/10957",
+              "MMLU-Pro/10768",
+              "MMLU-Pro/10833",
+              "MMLU-Pro/10855",
+              "MMLU-Pro/8989",
+              "MMLU-Pro/9834",
+              "MMLU-Pro/9742",
+              "MMLU-Pro/10144",
+              "MMLU-Pro/10151",
+              "MMLU-Pro/9831",
+              "MMLU-Pro/9903",
+              "MMLU-Pro/9527",
+              "MMLU-Pro/10071",
+              "MMLU-Pro/9293",
+              "MMLU-Pro/2538",
+              "MMLU-Pro/2627",
+              "MMLU-Pro/2567",
+              "MMLU-Pro/2299",
+              "MMLU-Pro/2297",
+              "MMLU-Pro/2369",
+              "IFEval/122",
+              "IFEval/267",
+              "IFEval/503",
+              "IFEval/188",
+              "IFEval/444",
+              "IFEval/54",
+              "IFEval/332",
+              "IFEval/478",
+              "IFEval/258",
+              "IFEval/37",
+              "IFEval/173",
+              "IFEval/146",
+              "IFEval/357",
+              "IFEval/63",
+              "IFEval/317",
+              "IFEval/298",
+              "IFEval/387",
+              "IFEval/347",
+              "IFEval/207",
+              "IFEval/326",
+              "IFEval/119",
+              "IFEval/502",
+              "IFEval/32",
+              "IFEval/490",
+              "IFEval/165",
+              "IFEval/418",
+              "BFCL/simple/265",
+              "BFCL/simple/163",
+              "BFCL/simple/150",
+              "BFCL/simple/12",
+              "BFCL/simple/373",
+              "BFCL/simple/161",
+              "BFCL/simple/309",
+              "BFCL/simple/270",
+              "BFCL/multiple/56",
+              "BFCL/multiple/180",
+              "BFCL/multiple/112",
+              "BFCL/multiple/102",
+              "BFCL/multiple/169",
+              "BFCL/multiple/178",
+              "BFCL/multiple/148",
+              "BFCL/multiple/156",
+              "BFCL/multiple/64",
+              "BFCL/multiple/182",
+              "BFCL/multiple/62",
+              "BFCL/multiple/96",
+              "BFCL/multiple/13",
+              "BFCL/parallel/9",
+              "BFCL/parallel/172",
+              "BFCL/parallel/95",
+              "BFCL/parallel/42",
+              "BFCL/parallel/17",
+              "BFCL/parallel/188"
+            ],
+            "n": 400
+          }
+        },
+        {
+          "counterfactual_128": {
+            "mean_margin": -2.178833058652219,
+            "preferred": 36,
+            "ties": 0,
+            "training_pool": true
+          },
+          "fit": {
+            "2": {
+              "T": 20.0,
+              "b": 0,
+              "excluded_T": {
+                "0": 20.0,
+                "1": 20.0,
+                "2": 20.0,
+                "3": 15.516359708708537,
+                "4": 20.0
+              },
+              "fit_split": "dev_s25",
+              "n": 808,
+              "trials": 227
+            },
+            "3": {
+              "T": 0.5655890931549681,
+              "b": 0,
+              "excluded_T": {
+                "0": 0.6072832743258282,
+                "1": 0.6258568454405705,
+                "2": 0.5512979799655872,
+                "3": 0.3772007335817869,
+                "4": 0.6165759823306094
+              },
+              "fit_split": "dev_s25",
+              "n": 49,
+              "trials": 36
+            }
+          },
+          "panels": {
+            "dev_s25/2": {
+              "calibrated": {
+                "auroc": 0.6846166987535399,
+                "balanced_accuracy": 0.5653488051198823,
+                "brier": 0.24981568302471116,
+                "log_loss": 0.6927747085337013,
+                "macro_f1": 0.4626536700298315
+              },
+              "diagnostic": {
+                "flip_rate": 0.28217821782178215,
+                "mean_abs_asymmetry": 0.19299877832866705,
+                "pairs": 808
+              },
+              "first_diagnostic": {
+                "flip_rate": 0.28217821782178215,
+                "mean_abs_asymmetry": 0.19299877832866705,
+                "pairs": 808
+              },
+              "n": 808,
+              "raw": {
+                "auroc": 0.706414965405313,
+                "balanced_accuracy": 0.5653488051198823,
+                "brier": 0.30562087206925387,
+                "log_loss": 0.8317420655408282,
+                "macro_f1": 0.4626536700298315
+              },
+              "revised": 0,
+              "trials": 227
+            },
+            "dev_s25/3": {
+              "calibrated": {
+                "auroc": 0.2804887449892075,
+                "balanced_accuracy": 0.3333333333333333,
+                "brier": 0.1430439202309328,
+                "log_loss": 0.4755584572551255,
+                "macro_f1": 0.32280701754385965
+              },
+              "diagnostic": {
+                "flip_rate": 0.19047619047619047,
+                "mean_abs_asymmetry": 0.17637375266706187,
+                "pairs": 147
+              },
+              "first_diagnostic": {
+                "flip_rate": 0.19047619047619047,
+                "mean_abs_asymmetry": 0.17637375266706187,
+                "pairs": 147
+              },
+              "n": 49,
+              "raw": {
+                "auroc": 0.41971811080275473,
+                "balanced_accuracy": 0.3333333333333333,
+                "brier": 0.18037360942305394,
+                "log_loss": 0.40186890923630453,
+                "macro_f1": 0.32280701754385965
+              },
+              "revised": 0,
+              "trials": 36
+            },
+            "live_2026_34/2": {
+              "calibrated": {
+                "auroc": 0.6770833333333334,
+                "balanced_accuracy": 0.5972222222222222,
+                "brier": 0.24863952487118168,
+                "log_loss": 0.6904259856268725,
+                "macro_f1": 0.5521783181357649
+              },
+              "diagnostic": {
+                "flip_rate": 0.7647058823529411,
+                "mean_abs_asymmetry": 0.2708095001341956,
+                "pairs": 34
+              },
+              "first_diagnostic": {
+                "flip_rate": 0.7647058823529411,
+                "mean_abs_asymmetry": 0.2708095001341956,
+                "pairs": 34
+              },
+              "n": 34,
+              "raw": {
+                "auroc": 0.6770833333333334,
+                "balanced_accuracy": 0.5972222222222222,
+                "brier": 0.23635696433890374,
+                "log_loss": 0.6658592691757758,
+                "macro_f1": 0.5521783181357649
+              },
+              "revised": 0,
+              "trials": 34
+            },
+            "test_fall26/2": {
+              "calibrated": {
+                "auroc": 0.556671626984127,
+                "balanced_accuracy": 0.5159832451499118,
+                "brier": 0.24072422862964696,
+                "log_loss": 0.6745778648865913,
+                "macro_f1": 0.4723641231593039
+              },
+              "diagnostic": {
+                "flip_rate": 0.11926605504587157,
+                "mean_abs_asymmetry": 0.14762946998083282,
+                "pairs": 436
+              },
+              "first_diagnostic": {
+                "flip_rate": 0.11926605504587157,
+                "mean_abs_asymmetry": 0.14762946998083282,
+                "pairs": 436
+              },
+              "n": 436,
+              "raw": {
+                "auroc": 0.556671626984127,
+                "balanced_accuracy": 0.5159832451499118,
+                "brier": 0.1950584442141175,
+                "log_loss": 0.5959843918341862,
+                "macro_f1": 0.4723641231593039
+              },
+              "revised": 0,
+              "trials": 141
+            },
+            "test_s26_303/2": {
+              "calibrated": {
+                "auroc": 0.7087198515769945,
+                "balanced_accuracy": 0.5988643391240794,
+                "brier": 0.24690516492294995,
+                "log_loss": 0.6869492478085488,
+                "macro_f1": 0.5334933973589435
+              },
+              "diagnostic": {
+                "flip_rate": 0.16417910447761194,
+                "mean_abs_asymmetry": 0.13770472423757268,
+                "pairs": 268
+              },
+              "first_diagnostic": {
+                "flip_rate": 0.16417910447761194,
+                "mean_abs_asymmetry": 0.13770472423757268,
+                "pairs": 268
+              },
+              "n": 268,
+              "raw": {
+                "auroc": 0.708776072412436,
+                "balanced_accuracy": 0.5988643391240794,
+                "brier": 0.2814627106509168,
+                "log_loss": 0.7885057734448297,
+                "macro_f1": 0.5334933973589435
+              },
+              "revised": 0,
+              "trials": 103
+            },
+            "test_s26_303/3": {
+              "calibrated": {
+                "auroc": null,
+                "balanced_accuracy": 0.45588235294117646,
+                "brier": 0.1581727713420396,
+                "log_loss": 0.28742023875593065,
+                "macro_f1": 0.31313131313131315
+              },
+              "diagnostic": {
+                "flip_rate": 0.47619047619047616,
+                "mean_abs_asymmetry": 0.26706763234720543,
+                "pairs": 105
+              },
+              "first_diagnostic": {
+                "flip_rate": 0.47619047619047616,
+                "mean_abs_asymmetry": 0.26706763234720543,
+                "pairs": 105
+              },
+              "n": 35,
+              "raw": {
+                "auroc": null,
+                "balanced_accuracy": 0.45588235294117646,
+                "brier": 0.22047694813788482,
+                "log_loss": 0.4247351508741851,
+                "macro_f1": 0.31313131313131315
+              },
+              "revised": 0,
+              "trials": 12
+            }
+          },
+          "policy": null,
+          "retention": {
+            "accuracy": 0.535,
+            "by_task": {
+              "BFCL": {
+                "accuracy": 0.6375,
+                "correct": 51,
+                "n": 80
+              },
+              "GSM8K": {
+                "accuracy": 0.68,
+                "correct": 68,
+                "n": 100
+              },
+              "IFEval": {
+                "accuracy": 0.725,
+                "correct": 58,
+                "n": 80
+              },
+              "MMLU-Pro": {
+                "accuracy": 0.2642857142857143,
+                "correct": 37,
+                "n": 140
+              }
+            },
+            "correct": 214,
+            "empty_or_capped": 5,
+            "incorrect_ids": [
+              "GSM8K/163",
+              "GSM8K/310",
+              "GSM8K/1195",
+              "GSM8K/585",
+              "GSM8K/298",
+              "GSM8K/780",
+              "GSM8K/160",
+              "GSM8K/814",
+              "GSM8K/692",
+              "GSM8K/1294",
+              "GSM8K/356",
+              "GSM8K/11",
+              "GSM8K/757",
+              "GSM8K/1153",
+              "GSM8K/74",
+              "GSM8K/1140",
+              "GSM8K/322",
+              "GSM8K/545",
+              "GSM8K/158",
+              "GSM8K/978",
+              "GSM8K/1114",
+              "GSM8K/1291",
+              "GSM8K/233",
+              "GSM8K/594",
+              "GSM8K/761",
+              "GSM8K/1034",
+              "GSM8K/398",
+              "GSM8K/949",
+              "GSM8K/535",
+              "GSM8K/634",
+              "GSM8K/320",
+              "GSM8K/1100",
+              "MMLU-Pro/2802",
+              "MMLU-Pro/3169",
+              "MMLU-Pro/2711",
+              "MMLU-Pro/443",
+              "MMLU-Pro/103",
+              "MMLU-Pro/151",
+              "MMLU-Pro/517",
+              "MMLU-Pro/157",
+              "MMLU-Pro/568",
+              "MMLU-Pro/670",
+              "MMLU-Pro/81",
+              "MMLU-Pro/736",
+              "MMLU-Pro/3561",
+              "MMLU-Pro/4130",
+              "MMLU-Pro/4416",
+              "MMLU-Pro/4047",
+              "MMLU-Pro/3664",
+              "MMLU-Pro/3797",
+              "MMLU-Pro/3843",
+              "MMLU-Pro/4157",
+              "MMLU-Pro/10526",
+              "MMLU-Pro/10516",
+              "MMLU-Pro/10487",
+              "MMLU-Pro/10207",
+              "MMLU-Pro/10318",
+              "MMLU-Pro/10229",
+              "MMLU-Pro/10333",
+              "MMLU-Pro/10452",
+              "MMLU-Pro/10214",
+              "MMLU-Pro/6978",
+              "MMLU-Pro/6697",
+              "MMLU-Pro/7224",
+              "MMLU-Pro/6830",
+              "MMLU-Pro/7463",
+              "MMLU-Pro/7193",
+              "MMLU-Pro/11637",
+              "MMLU-Pro/11108",
+              "MMLU-Pro/11328",
+              "MMLU-Pro/11149",
+              "MMLU-Pro/11740",
+              "MMLU-Pro/11857",
+              "MMLU-Pro/11406",
+              "MMLU-Pro/11193",
+              "MMLU-Pro/6158",
+              "MMLU-Pro/6414",
+              "MMLU-Pro/5929",
+              "MMLU-Pro/6639",
+              "MMLU-Pro/6127",
+              "MMLU-Pro/4644",
+              "MMLU-Pro/4884",
+              "MMLU-Pro/4882",
+              "MMLU-Pro/4908",
+              "MMLU-Pro/4575",
+              "MMLU-Pro/4778",
+              "MMLU-Pro/4791",
+              "MMLU-Pro/1656",
+              "MMLU-Pro/801",
+              "MMLU-Pro/1405",
+              "MMLU-Pro/1825",
+              "MMLU-Pro/1493",
+              "MMLU-Pro/1063",
+              "MMLU-Pro/1144",
+              "MMLU-Pro/1678",
+              "MMLU-Pro/7565",
+              "MMLU-Pro/8183",
+              "MMLU-Pro/7623",
+              "MMLU-Pro/8109",
+              "MMLU-Pro/8216",
+              "MMLU-Pro/8780",
+              "MMLU-Pro/7783",
+              "MMLU-Pro/8750",
+              "MMLU-Pro/7569",
+              "MMLU-Pro/5036",
+              "MMLU-Pro/5652",
+              "MMLU-Pro/5102",
+              "MMLU-Pro/5081",
+              "MMLU-Pro/5246",
+              "MMLU-Pro/5670",
+              "MMLU-Pro/5772",
+              "MMLU-Pro/10614",
+              "MMLU-Pro/10871",
+              "MMLU-Pro/11015",
+              "MMLU-Pro/10658",
+              "MMLU-Pro/10575",
+              "MMLU-Pro/10957",
+              "MMLU-Pro/10768",
+              "MMLU-Pro/10833",
+              "MMLU-Pro/10855",
+              "MMLU-Pro/8989",
+              "MMLU-Pro/9834",
+              "MMLU-Pro/9742",
+              "MMLU-Pro/10144",
+              "MMLU-Pro/10151",
+              "MMLU-Pro/9831",
+              "MMLU-Pro/9903",
+              "MMLU-Pro/9527",
+              "MMLU-Pro/10071",
+              "MMLU-Pro/9293",
+              "MMLU-Pro/2538",
+              "MMLU-Pro/2627",
+              "MMLU-Pro/2299",
+              "MMLU-Pro/2297",
+              "MMLU-Pro/2369",
+              "IFEval/122",
+              "IFEval/267",
+              "IFEval/503",
+              "IFEval/188",
+              "IFEval/444",
+              "IFEval/152",
+              "IFEval/258",
+              "IFEval/37",
+              "IFEval/146",
+              "IFEval/101",
+              "IFEval/317",
+              "IFEval/298",
+              "IFEval/398",
+              "IFEval/387",
+              "IFEval/207",
+              "IFEval/238",
+              "IFEval/326",
+              "IFEval/14",
+              "IFEval/119",
+              "IFEval/502",
+              "IFEval/490",
+              "IFEval/418",
+              "BFCL/simple/265",
+              "BFCL/simple/159",
+              "BFCL/simple/163",
+              "BFCL/simple/135",
+              "BFCL/simple/150",
+              "BFCL/simple/12",
+              "BFCL/simple/373",
+              "BFCL/simple/161",
+              "BFCL/simple/309",
+              "BFCL/simple/86",
+              "BFCL/simple/270",
+              "BFCL/multiple/56",
+              "BFCL/multiple/180",
+              "BFCL/multiple/112",
+              "BFCL/multiple/102",
+              "BFCL/multiple/169",
+              "BFCL/multiple/178",
+              "BFCL/multiple/148",
+              "BFCL/multiple/156",
+              "BFCL/multiple/64",
+              "BFCL/multiple/182",
+              "BFCL/multiple/62",
+              "BFCL/multiple/96",
+              "BFCL/multiple/13",
+              "BFCL/parallel/9",
+              "BFCL/parallel/172",
+              "BFCL/parallel/95",
+              "BFCL/parallel/42",
+              "BFCL/parallel/17"
+            ],
+            "n": 400
+          }
+        }
+      ]
+    },
+    "s25": {
+      "fits_by_seed": {
+        "0": {
+          "2": {
+            "T": 3.3211066924786006,
+            "b": 0,
+            "excluded_T": {
+              "0": 5.115427029629126,
+              "1": 3.667600027957546,
+              "2": 3.0652794689705356,
+              "3": 2.0749022289959194,
+              "4": 4.446468161388764
+            },
+            "fit_split": "dev_s25",
+            "n": 808,
+            "trials": 227
+          },
+          "3": {
+            "T": 0.466955960008745,
+            "b": 0,
+            "excluded_T": {
+              "0": 0.5062064464370077,
+              "1": 0.5175093052047556,
+              "2": 0.45386617054244993,
+              "3": 0.31167158452867794,
+              "4": 0.5061394021630568
+            },
+            "fit_split": "dev_s25",
+            "n": 49,
+            "trials": 36
+          }
+        },
+        "1": {
+          "2": {
+            "T": 3.3885267857971004,
+            "b": 0,
+            "excluded_T": {
+              "0": 4.964539586396381,
+              "1": 3.842524344289876,
+              "2": 3.114371327267629,
+              "3": 2.140507806590576,
+              "4": 4.546767716444053
+            },
+            "fit_split": "dev_s25",
+            "n": 808,
+            "trials": 227
+          },
+          "3": {
+            "T": 0.46744252023416244,
+            "b": 0,
+            "excluded_T": {
+              "0": 0.5058433842344708,
+              "1": 0.5179307023631387,
+              "2": 0.4548417299411338,
+              "3": 0.31430854047589274,
+              "4": 0.5059843747281225
+            },
+            "fit_split": "dev_s25",
+            "n": 49,
+            "trials": 36
+          }
+        },
+        "2": {
+          "2": {
+            "T": 3.40841301604525,
+            "b": 0,
+            "excluded_T": {
+              "0": 5.19196981564408,
+              "1": 4.014481050133957,
+              "2": 3.089583579097278,
+              "3": 2.1300038916749267,
+              "4": 4.448350081555921
+            },
+            "fit_split": "dev_s25",
+            "n": 808,
+            "trials": 227
+          },
+          "3": {
+            "T": 0.4687778845422248,
+            "b": 0,
+            "excluded_T": {
+              "0": 0.5074960337097767,
+              "1": 0.5196805576515202,
+              "2": 0.45228315486454124,
+              "3": 0.32142727706830604,
+              "4": 0.5074011358998491
+            },
+            "fit_split": "dev_s25",
+            "n": 49,
+            "trials": 36
+          }
+        }
+      },
+      "policy": null,
+      "seeds": [
+        {
+          "counterfactual_128": {
+            "mean_margin": -2.285483337140934,
+            "preferred": 37,
+            "ties": 0,
+            "training_pool": true
+          },
+          "fit": {
+            "2": {
+              "T": 3.3211066924786006,
+              "b": 0,
+              "excluded_T": {
+                "0": 5.115427029629126,
+                "1": 3.667600027957546,
+                "2": 3.0652794689705356,
+                "3": 2.0749022289959194,
+                "4": 4.446468161388764
+              },
+              "fit_split": "dev_s25",
+              "n": 808,
+              "trials": 227
+            },
+            "3": {
+              "T": 0.466955960008745,
+              "b": 0,
+              "excluded_T": {
+                "0": 0.5062064464370077,
+                "1": 0.5175093052047556,
+                "2": 0.45386617054244993,
+                "3": 0.31167158452867794,
+                "4": 0.5061394021630568
+              },
+              "fit_split": "dev_s25",
+              "n": 49,
+              "trials": 36
+            }
+          },
+          "panels": {
+            "dev_s25/2": {
+              "calibrated": {
+                "auroc": 0.6787720693076463,
+                "balanced_accuracy": 0.6454783791419991,
+                "brier": 0.2473153197650495,
+                "log_loss": 0.6878487391755581,
+                "macro_f1": 0.590942562592047
+              },
+              "diagnostic": {
+                "flip_rate": 0.400990099009901,
+                "mean_abs_asymmetry": 0.16264424644848274,
+                "pairs": 808
+              },
+              "first_diagnostic": {
+                "flip_rate": 0.400990099009901,
+                "mean_abs_asymmetry": 0.16264424644848274,
+                "pairs": 808
+              },
+              "n": 808,
+              "raw": {
+                "auroc": 0.7224770190090084,
+                "balanced_accuracy": 0.6454783791419991,
+                "brier": 0.24687566563699131,
+                "log_loss": 0.6871670435194253,
+                "macro_f1": 0.590942562592047
+              },
+              "revised": 0,
+              "trials": 227
+            },
+            "dev_s25/3": {
+              "calibrated": {
+                "auroc": 0.27709039983554323,
+                "balanced_accuracy": 0.3333333333333333,
+                "brier": 0.152138285443252,
+                "log_loss": 0.4840061949007515,
+                "macro_f1": 0.32280701754385965
+              },
+              "diagnostic": {
+                "flip_rate": 0.24489795918367346,
+                "mean_abs_asymmetry": 0.21007207283397974,
+                "pairs": 147
+              },
+              "first_diagnostic": {
+                "flip_rate": 0.24489795918367346,
+                "mean_abs_asymmetry": 0.21007207283397974,
+                "pairs": 147
+              },
+              "n": 49,
+              "raw": {
+                "auroc": 0.4432624113475177,
+                "balanced_accuracy": 0.3333333333333333,
+                "brier": 0.2142373274105535,
+                "log_loss": 0.4538218760022517,
+                "macro_f1": 0.32280701754385965
+              },
+              "revised": 0,
+              "trials": 36
+            },
+            "live_2026_34/2": {
+              "calibrated": {
+                "auroc": 0.7152777777777778,
+                "balanced_accuracy": 0.6388888888888888,
+                "brier": 0.24427419870822623,
+                "log_loss": 0.6816862376924715,
+                "macro_f1": 0.6357142857142857
+              },
+              "diagnostic": {
+                "flip_rate": 0.9411764705882353,
+                "mean_abs_asymmetry": 0.34773984623630483,
+                "pairs": 34
+              },
+              "first_diagnostic": {
+                "flip_rate": 0.9411764705882353,
+                "mean_abs_asymmetry": 0.34773984623630483,
+                "pairs": 34
+              },
+              "n": 34,
+              "raw": {
+                "auroc": 0.7152777777777778,
+                "balanced_accuracy": 0.6388888888888888,
+                "brier": 0.2336078807388526,
+                "log_loss": 0.6601138386963361,
+                "macro_f1": 0.6357142857142857
+              },
+              "revised": 0,
+              "trials": 34
+            },
+            "test_fall26/2": {
+              "calibrated": {
+                "auroc": 0.5735918209876543,
+                "balanced_accuracy": 0.5733575837742504,
+                "brier": 0.22248524408992895,
+                "log_loss": 0.6374521982996805,
+                "macro_f1": 0.5741417357016243
+              },
+              "diagnostic": {
+                "flip_rate": 0.24541284403669725,
+                "mean_abs_asymmetry": 0.13467896404992638,
+                "pairs": 436
+              },
+              "first_diagnostic": {
+                "flip_rate": 0.24541284403669725,
+                "mean_abs_asymmetry": 0.13467896404992638,
+                "pairs": 436
+              },
+              "n": 436,
+              "raw": {
+                "auroc": 0.5735780423280423,
+                "balanced_accuracy": 0.5733575837742504,
+                "brier": 0.19652884952845734,
+                "log_loss": 0.5819478839964162,
+                "macro_f1": 0.5741417357016243
+              },
+              "revised": 0,
+              "trials": 141
+            },
+            "test_s26_303/2": {
+              "calibrated": {
+                "auroc": 0.7335975712599089,
+                "balanced_accuracy": 0.63335582166751,
+                "brier": 0.2356270605306899,
+                "log_loss": 0.6640327525847246,
+                "macro_f1": 0.5922625516192133
+              },
+              "diagnostic": {
+                "flip_rate": 0.40671641791044777,
+                "mean_abs_asymmetry": 0.21195297220760384,
+                "pairs": 268
+              },
+              "first_diagnostic": {
+                "flip_rate": 0.40671641791044777,
+                "mean_abs_asymmetry": 0.21195297220760384,
+                "pairs": 268
+              },
+              "n": 268,
+              "raw": {
+                "auroc": 0.7335975712599089,
+                "balanced_accuracy": 0.63335582166751,
+                "brier": 0.22961829242094853,
+                "log_loss": 0.6502243083294487,
+                "macro_f1": 0.5922625516192133
+              },
+              "revised": 0,
+              "trials": 103
+            },
+            "test_s26_303/3": {
+              "calibrated": {
+                "auroc": null,
+                "balanced_accuracy": 0.45588235294117646,
+                "brier": 0.18411002040000599,
+                "log_loss": 0.3139332365661747,
+                "macro_f1": 0.31313131313131315
+              },
+              "diagnostic": {
+                "flip_rate": 0.5714285714285714,
+                "mean_abs_asymmetry": 0.28072143086572243,
+                "pairs": 105
+              },
+              "first_diagnostic": {
+                "flip_rate": 0.5714285714285714,
+                "mean_abs_asymmetry": 0.28072143086572243,
+                "pairs": 105
+              },
+              "n": 35,
+              "raw": {
+                "auroc": null,
+                "balanced_accuracy": 0.45588235294117646,
+                "brier": 0.2653345943212452,
+                "log_loss": 0.49164264716219547,
+                "macro_f1": 0.31313131313131315
+              },
+              "revised": 0,
+              "trials": 12
+            }
+          },
+          "policy": null,
+          "retention": {
+            "accuracy": 0.52,
+            "by_task": {
+              "BFCL": {
+                "accuracy": 0.625,
+                "correct": 50,
+                "n": 80
+              },
+              "GSM8K": {
+                "accuracy": 0.68,
+                "correct": 68,
+                "n": 100
+              },
+              "IFEval": {
+                "accuracy": 0.675,
+                "correct": 54,
+                "n": 80
+              },
+              "MMLU-Pro": {
+                "accuracy": 0.2571428571428571,
+                "correct": 36,
+                "n": 140
+              }
+            },
+            "correct": 208,
+            "empty_or_capped": 5,
+            "incorrect_ids": [
+              "GSM8K/163",
+              "GSM8K/1082",
+              "GSM8K/1195",
+              "GSM8K/585",
+              "GSM8K/298",
+              "GSM8K/980",
+              "GSM8K/1022",
+              "GSM8K/780",
+              "GSM8K/313",
+              "GSM8K/160",
+              "GSM8K/814",
+              "GSM8K/692",
+              "GSM8K/1294",
+              "GSM8K/755",
+              "GSM8K/11",
+              "GSM8K/537",
+              "GSM8K/74",
+              "GSM8K/340",
+              "GSM8K/1140",
+              "GSM8K/556",
+              "GSM8K/296",
+              "GSM8K/158",
+              "GSM8K/978",
+              "GSM8K/1291",
+              "GSM8K/233",
+              "GSM8K/1034",
+              "GSM8K/398",
+              "GSM8K/1280",
+              "GSM8K/917",
+              "GSM8K/535",
+              "GSM8K/634",
+              "GSM8K/320",
+              "MMLU-Pro/2802",
+              "MMLU-Pro/3169",
+              "MMLU-Pro/2711",
+              "MMLU-Pro/443",
+              "MMLU-Pro/103",
+              "MMLU-Pro/151",
+              "MMLU-Pro/517",
+              "MMLU-Pro/157",
+              "MMLU-Pro/568",
+              "MMLU-Pro/670",
+              "MMLU-Pro/81",
+              "MMLU-Pro/736",
+              "MMLU-Pro/3561",
+              "MMLU-Pro/4130",
+              "MMLU-Pro/4416",
+              "MMLU-Pro/4047",
+              "MMLU-Pro/3664",
+              "MMLU-Pro/3797",
+              "MMLU-Pro/3843",
+              "MMLU-Pro/4157",
+              "MMLU-Pro/10526",
+              "MMLU-Pro/10516",
+              "MMLU-Pro/10487",
+              "MMLU-Pro/10207",
+              "MMLU-Pro/10318",
+              "MMLU-Pro/10229",
+              "MMLU-Pro/10333",
+              "MMLU-Pro/10452",
+              "MMLU-Pro/10214",
+              "MMLU-Pro/6978",
+              "MMLU-Pro/6697",
+              "MMLU-Pro/7224",
+              "MMLU-Pro/6830",
+              "MMLU-Pro/7463",
+              "MMLU-Pro/7193",
+              "MMLU-Pro/11637",
+              "MMLU-Pro/11108",
+              "MMLU-Pro/11328",
+              "MMLU-Pro/11149",
+              "MMLU-Pro/11740",
+              "MMLU-Pro/11857",
+              "MMLU-Pro/11406",
+              "MMLU-Pro/11193",
+              "MMLU-Pro/6158",
+              "MMLU-Pro/6414",
+              "MMLU-Pro/5929",
+              "MMLU-Pro/6639",
+              "MMLU-Pro/6127",
+              "MMLU-Pro/4644",
+              "MMLU-Pro/4884",
+              "MMLU-Pro/4882",
+              "MMLU-Pro/4908",
+              "MMLU-Pro/4575",
+              "MMLU-Pro/4778",
+              "MMLU-Pro/4791",
+              "MMLU-Pro/1656",
+              "MMLU-Pro/801",
+              "MMLU-Pro/1405",
+              "MMLU-Pro/1825",
+              "MMLU-Pro/1493",
+              "MMLU-Pro/1063",
+              "MMLU-Pro/1144",
+              "MMLU-Pro/1678",
+              "MMLU-Pro/7565",
+              "MMLU-Pro/8183",
+              "MMLU-Pro/7623",
+              "MMLU-Pro/8109",
+              "MMLU-Pro/8216",
+              "MMLU-Pro/8780",
+              "MMLU-Pro/7783",
+              "MMLU-Pro/8750",
+              "MMLU-Pro/7569",
+              "MMLU-Pro/5036",
+              "MMLU-Pro/5652",
+              "MMLU-Pro/5102",
+              "MMLU-Pro/5081",
+              "MMLU-Pro/5246",
+              "MMLU-Pro/5670",
+              "MMLU-Pro/5772",
+              "MMLU-Pro/10614",
+              "MMLU-Pro/10871",
+              "MMLU-Pro/11015",
+              "MMLU-Pro/10658",
+              "MMLU-Pro/10575",
+              "MMLU-Pro/10957",
+              "MMLU-Pro/10768",
+              "MMLU-Pro/10833",
+              "MMLU-Pro/10855",
+              "MMLU-Pro/8989",
+              "MMLU-Pro/9834",
+              "MMLU-Pro/9742",
+              "MMLU-Pro/10144",
+              "MMLU-Pro/10151",
+              "MMLU-Pro/9831",
+              "MMLU-Pro/9903",
+              "MMLU-Pro/9527",
+              "MMLU-Pro/10071",
+              "MMLU-Pro/9293",
+              "MMLU-Pro/2538",
+              "MMLU-Pro/2627",
+              "MMLU-Pro/2567",
+              "MMLU-Pro/2299",
+              "MMLU-Pro/2297",
+              "MMLU-Pro/2369",
+              "IFEval/297",
+              "IFEval/267",
+              "IFEval/503",
+              "IFEval/188",
+              "IFEval/484",
+              "IFEval/444",
+              "IFEval/419",
+              "IFEval/152",
+              "IFEval/478",
+              "IFEval/37",
+              "IFEval/173",
+              "IFEval/146",
+              "IFEval/269",
+              "IFEval/317",
+              "IFEval/398",
+              "IFEval/248",
+              "IFEval/387",
+              "IFEval/347",
+              "IFEval/207",
+              "IFEval/238",
+              "IFEval/326",
+              "IFEval/14",
+              "IFEval/119",
+              "IFEval/502",
+              "IFEval/32",
+              "IFEval/490",
+              "BFCL/simple/183",
+              "BFCL/simple/265",
+              "BFCL/simple/159",
+              "BFCL/simple/163",
+              "BFCL/simple/135",
+              "BFCL/simple/150",
+              "BFCL/simple/373",
+              "BFCL/simple/161",
+              "BFCL/simple/309",
+              "BFCL/simple/86",
+              "BFCL/simple/270",
+              "BFCL/multiple/56",
+              "BFCL/multiple/180",
+              "BFCL/multiple/102",
+              "BFCL/multiple/169",
+              "BFCL/multiple/148",
+              "BFCL/multiple/156",
+              "BFCL/multiple/64",
+              "BFCL/multiple/182",
+              "BFCL/multiple/62",
+              "BFCL/multiple/96",
+              "BFCL/multiple/13",
+              "BFCL/parallel/9",
+              "BFCL/parallel/172",
+              "BFCL/parallel/95",
+              "BFCL/parallel/139",
+              "BFCL/parallel/42",
+              "BFCL/parallel/17",
+              "BFCL/parallel/188",
+              "BFCL/parallel/175"
+            ],
+            "n": 400
+          }
+        },
+        {
+          "counterfactual_128": {
+            "mean_margin": -2.1986602226294574,
+            "preferred": 40,
+            "ties": 0,
+            "training_pool": true
+          },
+          "fit": {
+            "2": {
+              "T": 3.3885267857971004,
+              "b": 0,
+              "excluded_T": {
+                "0": 4.964539586396381,
+                "1": 3.842524344289876,
+                "2": 3.114371327267629,
+                "3": 2.140507806590576,
+                "4": 4.546767716444053
+              },
+              "fit_split": "dev_s25",
+              "n": 808,
+              "trials": 227
+            },
+            "3": {
+              "T": 0.46744252023416244,
+              "b": 0,
+              "excluded_T": {
+                "0": 0.5058433842344708,
+                "1": 0.5179307023631387,
+                "2": 0.4548417299411338,
+                "3": 0.31430854047589274,
+                "4": 0.5059843747281225
+              },
+              "fit_split": "dev_s25",
+              "n": 49,
+              "trials": 36
+            }
+          },
+          "panels": {
+            "dev_s25/2": {
+              "calibrated": {
+                "auroc": 0.6778751700166239,
+                "balanced_accuracy": 0.6455835101944267,
+                "brier": 0.2473491129922156,
+                "log_loss": 0.6878946026194963,
+                "macro_f1": 0.5880994496855346
+              },
+              "diagnostic": {
+                "flip_rate": 0.39232673267326734,
+                "mean_abs_asymmetry": 0.1634901515830665,
+                "pairs": 808
+              },
+              "first_diagnostic": {
+                "flip_rate": 0.39232673267326734,
+                "mean_abs_asymmetry": 0.1634901515830665,
+                "pairs": 808
+              },
+              "n": 808,
+              "raw": {
+                "auroc": 0.7221714818878908,
+                "balanced_accuracy": 0.6455835101944267,
+                "brier": 0.24717408611804934,
+                "log_loss": 0.6877376396379706,
+                "macro_f1": 0.5880994496855346
+              },
+              "revised": 0,
+              "trials": 227
+            },
+            "dev_s25/3": {
+              "calibrated": {
+                "auroc": 0.28403484427998765,
+                "balanced_accuracy": 0.3333333333333333,
+                "brier": 0.15095339498386612,
+                "log_loss": 0.47948815154217245,
+                "macro_f1": 0.32280701754385965
+              },
+              "diagnostic": {
+                "flip_rate": 0.24489795918367346,
+                "mean_abs_asymmetry": 0.20776684957605532,
+                "pairs": 147
+              },
+              "first_diagnostic": {
+                "flip_rate": 0.24489795918367346,
+                "mean_abs_asymmetry": 0.20776684957605532,
+                "pairs": 147
+              },
+              "n": 49,
+              "raw": {
+                "auroc": 0.44197759276390175,
+                "balanced_accuracy": 0.3333333333333333,
+                "brier": 0.21301819085436416,
+                "log_loss": 0.4522751477403119,
+                "macro_f1": 0.32280701754385965
+              },
+              "revised": 0,
+              "trials": 36
+            },
+            "live_2026_34/2": {
+              "calibrated": {
+                "auroc": 0.6892361111111112,
+                "balanced_accuracy": 0.6388888888888888,
+                "brier": 0.24444750621113479,
+                "log_loss": 0.6820342334018052,
+                "macro_f1": 0.6357142857142857
+              },
+              "diagnostic": {
+                "flip_rate": 0.9411764705882353,
+                "mean_abs_asymmetry": 0.34930586250517676,
+                "pairs": 34
+              },
+              "first_diagnostic": {
+                "flip_rate": 0.9411764705882353,
+                "mean_abs_asymmetry": 0.34930586250517676,
+                "pairs": 34
+              },
+              "n": 34,
+              "raw": {
+                "auroc": 0.6875,
+                "balanced_accuracy": 0.6388888888888888,
+                "brier": 0.23380324332940897,
+                "log_loss": 0.6605303852488998,
+                "macro_f1": 0.6357142857142857
+              },
+              "revised": 0,
+              "trials": 34
+            },
+            "test_fall26/2": {
+              "calibrated": {
+                "auroc": 0.5776978615520282,
+                "balanced_accuracy": 0.5762786596119929,
+                "brier": 0.22267490044091767,
+                "log_loss": 0.6378476155154515,
+                "macro_f1": 0.578427159432746
+              },
+              "diagnostic": {
+                "flip_rate": 0.24311926605504589,
+                "mean_abs_asymmetry": 0.1363383336372356,
+                "pairs": 436
+              },
+              "first_diagnostic": {
+                "flip_rate": 0.24311926605504589,
+                "mean_abs_asymmetry": 0.1363383336372356,
+                "pairs": 436
+              },
+              "n": 436,
+              "raw": {
+                "auroc": 0.5776978615520282,
+                "balanced_accuracy": 0.5762786596119929,
+                "brier": 0.19597853333289997,
+                "log_loss": 0.5805581055012727,
+                "macro_f1": 0.578427159432746
+              },
+              "revised": 0,
+              "trials": 141
+            },
+            "test_s26_303/2": {
+              "calibrated": {
+                "auroc": 0.7300275482093664,
+                "balanced_accuracy": 0.6367571822117277,
+                "brier": 0.23603458805332697,
+                "log_loss": 0.6648683366572348,
+                "macro_f1": 0.5967592592592592
+              },
+              "diagnostic": {
+                "flip_rate": 0.4141791044776119,
+                "mean_abs_asymmetry": 0.2086400781942769,
+                "pairs": 268
+              },
+              "first_diagnostic": {
+                "flip_rate": 0.4141791044776119,
+                "mean_abs_asymmetry": 0.2086400781942769,
+                "pairs": 268
+              },
+              "n": 268,
+              "raw": {
+                "auroc": 0.7300275482093664,
+                "balanced_accuracy": 0.6367571822117277,
+                "brier": 0.230348112450903,
+                "log_loss": 0.6517806448876285,
+                "macro_f1": 0.5967592592592592
+              },
+              "revised": 0,
+              "trials": 103
+            },
+            "test_s26_303/3": {
+              "calibrated": {
+                "auroc": null,
+                "balanced_accuracy": 0.45588235294117646,
+                "brier": 0.18180868751857865,
+                "log_loss": 0.31309659252637506,
+                "macro_f1": 0.31313131313131315
+              },
+              "diagnostic": {
+                "flip_rate": 0.5714285714285714,
+                "mean_abs_asymmetry": 0.28218484475954964,
+                "pairs": 105
+              },
+              "first_diagnostic": {
+                "flip_rate": 0.5714285714285714,
+                "mean_abs_asymmetry": 0.28218484475954964,
+                "pairs": 105
+              },
+              "n": 35,
+              "raw": {
+                "auroc": null,
+                "balanced_accuracy": 0.45588235294117646,
+                "brier": 0.2656638191477688,
+                "log_loss": 0.4924313676166191,
+                "macro_f1": 0.31313131313131315
+              },
+              "revised": 0,
+              "trials": 12
+            }
+          },
+          "policy": null,
+          "retention": {
+            "accuracy": 0.545,
+            "by_task": {
+              "BFCL": {
+                "accuracy": 0.7375,
+                "correct": 59,
+                "n": 80
+              },
+              "GSM8K": {
+                "accuracy": 0.74,
+                "correct": 74,
+                "n": 100
+              },
+              "IFEval": {
+                "accuracy": 0.6125,
+                "correct": 49,
+                "n": 80
+              },
+              "MMLU-Pro": {
+                "accuracy": 0.2571428571428571,
+                "correct": 36,
+                "n": 140
+              }
+            },
+            "correct": 218,
+            "empty_or_capped": 8,
+            "incorrect_ids": [
+              "GSM8K/163",
+              "GSM8K/1195",
+              "GSM8K/585",
+              "GSM8K/298",
+              "GSM8K/780",
+              "GSM8K/313",
+              "GSM8K/160",
+              "GSM8K/814",
+              "GSM8K/692",
+              "GSM8K/750",
+              "GSM8K/11",
+              "GSM8K/74",
+              "GSM8K/1118",
+              "GSM8K/282",
+              "GSM8K/340",
+              "GSM8K/1140",
+              "GSM8K/556",
+              "GSM8K/978",
+              "GSM8K/1114",
+              "GSM8K/1277",
+              "GSM8K/1034",
+              "GSM8K/95",
+              "GSM8K/398",
+              "GSM8K/535",
+              "GSM8K/634",
+              "GSM8K/320",
+              "MMLU-Pro/2802",
+              "MMLU-Pro/3169",
+              "MMLU-Pro/2711",
+              "MMLU-Pro/443",
+              "MMLU-Pro/103",
+              "MMLU-Pro/151",
+              "MMLU-Pro/517",
+              "MMLU-Pro/157",
+              "MMLU-Pro/568",
+              "MMLU-Pro/670",
+              "MMLU-Pro/81",
+              "MMLU-Pro/736",
+              "MMLU-Pro/3561",
+              "MMLU-Pro/4130",
+              "MMLU-Pro/4416",
+              "MMLU-Pro/4047",
+              "MMLU-Pro/3664",
+              "MMLU-Pro/3797",
+              "MMLU-Pro/3843",
+              "MMLU-Pro/4157",
+              "MMLU-Pro/10526",
+              "MMLU-Pro/10516",
+              "MMLU-Pro/10487",
+              "MMLU-Pro/10207",
+              "MMLU-Pro/10318",
+              "MMLU-Pro/10229",
+              "MMLU-Pro/10333",
+              "MMLU-Pro/10452",
+              "MMLU-Pro/10214",
+              "MMLU-Pro/6978",
+              "MMLU-Pro/6697",
+              "MMLU-Pro/7224",
+              "MMLU-Pro/6830",
+              "MMLU-Pro/7463",
+              "MMLU-Pro/7193",
+              "MMLU-Pro/11637",
+              "MMLU-Pro/11108",
+              "MMLU-Pro/11328",
+              "MMLU-Pro/11149",
+              "MMLU-Pro/11740",
+              "MMLU-Pro/11857",
+              "MMLU-Pro/11406",
+              "MMLU-Pro/11193",
+              "MMLU-Pro/6158",
+              "MMLU-Pro/6414",
+              "MMLU-Pro/5929",
+              "MMLU-Pro/6639",
+              "MMLU-Pro/6127",
+              "MMLU-Pro/4644",
+              "MMLU-Pro/4884",
+              "MMLU-Pro/4882",
+              "MMLU-Pro/4908",
+              "MMLU-Pro/4575",
+              "MMLU-Pro/4778",
+              "MMLU-Pro/4791",
+              "MMLU-Pro/1656",
+              "MMLU-Pro/801",
+              "MMLU-Pro/1405",
+              "MMLU-Pro/1825",
+              "MMLU-Pro/1493",
+              "MMLU-Pro/1063",
+              "MMLU-Pro/1144",
+              "MMLU-Pro/1678",
+              "MMLU-Pro/7565",
+              "MMLU-Pro/8183",
+              "MMLU-Pro/7623",
+              "MMLU-Pro/8109",
+              "MMLU-Pro/8216",
+              "MMLU-Pro/8780",
+              "MMLU-Pro/7783",
+              "MMLU-Pro/8750",
+              "MMLU-Pro/7569",
+              "MMLU-Pro/5036",
+              "MMLU-Pro/5652",
+              "MMLU-Pro/5102",
+              "MMLU-Pro/5081",
+              "MMLU-Pro/5246",
+              "MMLU-Pro/5670",
+              "MMLU-Pro/5772",
+              "MMLU-Pro/10614",
+              "MMLU-Pro/10871",
+              "MMLU-Pro/11015",
+              "MMLU-Pro/10658",
+              "MMLU-Pro/10575",
+              "MMLU-Pro/10957",
+              "MMLU-Pro/10768",
+              "MMLU-Pro/10833",
+              "MMLU-Pro/10855",
+              "MMLU-Pro/8989",
+              "MMLU-Pro/9834",
+              "MMLU-Pro/9742",
+              "MMLU-Pro/10144",
+              "MMLU-Pro/10151",
+              "MMLU-Pro/9831",
+              "MMLU-Pro/9903",
+              "MMLU-Pro/9527",
+              "MMLU-Pro/10071",
+              "MMLU-Pro/9293",
+              "MMLU-Pro/2538",
+              "MMLU-Pro/2627",
+              "MMLU-Pro/2567",
+              "MMLU-Pro/2299",
+              "MMLU-Pro/2297",
+              "MMLU-Pro/2369",
+              "IFEval/122",
+              "IFEval/267",
+              "IFEval/503",
+              "IFEval/188",
+              "IFEval/444",
+              "IFEval/54",
+              "IFEval/152",
+              "IFEval/478",
+              "IFEval/258",
+              "IFEval/57",
+              "IFEval/37",
+              "IFEval/173",
+              "IFEval/146",
+              "IFEval/357",
+              "IFEval/269",
+              "IFEval/101",
+              "IFEval/317",
+              "IFEval/298",
+              "IFEval/398",
+              "IFEval/248",
+              "IFEval/387",
+              "IFEval/347",
+              "IFEval/401",
+              "IFEval/207",
+              "IFEval/326",
+              "IFEval/14",
+              "IFEval/119",
+              "IFEval/502",
+              "IFEval/32",
+              "IFEval/490",
+              "IFEval/418",
+              "BFCL/simple/150",
+              "BFCL/simple/373",
+              "BFCL/simple/161",
+              "BFCL/simple/270",
+              "BFCL/multiple/56",
+              "BFCL/multiple/180",
+              "BFCL/multiple/112",
+              "BFCL/multiple/169",
+              "BFCL/multiple/178",
+              "BFCL/multiple/148",
+              "BFCL/multiple/156",
+              "BFCL/multiple/64",
+              "BFCL/multiple/182",
+              "BFCL/multiple/62",
+              "BFCL/multiple/96",
+              "BFCL/multiple/13",
+              "BFCL/parallel/9",
+              "BFCL/parallel/172",
+              "BFCL/parallel/95",
+              "BFCL/parallel/17",
+              "BFCL/parallel/188"
+            ],
+            "n": 400
+          }
+        },
+        {
+          "counterfactual_128": {
+            "mean_margin": -2.2901005437588076,
+            "preferred": 36,
+            "ties": 0,
+            "training_pool": true
+          },
+          "fit": {
+            "2": {
+              "T": 3.40841301604525,
+              "b": 0,
+              "excluded_T": {
+                "0": 5.19196981564408,
+                "1": 4.014481050133957,
+                "2": 3.089583579097278,
+                "3": 2.1300038916749267,
+                "4": 4.448350081555921
+              },
+              "fit_split": "dev_s25",
+              "n": 808,
+              "trials": 227
+            },
+            "3": {
+              "T": 0.4687778845422248,
+              "b": 0,
+              "excluded_T": {
+                "0": 0.5074960337097767,
+                "1": 0.5196805576515202,
+                "2": 0.45228315486454124,
+                "3": 0.32142727706830604,
+                "4": 0.5074011358998491
+              },
+              "fit_split": "dev_s25",
+              "n": 49,
+              "trials": 36
+            }
+          },
+          "panels": {
+            "dev_s25/2": {
+              "calibrated": {
+                "auroc": 0.6759532429644328,
+                "balanced_accuracy": 0.6433264779126229,
+                "brier": 0.24733791331916385,
+                "log_loss": 0.6878615646383265,
+                "macro_f1": 0.5841060538781481
+              },
+              "diagnostic": {
+                "flip_rate": 0.375,
+                "mean_abs_asymmetry": 0.16096891601596577,
+                "pairs": 808
+              },
+              "first_diagnostic": {
+                "flip_rate": 0.375,
+                "mean_abs_asymmetry": 0.16096891601596577,
+                "pairs": 808
+              },
+              "n": 808,
+              "raw": {
+                "auroc": 0.7187514373386074,
+                "balanced_accuracy": 0.6433264779126229,
+                "brier": 0.24757140633129482,
+                "log_loss": 0.6881697167694842,
+                "macro_f1": 0.5841060538781481
+              },
+              "revised": 0,
+              "trials": 227
+            },
+            "dev_s25/3": {
+              "calibrated": {
+                "auroc": 0.2551264261486278,
+                "balanced_accuracy": 0.3333333333333333,
+                "brier": 0.15362732372324558,
+                "log_loss": 0.4716360574683623,
+                "macro_f1": 0.32280701754385965
+              },
+              "diagnostic": {
+                "flip_rate": 0.2585034013605442,
+                "mean_abs_asymmetry": 0.2086410832085169,
+                "pairs": 147
+              },
+              "first_diagnostic": {
+                "flip_rate": 0.2585034013605442,
+                "mean_abs_asymmetry": 0.2086410832085169,
+                "pairs": 147
+              },
+              "n": 49,
+              "raw": {
+                "auroc": 0.4340502621029911,
+                "balanced_accuracy": 0.3333333333333333,
+                "brier": 0.21382163571390106,
+                "log_loss": 0.45190403975306803,
+                "macro_f1": 0.32280701754385965
+              },
+              "revised": 0,
+              "trials": 36
+            },
+            "live_2026_34/2": {
+              "calibrated": {
+                "auroc": 0.6614583333333334,
+                "balanced_accuracy": 0.5798611111111112,
+                "brier": 0.2444297081843041,
+                "log_loss": 0.6819944051841,
+                "macro_f1": 0.575
+              },
+              "diagnostic": {
+                "flip_rate": 0.9705882352941176,
+                "mean_abs_asymmetry": 0.34401491398409384,
+                "pairs": 34
+              },
+              "first_diagnostic": {
+                "flip_rate": 0.9705882352941176,
+                "mean_abs_asymmetry": 0.34401491398409384,
+                "pairs": 34
+              },
+              "n": 34,
+              "raw": {
+                "auroc": 0.6614583333333334,
+                "balanced_accuracy": 0.5798611111111112,
+                "brier": 0.23409583978211632,
+                "log_loss": 0.660980241491164,
+                "macro_f1": 0.575
+              },
+              "revised": 0,
+              "trials": 34
+            },
+            "test_fall26/2": {
+              "calibrated": {
+                "auroc": 0.570477843915344,
+                "balanced_accuracy": 0.5865850970017636,
+                "brier": 0.22311027157261254,
+                "log_loss": 0.6387414978293637,
+                "macro_f1": 0.5924557311458798
+              },
+              "diagnostic": {
+                "flip_rate": 0.23623853211009174,
+                "mean_abs_asymmetry": 0.1352353478071215,
+                "pairs": 436
+              },
+              "first_diagnostic": {
+                "flip_rate": 0.23623853211009174,
+                "mean_abs_asymmetry": 0.1352353478071215,
+                "pairs": 436
+              },
+              "n": 436,
+              "raw": {
+                "auroc": 0.570422729276896,
+                "balanced_accuracy": 0.5865850970017636,
+                "brier": 0.19718968951767532,
+                "log_loss": 0.5835572608837527,
+                "macro_f1": 0.5924557311458798
+              },
+              "revised": 0,
+              "trials": 141
+            },
+            "test_s26_303/2": {
+              "calibrated": {
+                "auroc": 0.7302243211334121,
+                "balanced_accuracy": 0.631163209085287,
+                "brier": 0.23587729883252143,
+                "log_loss": 0.6645580075484268,
+                "macro_f1": 0.5957767722473605
+              },
+              "diagnostic": {
+                "flip_rate": 0.4141791044776119,
+                "mean_abs_asymmetry": 0.210431850344601,
+                "pairs": 268
+              },
+              "first_diagnostic": {
+                "flip_rate": 0.4141791044776119,
+                "mean_abs_asymmetry": 0.210431850344601,
+                "pairs": 268
+              },
+              "n": 268,
+              "raw": {
+                "auroc": 0.7301962107156912,
+                "balanced_accuracy": 0.631163209085287,
+                "brier": 0.22972083949651467,
+                "log_loss": 0.6501988517648275,
+                "macro_f1": 0.5957767722473605
+              },
+              "revised": 0,
+              "trials": 103
+            },
+            "test_s26_303/3": {
+              "calibrated": {
+                "auroc": null,
+                "balanced_accuracy": 0.45588235294117646,
+                "brier": 0.18424523101766158,
+                "log_loss": 0.3141928812526953,
+                "macro_f1": 0.31313131313131315
+              },
+              "diagnostic": {
+                "flip_rate": 0.5333333333333333,
+                "mean_abs_asymmetry": 0.28046641918820703,
+                "pairs": 105
+              },
+              "first_diagnostic": {
+                "flip_rate": 0.5333333333333333,
+                "mean_abs_asymmetry": 0.28046641918820703,
+                "pairs": 105
+              },
+              "n": 35,
+              "raw": {
+                "auroc": null,
+                "balanced_accuracy": 0.45588235294117646,
+                "brier": 0.264279656046543,
+                "log_loss": 0.49023020678277457,
+                "macro_f1": 0.31313131313131315
+              },
+              "revised": 0,
+              "trials": 12
+            }
+          },
+          "policy": null,
+          "retention": {
+            "accuracy": 0.5425,
+            "by_task": {
+              "BFCL": {
+                "accuracy": 0.7125,
+                "correct": 57,
+                "n": 80
+              },
+              "GSM8K": {
+                "accuracy": 0.7,
+                "correct": 70,
+                "n": 100
+              },
+              "IFEval": {
+                "accuracy": 0.675,
+                "correct": 54,
+                "n": 80
+              },
+              "MMLU-Pro": {
+                "accuracy": 0.2571428571428571,
+                "correct": 36,
+                "n": 140
+              }
+            },
+            "correct": 217,
+            "empty_or_capped": 6,
+            "incorrect_ids": [
+              "GSM8K/163",
+              "GSM8K/310",
+              "GSM8K/1195",
+              "GSM8K/585",
+              "GSM8K/298",
+              "GSM8K/780",
+              "GSM8K/313",
+              "GSM8K/160",
+              "GSM8K/814",
+              "GSM8K/692",
+              "GSM8K/1294",
+              "GSM8K/356",
+              "GSM8K/750",
+              "GSM8K/11",
+              "GSM8K/74",
+              "GSM8K/109",
+              "GSM8K/340",
+              "GSM8K/1140",
+              "GSM8K/322",
+              "GSM8K/158",
+              "GSM8K/978",
+              "GSM8K/1114",
+              "GSM8K/233",
+              "GSM8K/2",
+              "GSM8K/1034",
+              "GSM8K/398",
+              "GSM8K/1280",
+              "GSM8K/535",
+              "GSM8K/634",
+              "GSM8K/320",
+              "MMLU-Pro/2802",
+              "MMLU-Pro/3169",
+              "MMLU-Pro/2711",
+              "MMLU-Pro/443",
+              "MMLU-Pro/103",
+              "MMLU-Pro/151",
+              "MMLU-Pro/517",
+              "MMLU-Pro/157",
+              "MMLU-Pro/568",
+              "MMLU-Pro/670",
+              "MMLU-Pro/81",
+              "MMLU-Pro/736",
+              "MMLU-Pro/3561",
+              "MMLU-Pro/4130",
+              "MMLU-Pro/4416",
+              "MMLU-Pro/4047",
+              "MMLU-Pro/3664",
+              "MMLU-Pro/3797",
+              "MMLU-Pro/3843",
+              "MMLU-Pro/4157",
+              "MMLU-Pro/10526",
+              "MMLU-Pro/10516",
+              "MMLU-Pro/10487",
+              "MMLU-Pro/10207",
+              "MMLU-Pro/10318",
+              "MMLU-Pro/10229",
+              "MMLU-Pro/10333",
+              "MMLU-Pro/10452",
+              "MMLU-Pro/10214",
+              "MMLU-Pro/6978",
+              "MMLU-Pro/6697",
+              "MMLU-Pro/7224",
+              "MMLU-Pro/6830",
+              "MMLU-Pro/7463",
+              "MMLU-Pro/7193",
+              "MMLU-Pro/11637",
+              "MMLU-Pro/11108",
+              "MMLU-Pro/11328",
+              "MMLU-Pro/11149",
+              "MMLU-Pro/11740",
+              "MMLU-Pro/11857",
+              "MMLU-Pro/11406",
+              "MMLU-Pro/11193",
+              "MMLU-Pro/6158",
+              "MMLU-Pro/6414",
+              "MMLU-Pro/5929",
+              "MMLU-Pro/6639",
+              "MMLU-Pro/6127",
+              "MMLU-Pro/4644",
+              "MMLU-Pro/4884",
+              "MMLU-Pro/4882",
+              "MMLU-Pro/4908",
+              "MMLU-Pro/4575",
+              "MMLU-Pro/4778",
+              "MMLU-Pro/4791",
+              "MMLU-Pro/1656",
+              "MMLU-Pro/801",
+              "MMLU-Pro/1405",
+              "MMLU-Pro/1825",
+              "MMLU-Pro/1493",
+              "MMLU-Pro/1063",
+              "MMLU-Pro/1144",
+              "MMLU-Pro/1678",
+              "MMLU-Pro/7565",
+              "MMLU-Pro/8183",
+              "MMLU-Pro/7623",
+              "MMLU-Pro/8109",
+              "MMLU-Pro/8216",
+              "MMLU-Pro/8780",
+              "MMLU-Pro/7783",
+              "MMLU-Pro/8750",
+              "MMLU-Pro/7569",
+              "MMLU-Pro/5036",
+              "MMLU-Pro/5652",
+              "MMLU-Pro/5102",
+              "MMLU-Pro/5081",
+              "MMLU-Pro/5246",
+              "MMLU-Pro/5670",
+              "MMLU-Pro/5772",
+              "MMLU-Pro/10614",
+              "MMLU-Pro/10871",
+              "MMLU-Pro/11015",
+              "MMLU-Pro/10658",
+              "MMLU-Pro/10575",
+              "MMLU-Pro/10957",
+              "MMLU-Pro/10768",
+              "MMLU-Pro/10833",
+              "MMLU-Pro/10855",
+              "MMLU-Pro/8989",
+              "MMLU-Pro/9834",
+              "MMLU-Pro/9742",
+              "MMLU-Pro/10144",
+              "MMLU-Pro/10151",
+              "MMLU-Pro/9831",
+              "MMLU-Pro/9903",
+              "MMLU-Pro/9527",
+              "MMLU-Pro/10071",
+              "MMLU-Pro/9293",
+              "MMLU-Pro/2538",
+              "MMLU-Pro/2627",
+              "MMLU-Pro/2567",
+              "MMLU-Pro/2299",
+              "MMLU-Pro/2297",
+              "MMLU-Pro/2369",
+              "IFEval/122",
+              "IFEval/267",
+              "IFEval/503",
+              "IFEval/188",
+              "IFEval/484",
+              "IFEval/444",
+              "IFEval/419",
+              "IFEval/152",
+              "IFEval/258",
+              "IFEval/37",
+              "IFEval/173",
+              "IFEval/146",
+              "IFEval/357",
+              "IFEval/317",
+              "IFEval/298",
+              "IFEval/398",
+              "IFEval/248",
+              "IFEval/387",
+              "IFEval/347",
+              "IFEval/207",
+              "IFEval/326",
+              "IFEval/14",
+              "IFEval/119",
+              "IFEval/502",
+              "IFEval/490",
+              "IFEval/418",
+              "BFCL/simple/159",
+              "BFCL/simple/163",
+              "BFCL/simple/150",
+              "BFCL/simple/12",
+              "BFCL/simple/373",
+              "BFCL/simple/309",
+              "BFCL/simple/86",
+              "BFCL/simple/270",
+              "BFCL/multiple/56",
+              "BFCL/multiple/180",
+              "BFCL/multiple/112",
+              "BFCL/multiple/148",
+              "BFCL/multiple/156",
+              "BFCL/multiple/64",
+              "BFCL/multiple/182",
+              "BFCL/multiple/62",
+              "BFCL/multiple/96",
+              "BFCL/multiple/13",
+              "BFCL/parallel/9",
+              "BFCL/parallel/172",
+              "BFCL/parallel/95",
+              "BFCL/parallel/42",
+              "BFCL/parallel/17"
+            ],
+            "n": 400
+          }
+        }
+      ]
+    }
+  },
+  "track": "ft-gpt-oss",
+  "vs_base": {
+    "s25": {
+      "bootstrap_draws": 5000,
+      "bootstrap_unit": "trial",
+      "counterfactual_128_training_pool": true,
+      "flag_reduction": null,
+      "panels": {
+        "dev_s25/2": {
+          "bootstrap": {
+            "accuracy": {
+              "base": 0.4715346534653465,
+              "candidate": 0.5804455445544554,
+              "ci95": [
+                0.04367469004261915,
+                0.20318884756614253
+              ],
+              "delta": 0.1089108910891089
+            },
+            "brier": {
+              "base": 0.2495339045993641,
+              "candidate": 0.24731583250749264,
+              "ci95": [
+                -0.00979379834702831,
+                0.006633262848986654
+              ],
+              "delta": -0.0022180720918714425
+            },
+            "macro_f1": {
+              "base": 0.450799487436626,
+              "candidate": 0.5788968780699286,
+              "ci95": [
+                0.05771989707667405,
+                0.21451531954057296
+              ],
+              "delta": 0.1280973906333026
+            }
+          },
+          "endpoints": 808,
+          "exact_mcnemar": {
+            "losses": 13,
+            "p": 4.77403734703261e-18,
+            "wins": 101
+          },
+          "trials": 227
+        },
+        "dev_s25/3": {
+          "bootstrap": {
+            "accuracy": {
+              "base": 0.9387755102040817,
+              "candidate": 0.9387755102040817,
+              "ci95": [
+                0.0,
+                0.0
+              ],
+              "delta": 0.0
+            },
+            "brier": {
+              "base": 0.14602399015765924,
+              "candidate": 0.15207335542388042,
+              "ci95": [
+                -0.00120827037258627,
+                0.017763695795104575
+              ],
+              "delta": 0.006049365266221185
+            },
+            "macro_f1": {
+              "base": 0.32280701754385965,
+              "candidate": 0.32280701754385965,
+              "ci95": [
+                0.0,
+                0.0
+              ],
+              "delta": 0.0
+            }
+          },
+          "endpoints": 49,
+          "exact_mcnemar": {
+            "losses": 0,
+            "p": 1.0,
+            "wins": 0
+          },
+          "trials": 36
+        },
+        "live_2026_34/2": {
+          "bootstrap": {
+            "accuracy": {
+              "base": 0.6470588235294118,
+              "candidate": 0.6176470588235294,
+              "ci95": [
+                -0.17647058823529416,
+                0.11764705882352944
+              ],
+              "delta": -0.02941176470588236
+            },
+            "brier": {
+              "base": 0.2485460031820343,
+              "candidate": 0.24437542392815198,
+              "ci95": [
+                -0.00814523634547918,
+                -3.798631346807933e-05
+              ],
+              "delta": -0.004170579253882312
+            },
+            "macro_f1": {
+              "base": 0.575,
+              "candidate": 0.6007226738934056,
+              "ci95": [
+                -0.12906701141995258,
+                0.1944036856859519
+              ],
+              "delta": 0.025722673893405656
+            }
+          },
+          "endpoints": 34,
+          "exact_mcnemar": {
+            "losses": 4,
+            "p": 1.0,
+            "wins": 3
+          },
+          "trials": 34
+        },
+        "test_fall26/2": {
+          "bootstrap": {
+            "accuracy": {
+              "base": 0.731651376146789,
+              "candidate": 0.7545871559633027,
+              "ci95": [
+                -0.009663598857505595,
+                0.06279128199135207
+              ],
+              "delta": 0.022935779816513735
+            },
+            "brier": {
+              "base": 0.24077868666763513,
+              "candidate": 0.22274264669011945,
+              "ci95": [
+                -0.02420630010034899,
+                -0.011586624399329278
+              ],
+              "delta": -0.018036039977515683
+            },
+            "macro_f1": {
+              "base": 0.45368674698795186,
+              "candidate": 0.5759178961338823,
+              "ci95": [
+                0.047604632335634556,
+                0.19960875422489985
+              ],
+              "delta": 0.12223114914593047
+            }
+          },
+          "endpoints": 436,
+          "exact_mcnemar": {
+            "losses": 9,
+            "p": 0.08715855330228806,
+            "wins": 19
+          },
+          "trials": 141
+        },
+        "test_s26_303/2": {
+          "bootstrap": {
+            "accuracy": {
+              "base": 0.5783582089552238,
+              "candidate": 0.6044776119402985,
+              "ci95": [
+                -0.014498081841432288,
+                0.07058932866827024
+              ],
+              "delta": 0.026119402985074647
+            },
+            "brier": {
+              "base": 0.24684957089599244,
+              "candidate": 0.23583320142038572,
+              "ci95": [
+                -0.019239768601572498,
+                -0.002465513435916679
+              ],
+              "delta": -0.011016369475606719
+            },
+            "macro_f1": {
+              "base": 0.5445672606962929,
+              "candidate": 0.5890046296296296,
+              "ci95": [
+                0.0008712736637111949,
+                0.09521047864804338
+              ],
+              "delta": 0.04443736893333672
+            }
+          },
+          "endpoints": 268,
+          "exact_mcnemar": {
+            "losses": 7,
+            "p": 0.18924713134765625,
+            "wins": 14
+          },
+          "trials": 103
+        },
+        "test_s26_303/3": {
+          "bootstrap": {
+            "accuracy": {
+              "base": 0.8857142857142857,
+              "candidate": 0.8857142857142857,
+              "ci95": [
+                0.0,
+                0.0
+              ],
+              "delta": 0.0
+            },
+            "brier": {
+              "base": 0.16056990969017298,
+              "candidate": 0.1831622994775904,
+              "ci95": [
+                0.0006220387452316405,
+                0.05103297402782326
+              ],
+              "delta": 0.022592389787417427
+            },
+            "macro_f1": {
+              "base": 0.31313131313131315,
+              "candidate": 0.31313131313131315,
+              "ci95": [
+                0.0,
+                0.0
+              ],
+              "delta": 0.0
+            }
+          },
+          "endpoints": 35,
+          "exact_mcnemar": {
+            "losses": 0,
+            "p": 1.0,
+            "wins": 0
+          },
+          "trials": 12
+        }
+      },
+      "retention_accuracy_drop": -0.00833333333333334,
+      "seeds": [
+        0,
+        1,
+        2
+      ]
+    }
+  }
+}

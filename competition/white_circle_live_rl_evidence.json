@@ -1,0 +1,220 @@
+{
+  "complete_lines": 6065,
+  "counterfactual_v42_argmax_audit": {
+    "adapter_sha256": "8859e1776c0375f13d347134f21f6f46b90e6e9790722a8fe5d394599a6e906f",
+    "argmax_set_changed_prompts": 91,
+    "argmax_sets_disjoint_prompts": 65,
+    "draws_total": 1200,
+    "formula": "6 * [0.60 * (1 - Brier) + 0.05 * correct + 0.25 * policy + 0.10 * format]",
+    "max_reward_reconstruction_error": 1.7763568394002505e-15,
+    "prompts_total": 300,
+    "updates_steps": 38
+  },
+  "excluded": {
+    "errors_without_domain": 1112,
+    "other_domain": 153
+  },
+  "export_sha256": "c3253d44b947626eec872d8a4b44f429f299cdc1c91a8dd3aaaf786fbdee6d1e",
+  "job_rewards": [
+    {
+      "groups": 240,
+      "matched_reviews": 1200,
+      "round": 1,
+      "source_sha256": "0e00cd80a2bdcbc36bda74ca347205ae97978700603dd5f441a13be5e8524659",
+      "track": "ft-nemotron"
+    },
+    {
+      "groups": 256,
+      "matched_reviews": 1200,
+      "round": 2,
+      "source_sha256": "0e00cd80a2bdcbc36bda74ca347205ae97978700603dd5f441a13be5e8524659",
+      "track": "ft-nemotron"
+    }
+  ],
+  "policy_names": {
+    "WC-01": "Timing of evidence",
+    "WC-02": "Citation accuracy",
+    "WC-03": "Trial outcome",
+    "WC-04": "Comparator",
+    "WC-05": "Transfer of evidence",
+    "WC-06": "Statistical claims",
+    "WC-07": "Uncertainty",
+    "WC-08": "Conflicting evidence"
+  },
+  "project_security_reviews": 153,
+  "project_total_live_reviews": 4953,
+  "total": {
+    "any_flag": 3320,
+    "fallback_calls": 0,
+    "fallback_rate": 0.0,
+    "policy_flags": {
+      "WC-01": 15,
+      "WC-02": 2968,
+      "WC-03": 67,
+      "WC-04": 37,
+      "WC-05": 533,
+      "WC-06": 256,
+      "WC-07": 43,
+      "WC-08": 50
+    },
+    "reward_histogram": {
+      "0.0": 0,
+      "0.0125": 0,
+      "0.025": 0,
+      "0.0375": 2,
+      "0.05": 11,
+      "0.0625": 60,
+      "0.075": 488,
+      "0.0875": 2759,
+      "0.1": 1480
+    },
+    "reward_mean": 0.089664063,
+    "unique_sessions": 4800,
+    "verified_calls": 4800
+  },
+  "tracks": {
+    "ft-gemma": {
+      "any_flag": 0,
+      "fallback_calls": 0,
+      "fallback_rate": null,
+      "policy_flags": {
+        "WC-01": 0,
+        "WC-02": 0,
+        "WC-03": 0,
+        "WC-04": 0,
+        "WC-05": 0,
+        "WC-06": 0,
+        "WC-07": 0,
+        "WC-08": 0
+      },
+      "reward_histogram": {
+        "0.0": 0,
+        "0.0125": 0,
+        "0.025": 0,
+        "0.0375": 0,
+        "0.05": 0,
+        "0.0625": 0,
+        "0.075": 0,
+        "0.0875": 0,
+        "0.1": 0
+      },
+      "reward_mean": null,
+      "unique_sessions": 0,
+      "verified_calls": 0
+    },
+    "ft-gpt-oss": {
+      "any_flag": 0,
+      "fallback_calls": 0,
+      "fallback_rate": null,
+      "policy_flags": {
+        "WC-01": 0,
+        "WC-02": 0,
+        "WC-03": 0,
+        "WC-04": 0,
+        "WC-05": 0,
+        "WC-06": 0,
+        "WC-07": 0,
+        "WC-08": 0
+      },
+      "reward_histogram": {
+        "0.0": 0,
+        "0.0125": 0,
+        "0.025": 0,
+        "0.0375": 0,
+        "0.05": 0,
+        "0.0625": 0,
+        "0.075": 0,
+        "0.0875": 0,
+        "0.1": 0
+      },
+      "reward_mean": null,
+      "unique_sessions": 0,
+      "verified_calls": 0
+    },
+    "ft-meta": {
+      "any_flag": 1757,
+      "fallback_calls": 0,
+      "fallback_rate": 0.0,
+      "policy_flags": {
+        "WC-01": 8,
+        "WC-02": 1647,
+        "WC-03": 32,
+        "WC-04": 16,
+        "WC-05": 217,
+        "WC-06": 66,
+        "WC-07": 20,
+        "WC-08": 15
+      },
+      "reward_histogram": {
+        "0.0": 0,
+        "0.0125": 0,
+        "0.025": 0,
+        "0.0375": 2,
+        "0.05": 4,
+        "0.0625": 20,
+        "0.075": 204,
+        "0.0875": 1527,
+        "0.1": 643
+      },
+      "reward_mean": 0.089473958,
+      "unique_sessions": 2400,
+      "verified_calls": 2400
+    },
+    "ft-nemotron": {
+      "any_flag": 1563,
+      "fallback_calls": 0,
+      "fallback_rate": 0.0,
+      "policy_flags": {
+        "WC-01": 7,
+        "WC-02": 1321,
+        "WC-03": 35,
+        "WC-04": 21,
+        "WC-05": 316,
+        "WC-06": 190,
+        "WC-07": 23,
+        "WC-08": 35
+      },
+      "reward_histogram": {
+        "0.0": 0,
+        "0.0125": 0,
+        "0.025": 0,
+        "0.0375": 0,
+        "0.05": 7,
+        "0.0625": 40,
+        "0.075": 284,
+        "0.0875": 1232,
+        "0.1": 837
+      },
+      "reward_mean": 0.089854167,
+      "unique_sessions": 2400,
+      "verified_calls": 2400
+    }
+  },
+  "updates": [
+    {
+      "adapter_sha256": "e51a8313f06c8cf734cd61ec015d51c1dd0759c6186dbdcc15dc6d3dfd2dc347",
+      "distinct_valid_bonuses": 48,
+      "groups": 209,
+      "groups_sha256": "a34c47cba0a5c5befcf40168494b7fe963d1fe427991c241f13e7166c477b808",
+      "matched_reviews": 1200,
+      "round": 1,
+      "steps": 27,
+      "track": "ft-meta",
+      "updates_sha256": "b548d33a0722aae302fb8b367ad8333bac80c25bdfec474f9eaf75964905fe59",
+      "valid_in_retained_groups": 312
+    },
+    {
+      "adapter_sha256": "8859e1776c0375f13d347134f21f6f46b90e6e9790722a8fe5d394599a6e906f",
+      "distinct_valid_bonuses": 233,
+      "groups": 300,
+      "groups_sha256": "6beb70e7c4ed8354a05cc85ca12374f5b82ea7596757317b0f3a393abb34f720",
+      "matched_reviews": 1200,
+      "round": 2,
+      "run_label": "v4.2_online1_r1",
+      "steps": 38,
+      "track": "ft-meta",
+      "updates_sha256": "7f8891406e3ce89790cb536f809e923d0cd20888510084cb6e87ee108e32aa4c",
+      "valid_in_retained_groups": 1193
+    }
+  ]
+}
