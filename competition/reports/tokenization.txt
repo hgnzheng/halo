@@ -1,0 +1,25 @@
+gpt-oss-20b-tokenization-cpu16: base 12fac07e1422, head bf1530a4ed5a
+CPU only: 16 map workers on CPUs 144-159
+point                   base text-tokens/s  head text-tokens/s  speedup  checks
+whole sample                   4,074,221.2        20,538,048.1    5.041  inputs ok, batch_digests ok, cold_launches ok, whole_launch ok
+gain (geometric mean over 1 of 1 points): 5.041 (+404.1%, 1 points outside noise)
+
+result:
+  metric: text-tokens per second over the whole pinned text sample, on 16 pinned CPUs
+  unit: text-tokens/s
+  repeats: 3
+  baseline: 4074221.2
+  value: 20538048.1
+  conditions: 'reference row gpt-oss-20b-tokenization-cpu16 (scripts/benchmarks/reference/rows.yaml), CPU only, 16 map workers
+    on CPUs 144-159, a cold run of the whole sample per launch, one discarded warm-up launch per side, 3 interleaved repeats
+    per side, base 12fac07e14228bdd873c2dd06283f4f0325bb36f, gain 5.0410 (+404.10%): the geometric mean of the speedups of
+    the 1 points both sides fit, a point within noise counted as 1.0 (none). Not measured: none. Checks passed on every repeat:
+    inputs, batch_digests, cold_launches, whole_launch. Seconds from launch to exit, the median base/head and the head''s
+    warm-up launch: whole sample 47.2/26.9, 28.8. Seconds the head''s median saves in the clock and from launch to exit: whole
+    sample 19.8/20.3. The head''s warm-up launch in the clock over its measured median: whole sample 1.02. CPU seconds in
+    the clock per pinned CPU and second, the median base/head: whole sample 0.72/0.22 by process tree, 0.72/0.22 by cgroup.'
+  points:
+  - label: whole sample
+    baseline: 4074221.2
+    value: 20538048.1
+

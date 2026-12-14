@@ -1,0 +1,50 @@
+{
+  "missing": [],
+  "pair_sha256": "453fc82a5880df7709b4e0c486b91e2b13c0e6be935ca7a2685d72f575a5e1d8",
+  "phases": {
+    "data-processing": {
+      "device": "16 CPUs",
+      "gain": 5.08585657370518,
+      "measured": 1,
+      "model": "openai/gpt-oss-20b",
+      "rate": 19920.3187250996,
+      "ref": 3916.807018918178,
+      "repeats": 3,
+      "report": "669386d22204aa5cd3cf6c73ec88d3369a8ff1a963cf7418acfe5ec2dd07ed9a",
+      "revision": "bf1530a4ed5a9d291da18b409d0858d0cda73506",
+      "row": "gpt-oss-20b-data-processing-cpu16",
+      "sha256": "333704418372efc7a8a5db39c0c8c918de580e0278ed649630d332cafe7b68eb",
+      "total": 1
+    },
+    "sft": {
+      "device": "8 × NVIDIA H100 80GB HBM3",
+      "gain": 1.1698692610522645,
+      "measured": 7,
+      "model": "openai/gpt-oss-20b",
+      "rate": 9198.6,
+      "ref": 7862.9,
+      "repeats": 3,
+      "report": "4020113a003f213ba536362f424bd6e8362634439d1a6d32a6d652a1be3e77bc",
+      "revision": "bf1530a4ed5a9d291da18b409d0858d0cda73506",
+      "row": "gpt-oss-20b-sft-ep8",
+      "sha256": "fae016670f78eb5e0f231fb4d8a574aec6f12e4badf12d608d40556d055f397c",
+      "total": 9
+    },
+    "tokenization": {
+      "device": "16 CPUs",
+      "gain": 5.04097525992072,
+      "measured": 1,
+      "model": "openai/gpt-oss-20b",
+      "rate": 20538048.12907353,
+      "ref": 4074221.1715192054,
+      "repeats": 3,
+      "report": "e9cb38a81790cba216d3eb835a8295cf57013254ae33ccbc6bf5df731784a4f3",
+      "revision": "bf1530a4ed5a9d291da18b409d0858d0cda73506",
+      "row": "gpt-oss-20b-tokenization-cpu16",
+      "sha256": "19e410eba48333cc7a69b9957bd83310cb8c4ef1e30e6b2cc4daef9cc44a52b2",
+      "total": 1
+    }
+  },
+  "revision": "bf1530a4ed5a9d291da18b409d0858d0cda73506",
+  "status": "VERIFIED_RECEIPT"
+}
