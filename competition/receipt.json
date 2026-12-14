@@ -1,0 +1,50 @@
+{
+  "missing": [],
+  "pair_sha256": "1466cc8961ed1d54ed3bfd3fefd626b9125da3880c913f2db0d8bf3a94825e5d",
+  "phases": {
+    "data-processing": {
+      "device": "16 CPUs",
+      "gain": 8.760574620909818,
+      "measured": 1,
+      "model": "google/gemma-4-26B-A4B-it",
+      "rate": 26602.819898909285,
+      "ref": 3036.6523944004134,
+      "repeats": 3,
+      "report": "28e76b40dceb3ef4c799398d73d8fd21a5f65d180a2cb1f78b49e815795d65b8",
+      "revision": "83f325014e168d4c178c6771be8a3218db36ceee",
+      "row": "gemma4-26b-a4b-data-processing-cpu16",
+      "sha256": "70b10d551d930736331e623d65ddc2fbd6c46f78a9483399b5c5a63a1f47376d",
+      "total": 1
+    },
+    "sft": {
+      "device": "8 × NVIDIA H100 80GB HBM3",
+      "gain": 1.3908604573978631,
+      "measured": 5,
+      "model": "google/gemma-4-26B-A4B-it",
+      "rate": 6434.3,
+      "ref": 4626.1,
+      "repeats": 3,
+      "report": "ac306dd7005d65683c651e791161259457cc39543df959237add560436353d1e",
+      "revision": "83f325014e168d4c178c6771be8a3218db36ceee",
+      "row": "gemma4-26b-a4b-sft-ep8",
+      "sha256": "936c7ad1da93518f5230e9437606b236862692a0978ce437ce2218a1d5223d5d",
+      "total": 8
+    },
+    "tokenization": {
+      "device": "16 CPUs",
+      "gain": 9.098828056262134,
+      "measured": 1,
+      "model": "google/gemma-4-26B-A4B-it",
+      "rate": 31436632.898551445,
+      "ref": 3455019.9986376977,
+      "repeats": 3,
+      "report": "8ef60818540ae3ced0b1749c56c5b7da24bf25c1023cea86701d82019d899950",
+      "revision": "83f325014e168d4c178c6771be8a3218db36ceee",
+      "row": "gemma4-26b-a4b-tokenization-cpu16",
+      "sha256": "7b7d28ce27cfba5f4cde18f843609d4dff7518c59fe2deaf2988b03be0c6fc64",
+      "total": 1
+    }
+  },
+  "revision": "83f325014e168d4c178c6771be8a3218db36ceee",
+  "status": "VERIFIED_RECEIPT"
+}
