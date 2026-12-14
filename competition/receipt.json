@@ -1,0 +1,50 @@
+{
+  "missing": [],
+  "pair_sha256": "e3ad1fd18f2d350c846cf52beacf2151807c83d067b43d8ef53295990e93f2f1",
+  "phases": {
+    "data-processing": {
+      "device": "16 CPUs",
+      "gain": 10.105371900826446,
+      "measured": 1,
+      "model": "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16",
+      "rate": 41322.31404958678,
+      "ref": 4089.143324473523,
+      "repeats": 3,
+      "report": "6e7c3307a4d44585f6b0487157374b50bd584efdd9a7236015591562c7e7cd6b",
+      "revision": "f24d53741e29cc33fb1fde09037ddd89a6201ee6",
+      "row": "nemotron-3.5-lightning-data-processing-cpu16",
+      "sha256": "d0882bccb8abe8830c086b3999c29cc523bd8c36a53e0bbc0eb3636ab498c01f",
+      "total": 1
+    },
+    "sft": {
+      "device": "8 × NVIDIA H100 80GB HBM3",
+      "gain": 1.436699260280203,
+      "measured": 9,
+      "model": "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16",
+      "rate": 8077.0,
+      "ref": 5621.9,
+      "repeats": 3,
+      "report": "313cf5a85835ba4d85dafe762d6ca63bee48b61afba72afc73a8ec9ceca22e70",
+      "revision": "f24d53741e29cc33fb1fde09037ddd89a6201ee6",
+      "row": "nemotron-3.5-lightning-sft-ep8",
+      "sha256": "c6ba652d2c46cb3bba1d5ef297a053ec59745cd3a6c8d9ff9b979e6daabfa91a",
+      "total": 10
+    },
+    "tokenization": {
+      "device": "16 CPUs",
+      "gain": 11.603350615291292,
+      "measured": 1,
+      "model": "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16",
+      "rate": 50604466.10223168,
+      "ref": 4361194.2601771755,
+      "repeats": 3,
+      "report": "193352335dea3a77d3d0ddceb04b34adf934c6e19c37e312a141e931089a2a49",
+      "revision": "f24d53741e29cc33fb1fde09037ddd89a6201ee6",
+      "row": "nemotron-3.5-lightning-tokenization-cpu16",
+      "sha256": "a000c97f239673d9e4f933205ee4fa7a422c9a2e1e5861b98f8114128f758df7",
+      "total": 1
+    }
+  },
+  "revision": "f24d53741e29cc33fb1fde09037ddd89a6201ee6",
+  "status": "VERIFIED_RECEIPT"
+}
