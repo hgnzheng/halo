@@ -1,0 +1,29 @@
+{
+  "launches_counted": 12,
+  "launches_truncated": 0,
+  "per_point": [
+    {
+      "key": "1024x1",
+      "point": "seq 1k, batch 1",
+      "repeats_per_side": 3,
+      "revised_s": 58.0,
+      "saved_pct": 41.8,
+      "saved_s": 41.7,
+      "stock_s": 99.7
+    },
+    {
+      "key": "2048x1",
+      "point": "seq 2k, batch 1",
+      "repeats_per_side": 3,
+      "revised_s": 59.8,
+      "saved_pct": 37.8,
+      "saved_s": 36.4,
+      "stock_s": 96.2
+    }
+  ],
+  "revised_s": 117.8,
+  "saved_pct": 39.9,
+  "saved_s": 78.1,
+  "shared_workloads": 2,
+  "stock_s": 195.9
+}

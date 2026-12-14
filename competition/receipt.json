@@ -1,0 +1,50 @@
+{
+  "missing": [],
+  "pair_sha256": "5f0df4982142b7a34bce5f7eced6bd3eb0bcaa574b3d794281226f0544f98ab3",
+  "phases": {
+    "data-processing": {
+      "device": "16 CPUs",
+      "gain": 9.560068259385663,
+      "measured": 1,
+      "model": "Qwen/Qwen3-4B-Instruct-2507",
+      "rate": 34129.6928327645,
+      "ref": 3570.0260611902468,
+      "repeats": 3,
+      "report": "402bcd076902e95bf1edad97134fcfc0a7cafea2af82497939d851c3cdf6518b",
+      "revision": "98b322020bbf8a67eed4c06327b535851ed3ca94",
+      "row": "qwen3-4b-data-processing-cpu16",
+      "sha256": "192f7f8212b6f8029677f996e743a1d8b774a1f8369d6a23f7d3fea7b95efa5b",
+      "total": 1
+    },
+    "sft": {
+      "device": "8 × NVIDIA H100 80GB HBM3",
+      "gain": 4.549070631093313,
+      "measured": 2,
+      "model": "Qwen/Qwen3.5-35B-A3B",
+      "rate": 3838.2,
+      "ref": 843.7,
+      "repeats": 3,
+      "report": "48683119777edb8e956d0ed7bb3185fddea8a786640d6d674daea229053eab28",
+      "revision": "98b322020bbf8a67eed4c06327b535851ed3ca94",
+      "row": "qwen3.5-35b-a3b-sft-ep8",
+      "sha256": "22a2264a7027fa232f959f3693ea163bb89f2f363c6a219f818a9274f1a11bdd",
+      "total": 6
+    },
+    "tokenization": {
+      "device": "16 CPUs",
+      "gain": 13.076720935422276,
+      "measured": 1,
+      "model": "Qwen/Qwen3-4B-Instruct-2507",
+      "rate": 50921180.60736909,
+      "ref": 3894032.8281712867,
+      "repeats": 3,
+      "report": "688ac10572090b73cbd77529463fc9c4618ad8ba8e4b2e2c92375cb106be2cca",
+      "revision": "98b322020bbf8a67eed4c06327b535851ed3ca94",
+      "row": "qwen3-4b-tokenization-cpu16",
+      "sha256": "e40fcefabfbd6d2b245860f80fbd26d8ab14d01f2912250da5f7cc9c7ee562be",
+      "total": 1
+    }
+  },
+  "revision": "98b322020bbf8a67eed4c06327b535851ed3ca94",
+  "status": "VERIFIED_RECEIPT"
+}
