@@ -1,0 +1,54 @@
+{
+  "missing": [],
+  "phases": {
+    "data-processing": {
+      "device": "16 CPUs",
+      "gain": 7.481260647359456,
+      "measured": 1,
+      "model": "thinkingmachines/Inkling-2-Small",
+      "rate": 28393.0,
+      "ref": 3795.2,
+      "report": "97c00bc39a46b46e306e047bc4d2728862edc93e2353e37d76b9cfc6d1bec92e",
+      "revision": "5f562185e381405544ae8727fbeb4be17c72bdb9",
+      "row": "inkling2-small-data-processing-cpu16",
+      "sha256": "ce0a2f1e5aeb90206169565f2db50d0faeb61e72ede266a47a359377654df74b",
+      "total": 1
+    },
+    "sft": {
+      "device": "1 × NVIDIA H200",
+      "gain": 3.3726548764554143,
+      "measured": 9,
+      "model": "thinkingmachines/Inkling-2-Mini",
+      "rate": 8161.6,
+      "ref": 2419.9,
+      "relative_output_directories": 82,
+      "report": "4bbb76468ae405f3b859b19fde285de2e4723606b016678631a6dac277ee0662",
+      "revision": "5f562185e381405544ae8727fbeb4be17c72bdb9",
+      "row": "inkling2-mini-sft-lora-1gpu",
+      "sha256": "c1a98ae4d6a184af462d9456e4c0b3a73de2038d65dd311aebd0f5a91376a790",
+      "short_workload": {
+        "baseline": 1112.172464438816,
+        "gpus": 1,
+        "optimized": 5805.244611211687,
+        "stdev": 11.1707691149692
+      },
+      "source_sha256": "fbae623f728cfd1fd53dfc05d7f758b316993c580dcb8d6b9c8fd0491ea20eda",
+      "total": 10
+    },
+    "tokenization": {
+      "device": "16 CPUs",
+      "gain": 6.777703489105234,
+      "measured": 1,
+      "model": "thinkingmachines/Inkling-2-Small",
+      "rate": 29835954.0,
+      "ref": 4402074.3,
+      "report": "debdd472882a71c1f97019cf88698d02ffafc4b84903a440a7140a2df7eaa8e1",
+      "revision": "5f562185e381405544ae8727fbeb4be17c72bdb9",
+      "row": "inkling2-small-tokenization-cpu16",
+      "sha256": "24d2eb78d2954490180a6386b4ab0b7b1a7b2b069f92be4ffb814959bec65ea8",
+      "total": 1
+    }
+  },
+  "revision": "5f562185e381405544ae8727fbeb4be17c72bdb9",
+  "status": "VERIFIED_RECEIPT"
+}
