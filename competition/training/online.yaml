@@ -1,0 +1,94 @@
+activation_checkpointing: true
+activation_checkpointing_kwargs:
+  use_reentrant: true
+answer_field: answer
+attn_implementation: sdpa
+beta: 0.0
+bf16: true
+chat_template: jinja-templates/gemma4/gemma4-reasoning-effort.jinja
+context_fields:
+- endpoint_id
+- as_of
+dataset:
+- rollout_train.jsonl
+drop_degenerate_groups: true
+early_stop_on_skipped_updates: true
+enable_prefetch: false
+environment_kwargs:
+  freeze_router: true
+  ledger_bytes: 12000
+  max_length: 12288
+  offline: true
+  require_capture: true
+environment_type: chronos_rewind
+epsilon: 0.2
+epsilon_high: 0.28
+expert_parallel_size: 1
+force_chat_template: true
+gradient_accumulation_steps: 8
+isr_geo_band_max: 1.05
+isr_geo_band_min: 0.95
+isr_opsm_delta: 0.04
+isr_veto_min: 0.0001
+learning_rate: 2.0e-06
+logging_steps: 1
+lora_alpha: 64
+lora_dropout: 0.0
+lora_r: 32
+lora_target_modules: .*language_model\.layers\.\d+\.self_attn\.(q_proj|k_proj|v_proj|o_proj)
+loss_type: dapo
+mask_truncated_completions: true
+max_concurrent_rollouts: 8
+max_prompt_length: null
+max_train_row_tokens: 12288
+max_turns: 10
+model_name_or_path: google/gemma-4-26B-A4B-it
+model_revision: 4d7ae4984b7db7de8f8457170b3f1a419ee76d52
+moe_balancing: none
+num_generations: 4
+num_iterations: 1
+num_train_epochs: 1.0
+output_dir: runs/ft_gemma/grpo
+per_device_train_batch_size: 1
+prefetch_depth: 1
+prompt_field: prompt
+remove_unused_columns: false
+report_to: []
+resume_from_checkpoint: false
+rewards:
+- source: environment
+  weight: 1.0
+rollout_actor_budget: 32
+rollout_backend: vllm
+rollout_max_answer_tokens: 512
+rollout_max_episode_tokens: 8192
+rollout_max_tokens: 1024
+rollout_reasoning_end_token: <channel|>
+rollout_repetition_penalty: 1.0
+rollout_server_url: http://localhost:8000
+rollout_temperature: 1.0
+rollout_top_p: 1.0
+routing_replay: none
+save_steps: 8
+save_total_limit: 4
+scale_rewards: none
+seed: 42
+skip_update_masked_frac: 0.4
+sync_weights_every_n_steps: 1
+train_on_sampled_tokens: true
+use_chunked_grpo_logprobs: true
+use_peft: true
+vllm_importance_sampling_clip_max: 3.0
+vllm_importance_sampling_correction: true
+vllm_importance_sampling_mode: token_truncate
+max_steps: 32
+lr_scheduler_type: linear
+warmup_steps: 2
+max_grad_norm: 1.0
+weight_decay: 0.0
+optim: adamw_torch
+steps_per_generation: 8
+rollout_top_k: -1
+rollout_min_p: 0.0
+early_stop_logratio_gap: 0.04
+early_stop_patience: 3

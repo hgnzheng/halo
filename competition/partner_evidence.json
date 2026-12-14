@@ -1,0 +1,49 @@
+{
+  "lovable": {
+    "browser_check_sha256": "42ec51ceed2a265d89a17818fd7dd1aed13b9add208e15da650f4393e5023e3b",
+    "local_widths": [
+      360,
+      1360
+    ],
+    "public_verified": false,
+    "sections": 5
+  },
+  "white_circle": {
+    "any_flag": 994,
+    "export_sha256": "c3253d44b947626eec872d8a4b44f429f299cdc1c91a8dd3aaaf786fbdee6d1e",
+    "fallback_calls": 0,
+    "fallback_rate": 0.0,
+    "job_rewards": [],
+    "matching_journal_rows": 0,
+    "policy_flags": {
+      "WC-01": 0,
+      "WC-02": 975,
+      "WC-03": 24,
+      "WC-04": 11,
+      "WC-05": 64,
+      "WC-06": 13,
+      "WC-07": 17,
+      "WC-08": 9
+    },
+    "project_clinical_reviews": 4800,
+    "project_security_reviews": 153,
+    "project_total_live_reviews": 4953,
+    "reward_histogram": {
+      "0.0": 0,
+      "0.0125": 0,
+      "0.025": 0,
+      "0.0375": 0,
+      "0.05": 1,
+      "0.0625": 7,
+      "0.075": 102,
+      "0.0875": 884,
+      "0.1": 206
+    },
+    "reward_mean": 0.08840625,
+    "supplemental_unfrozen_journal_calls": 1200,
+    "unique_sessions": 1200,
+    "updates": [],
+    "verified_calls": 0,
+    "verified_current_run": false
+  }
+}

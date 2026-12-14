@@ -1,0 +1,47 @@
+activation_checkpointing: true
+activation_checkpointing_kwargs:
+  use_reentrant: true
+attn_implementation: sdpa
+bf16: true
+dataset:
+- native/ft-gemma-gemma4/sft.jsonl
+eval_strategy: 'no'
+expert_parallel_size: 1
+gradient_accumulation_steps: 8
+learning_rate: 6.666666666666667e-05
+logging_steps: 1
+lora_alpha: 64
+lora_dropout: 0.0
+lora_r: 32
+lora_target_modules: .*language_model\.layers\.\d+\.self_attn\.(q_proj|k_proj|v_proj|o_proj)
+max_length: 8192
+model_name_or_path: google/gemma-4-26B-A4B-it
+model_revision: 4d7ae4984b7db7de8f8457170b3f1a419ee76d52
+moe_balancing: none
+num_train_epochs: 1.0
+output_dir: runs/ft_gemma/sft
+packing: false
+per_device_eval_batch_size: 1
+per_device_train_batch_size: 1
+remove_unused_columns: false
+report_to: []
+resume_from_checkpoint: false
+save_steps: 42
+save_total_limit: 3
+seed: 42
+test_size: null
+use_liger_kernel: false
+use_peft: true
+max_steps: 126
+lr_scheduler_type: linear
+warmup_steps: 6
+weight_decay: 0.0
+max_grad_norm: 1.0
+adam_beta1: 0.9
+adam_beta2: 0.999
+adam_epsilon: 1.0e-08
+optim: adamw_torch
+save_strategy: steps
+train_sampling_strategy: random
+assistant_only_loss: false
+loss_type: nll

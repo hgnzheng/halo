@@ -1,0 +1,42 @@
+{
+  "arm": "soup",
+  "checkpoint_sha256": "0ca5def897ec667c018ef8a9c5de3ea1774cd85020630ec677cedad0908465f9",
+  "details": [
+    [
+      0.584253,
+      0.488209,
+      0.658703,
+      0.469752,
+      0.6075
+    ],
+    [
+      0.72122,
+      0.68598,
+      0.694802,
+      0.575,
+      0.654167
+    ]
+  ],
+  "missing": [
+    "timings/finetuned-0.timing.json",
+    "timings/finetuned-1.timing.json",
+    "timings/finetuned-2.timing.json"
+  ],
+  "release_eligible": true,
+  "selected_path": "soup/merged",
+  "source_sha256": "33c43873d7e3f0fb12ffca1afe236dbad1a10dd9afe84e26abcbda6a1e5f0e96",
+  "status": "VERIFIED_SCORES_TIMING_PENDING",
+  "timings": {},
+  "values": [
+    [
+      0.549805950841,
+      0.536869340233,
+      0.547218628719
+    ],
+    [
+      0.721862871928,
+      0.72574385511,
+      0.721862871928
+    ]
+  ]
+}
