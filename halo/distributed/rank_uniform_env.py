@@ -52,7 +52,7 @@ def rank_uniform_settings() -> dict[str, object]:
         "HALO_OPT_GPTOSS_FP8_DISPATCH": env_flag("HALO_OPT_GPTOSS_FP8_DISPATCH", fp8),
         "HALO_GPT_OSS_QUACK": env_flag("HALO_GPT_OSS_QUACK", True),
         "HALO_GPT_OSS_TRITON_CE": env_flag("HALO_GPT_OSS_TRITON_CE", True),
-        "HALO_GPT_OSS_TRITON_ATTENTION": env_flag("HALO_GPT_OSS_TRITON_ATTENTION", True),
+        "HALO_GPT_OSS_TRITON_ATTENTION": env_flag("HALO_GPT_OSS_TRITON_ATTENTION", False),
         "HALO_FUSED_GLU": fused_glu_enabled(),
         "GPT-OSS BF16 device eligible": torch.cuda.is_available() and capability() in BF16_TARGETS,
         "HALO_EP_CAPACITY_DEDUP": EP_CAPACITY_DEDUP,

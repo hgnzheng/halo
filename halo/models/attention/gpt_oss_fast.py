@@ -7,7 +7,7 @@ import torch.nn.functional as F
 from transformers.integrations.flash_attention import flash_attention_forward
 from transformers.models.gpt_oss import modeling_gpt_oss
 
-from halo.kernels.gpt_oss_attention import QKV_WIDTHS, ProjectQKV, RotaryQKV
+from halo.kernels.gpt_oss_attention import QKV_WIDTHS, RotaryQKV
 from halo.kernels.gpt_oss_attention_graph import AttentionGraphs
 from halo.models.attention.gpt_oss_sinks import SinksPolicy, stamped_sinks_policy
 from halo.models.attention.selection import flash_attention_deterministic
@@ -159,8 +159,9 @@ def _forward(self, hidden_states, position_embeddings, attention_mask, cache=Non
         if result is not None:
             return result, None
 
-    packed = ProjectQKV.apply(x, q.weight, k.weight, v.weight, q.bias, k.bias, v.bias)
-    return _attention(self, interface, packed, o.weight, o.bias, cos, sin, attention_mask, kwargs)
+    return modeling_gpt_oss.GptOssAttention.forward(
+        self, x, position_embeddings, attention_mask, cache=cache, **kwargs
+    )
 
 
 def install_gpt_oss_attention(model):

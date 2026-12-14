@@ -172,5 +172,31 @@ def test_replay_restores_each_layer_state(monkeypatch):
         torch.testing.assert_close(grads, (2 * sum(args) * dy,) * 9)
 
 
+def test_eager_non_graph_batch_falls_back_to_native_attention(monkeypatch):
+    calls = []
+
+    def native_forward(self, hidden_states, position_embeddings, attention_mask, cache=None, **kwargs):
+        calls.append((hidden_states.shape, attention_mask, kwargs))
+        return "native", None
+
+    monkeypatch.setattr(fast.modeling_gpt_oss.GptOssAttention, "forward", native_forward)
+    monkeypatch.setattr(fast, "_can_pack", lambda *args: True)
+    monkeypatch.setattr(fast, "_graph_policy", lambda *args: None)
+    proj = SimpleNamespace(weight=None, bias=None)
+    module = SimpleNamespace(
+        q_proj=proj,
+        k_proj=proj,
+        v_proj=proj,
+        o_proj=proj,
+        config=SimpleNamespace(_attn_implementation="flash_attention_2"),
+        _halo_attention_graphs=SimpleNamespace(run=lambda *args: (_ for _ in ()).throw(AssertionError("graph ran"))),
+    )
+    x = torch.zeros(8, 1024, 4)
+    pos = (torch.zeros(1, 1024, 32), torch.zeros(1, 1024, 32))
+    out, weights = fast._forward(module, x, pos, None, extra=1)
+    assert (out, weights) == ("native", None)
+    assert calls == [((8, 1024, 4), None, {"extra": 1})]
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

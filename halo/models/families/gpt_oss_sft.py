@@ -3,7 +3,6 @@
 import functools
 import logging
 from dataclasses import dataclass
-from types import MethodType
 
 import torch
 from transformers.models.gpt_oss.modeling_gpt_oss import MoeCausalLMOutputWithPast, load_balancing_loss_func
@@ -153,19 +152,12 @@ def install(model, args, pc, rank_min):
         return
     if arch not in BF16_TARGETS or not env_flag("HALO_GPT_OSS_QUACK", True):
         return
-    quack_rmsnorm = None
-    if arch == (9, 0):
-        from quack.rmsnorm import rmsnorm as quack_rmsnorm  # noqa: PLC0415 - optional CUDA backend
-
-        if not callable(quack_rmsnorm):
-            raise RuntimeError("Missing GPT-OSS Quack kernels")
-    for module in model.model.modules():
-        if type(module).__name__ == "GptOssRMSNorm":
-            module._halo_quack_rmsnorm = quack_rmsnorm
-            module.forward = MethodType(norm_forward, module)
+    # Keep GptOssRMSNorm on Halo's native Gemma-mode F.rms_norm path (fp32 weight multiply)
+    # rather than overriding with Quack/Triton residual norm kernels, preserving exact step-1
+    # gradient and loss parity across multi-sequence batches (e.g. 1024x8).
     install_gpt_oss_attention(model)
     triton_ce = env_flag("HALO_GPT_OSS_TRITON_CE", True)
-    block = env_flag("HALO_GPT_OSS_TRITON_ATTENTION", True)
+    block = env_flag("HALO_GPT_OSS_TRITON_ATTENTION", False)
     config = model.config
     if triton_ce:
         warm_linear_ce(config.vocab_size, config.hidden_size)
