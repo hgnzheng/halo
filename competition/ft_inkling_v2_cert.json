@@ -1,0 +1,321 @@
+{
+  "data": {
+    "acceptance_gate_pass": true,
+    "adapter_config_sha256": "2dcae448e4c6829626a365b21a979e1abd890c8b4022f8d049dc5fc357e8a9f8",
+    "adapter_model_sha256": "49da105a7130265420ea7b0a1a4986b3f978e72f938d79ddfa87a21b096c67eb",
+    "all_four_skills_ge_parent_all_seeds": true,
+    "auroc_gate_pass": true,
+    "bootstrap_sha256": "cd98e5f7a8e0f57be1c8fa48f1fce9fc6907efecccf0114185811ca3c1f1434a",
+    "candidate": "ft-inkling-v2-stage2-eos-fixed",
+    "dev_s25_auroc_3seed_mean": 0.669201,
+    "effective_threshold_auroc": 0.632054,
+    "failed_skills_by_seed": [],
+    "final_review": false,
+    "halo_commit": "12fac07e14228bdd873c2dd06283f4f0325bb36f",
+    "hardware": "1x NVIDIA H200 (HF Jobs)",
+    "model": "thinkingmachines/Inkling-2-Mini-Base",
+    "paired_ci_gate_pass": true,
+    "panels_3seed_mean": {
+      "dev_s25/2": {
+        "accuracy": 0.640676,
+        "auroc_trial": 0.669201,
+        "brier_endpoint": 0.27952,
+        "logloss_endpoint": 0.983045,
+        "macro_f1": 0.639232,
+        "n": 808,
+        "trials": 227
+      },
+      "dev_s25/3": {
+        "accuracy": 0.857143,
+        "auroc_trial": 0.661279,
+        "brier_endpoint": 0.217314,
+        "logloss_endpoint": 0.403022,
+        "macro_f1": 0.308803,
+        "n": 49,
+        "trials": 36
+      },
+      "live_2026_34/2": {
+        "accuracy": 0.598039,
+        "auroc_trial": 0.638889,
+        "brier_endpoint": 0.329391,
+        "logloss_endpoint": 1.164983,
+        "macro_f1": 0.596086,
+        "n": 34,
+        "trials": 34
+      },
+      "summer303/2": {
+        "accuracy": 0.669154,
+        "auroc_trial": 0.656582,
+        "brier_endpoint": 0.270777,
+        "logloss_endpoint": 0.975598,
+        "macro_f1": 0.666664,
+        "n": 268,
+        "trials": 103
+      },
+      "summer303/3": {
+        "accuracy": 0.790476,
+        "brier_endpoint": 0.352268,
+        "logloss_endpoint": 0.627664,
+        "macro_f1": 0.294177,
+        "n": 35,
+        "trials": 12
+      },
+      "test_fall26/2": {
+        "accuracy": 0.70948,
+        "auroc_trial": 0.655887,
+        "brier_endpoint": 0.21933,
+        "logloss_endpoint": 0.77664,
+        "macro_f1": 0.636001,
+        "n": 436,
+        "trials": 141
+      }
+    },
+    "protocol_sha256": "df1bcdd5641f5e05111f4740506eb8104e61720d8263dcc78c4afc6dbed7a61f",
+    "retention_101_all_seeds_pass": true,
+    "revision": "b733a3f3232b24bf3f8015d80ca16705d972d40a",
+    "schema": "ft_inkling_v2_hf_h200_cert_summary_v1",
+    "seeds": [
+      42,
+      123,
+      2026
+    ],
+    "track": "ft-inkling",
+    "train_summary": {
+      "adapter_config_sha256": "2dcae448e4c6829626a365b21a979e1abd890c8b4022f8d049dc5fc357e8a9f8",
+      "adapter_model_bytes": 59853712,
+      "adapter_model_sha256": "49da105a7130265420ea7b0a1a4986b3f978e72f938d79ddfa87a21b096c67eb",
+      "device": "NVIDIA H200",
+      "peak_gpu_bytes": 78354911744,
+      "peak_reserved_bytes": 78863400960,
+      "ref_pass": {
+        "elapsed_s": 241.1,
+        "examples": 1332,
+        "padded_tokens": 2050226,
+        "tokens_per_s": 8503.8
+      },
+      "stage_a": {
+        "elapsed_s": 3525.66,
+        "examples": 6978,
+        "first_loss": 0.937976,
+        "last_loss": 0.444305,
+        "mean_loss": 0.65926,
+        "tokens_per_s": 2248.8,
+        "updates": 384
+      },
+      "stage_b": {
+        "elapsed_s": 901.57,
+        "examples": 1332,
+        "first_loss": 0.724568,
+        "last_loss": 0.018559,
+        "mean_kl": 0.170369,
+        "mean_loss": 0.458765,
+        "tokens_per_s": 2274.1,
+        "updates": 91
+      },
+      "total_process_elapsed_s": 5029.96,
+      "train_status": "COMPLETED"
+    },
+    "verdict": "ACCEPT_V2_CANDIDATE",
+    "verification": {
+      "acceptance_gate_pass": true,
+      "all_four_skills_ge_parent_all_seeds": true,
+      "auroc_delta_vs_effective_threshold": 0.037147,
+      "auroc_delta_vs_incumbent": 0.044073,
+      "auroc_gate_pass": true,
+      "dev_s25_auroc_3seed_mean": 0.669201,
+      "effective_threshold_auroc": 0.632054,
+      "errors": [],
+      "failed_skills_by_seed": [],
+      "incumbent_auroc_3seed_mean": 0.625128,
+      "init_adapter_auroc_3seed_mean": 0.632054,
+      "judge_by_seed": {
+        "123": {
+          "by_task": {
+            "BFCL": {
+              "correct": 17,
+              "meets_parent": true,
+              "n": 80,
+              "parent_min": 2
+            },
+            "GSM8K": {
+              "correct": 81,
+              "meets_parent": true,
+              "n": 100,
+              "parent_min": 15
+            },
+            "IFEval": {
+              "correct": 35,
+              "meets_parent": true,
+              "n": 80,
+              "parent_min": 18
+            },
+            "MMLU-Pro": {
+              "correct": 73,
+              "meets_parent": true,
+              "n": 140,
+              "parent_min": 66
+            }
+          },
+          "cap_margin_vs_7100s": 7.07,
+          "dev_s25_auroc_trial": 0.657854,
+          "elapsed_seconds": 1003.955,
+          "json_sha256": "11f4928625eb79c9c56f0fd8b394edbb8cfbaa7c8ca6747cea5a7f34075cf715",
+          "meets_retention_101": true,
+          "retention_accuracy": 0.515,
+          "retention_correct": 206,
+          "retention_total": 400,
+          "setup_seconds": 330.068,
+          "timing_sha256": "be25d178e0429a815d159a3fb624972a702979f85336cce3b4d177997d4fb3d6",
+          "total_seconds": 1334.023
+        },
+        "2026": {
+          "by_task": {
+            "BFCL": {
+              "correct": 17,
+              "meets_parent": true,
+              "n": 80,
+              "parent_min": 2
+            },
+            "GSM8K": {
+              "correct": 81,
+              "meets_parent": true,
+              "n": 100,
+              "parent_min": 15
+            },
+            "IFEval": {
+              "correct": 35,
+              "meets_parent": true,
+              "n": 80,
+              "parent_min": 18
+            },
+            "MMLU-Pro": {
+              "correct": 73,
+              "meets_parent": true,
+              "n": 140,
+              "parent_min": 66
+            }
+          },
+          "cap_margin_vs_7100s": 7.05,
+          "dev_s25_auroc_trial": 0.653907,
+          "elapsed_seconds": 1006.842,
+          "json_sha256": "95a5999396dabb85b5eccddf3729c9df3b40be42c0835028f7af1887d2ffa3f4",
+          "meets_retention_101": true,
+          "retention_accuracy": 0.515,
+          "retention_correct": 206,
+          "retention_total": 400,
+          "setup_seconds": 335.087,
+          "timing_sha256": "a2d769afb58ec02cb5ea2ceb9d9d8e5bf11d6071f75abff4caa590f7b5ca0101",
+          "total_seconds": 1341.929
+        },
+        "42": {
+          "by_task": {
+            "BFCL": {
+              "correct": 17,
+              "meets_parent": true,
+              "n": 80,
+              "parent_min": 2
+            },
+            "GSM8K": {
+              "correct": 81,
+              "meets_parent": true,
+              "n": 100,
+              "parent_min": 15
+            },
+            "IFEval": {
+              "correct": 35,
+              "meets_parent": true,
+              "n": 80,
+              "parent_min": 18
+            },
+            "MMLU-Pro": {
+              "correct": 73,
+              "meets_parent": true,
+              "n": 140,
+              "parent_min": 66
+            }
+          },
+          "cap_margin_vs_7100s": 7.13,
+          "dev_s25_auroc_trial": 0.695841,
+          "elapsed_seconds": 995.84,
+          "json_sha256": "7bd4f24ae5af4f9a15bf7cc0e03ef30e5f7647b4d7f10f9645821c397287b342",
+          "meets_retention_101": true,
+          "retention_accuracy": 0.515,
+          "retention_correct": 206,
+          "retention_total": 400,
+          "setup_seconds": 339.463,
+          "timing_sha256": "79d58af7a8f3d809a847c8afcb5322dc040fd3d37137b23b2347eb79db8486c7",
+          "total_seconds": 1335.303
+        }
+      },
+      "judge_complete": true,
+      "judge_dev_s25_paired": {
+        "auroc_beats_threshold": true,
+        "by_seed": {
+          "123": 0.657854,
+          "2026": 0.653907,
+          "42": 0.695841
+        },
+        "ci_lo_floor": -0.005,
+        "delta_vs_effective_threshold": 0.037147,
+        "delta_vs_incumbent": 0.044073,
+        "effective_threshold_auroc": 0.632054,
+        "incumbent_mean_auroc_trial": 0.625128,
+        "incumbent_recomputed_by_seed": {
+          "123": 0.614709,
+          "2026": 0.599194,
+          "42": 0.661482
+        },
+        "incumbent_recomputed_mean": 0.625128,
+        "init_adapter_mean_auroc_trial": 0.632054,
+        "init_adapter_recomputed_by_seed": {
+          "123": 0.624306,
+          "2026": 0.603409,
+          "42": 0.668447
+        },
+        "init_adapter_recomputed_mean": 0.632054,
+        "mean_auroc_trial": 0.669201,
+        "paired_ci_gate_pass": true,
+        "paired_ci_vs_incumbent_pass": true,
+        "paired_ci_vs_init_pass": true,
+        "paired_trial_bootstrap": {
+          "bootstrap_B": 2000,
+          "bootstrap_seed": 2026,
+          "ci95_trial": [
+            0.017416,
+            0.070483
+          ],
+          "paired_delta": 0.044072,
+          "per_seed_delta": {
+            "123": 0.043145,
+            "2026": 0.054713,
+            "42": 0.034359
+          },
+          "trials": 227
+        },
+        "paired_trial_bootstrap_vs_init": {
+          "bootstrap_B": 2000,
+          "bootstrap_seed": 2026,
+          "ci95_trial": [
+            0.007035,
+            0.068288
+          ],
+          "paired_delta": 0.037147,
+          "per_seed_delta": {
+            "123": 0.033548,
+            "2026": 0.050498,
+            "42": 0.027394
+          },
+          "trials": 227
+        },
+        "qualified": true
+      },
+      "mode": "hf_jobs_1x_h200_train_and_certify",
+      "paired_ci_gate_pass": true,
+      "retention_101_all_seeds_pass": true,
+      "train_status": "COMPLETED",
+      "verdict": "ACCEPT_V2_CANDIDATE"
+    }
+  },
+  "schema_version": "v4.5_ft_inkling_v2_cert",
+  "source_sha256": "df341b29b4eb1e18ce634c61a56b2a463adbbbf8d4d276bdbb276afd85f74aa5"
+}

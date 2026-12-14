@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 374" width="600" height="374" role="img" aria-labelledby="fig-title fig-desc">
+  <title id="fig-title">Inkling 2 Mini three-split trial-weighted AUROC</title>
+  <desc id="fig-desc">Three-seed H200 AUROC: Dev 0.5003 to 0.6692, Summer 0.5168 to 0.6566, Fall 0.4620 to 0.6559.</desc>
+  <rect x="1" y="1" width="598" height="372" rx="12" fill="#fafaf8" stroke="#e2e8f0" stroke-width="2"/>
+  <text id="lbl_title" x="24" y="42" font-family="DejaVu Sans, Liberation Sans, Arial, Helvetica, sans-serif" font-size="24" font-weight="700" fill="#0f172a">Trial AUROC</text>
+  <rect x="322" y="25" width="18" height="18" rx="4" fill="#94a3b8"/>
+  <text id="lbl_leg_p" x="346" y="41" font-family="DejaVu Sans, Liberation Sans, Arial, Helvetica, sans-serif" font-size="21" font-weight="600" fill="#475569">Parent</text>
+  <rect x="444" y="25" width="18" height="18" rx="4" fill="#0f766e"/>
+  <text id="lbl_leg_a" x="468" y="41" font-family="DejaVu Sans, Liberation Sans, Arial, Helvetica, sans-serif" font-size="21" font-weight="700" fill="#0f172a">Adapter</text>
+  <line x1="24" y1="58" x2="576" y2="58" stroke="#e2e8f0" stroke-width="2"/>
+  <line x1="204.0" y1="70" x2="204.0" y2="330" stroke="#cbd5e1" stroke-width="2"/>
+  <line x1="392.2" y1="70" x2="392.2" y2="330" stroke="#475569" stroke-width="2" stroke-dasharray="5,5"/>
+  <text id="lbl_dev" x="24" y="114" font-family="DejaVu Sans, Liberation Sans, Arial, Helvetica, sans-serif" font-size="21" font-weight="700" fill="#0f172a">Dev 2025</text>
+  <rect id="bar_dev_p" x="204.0" y="76" width="188.3" height="28" rx="5" fill="#94a3b8"/>
+  <rect x="398.3" y="77" width="84" height="26" rx="4" fill="#fafaf8"/>
+  <text id="val_dev_p" x="402.3" y="97" font-family="DejaVu Sans, Liberation Sans, Arial, Helvetica, sans-serif" font-size="21" font-weight="600" fill="#475569">0.5003</text>
+  <rect id="bar_dev_a" x="204.0" y="110" width="251.8" height="28" rx="5" fill="#0f766e"/>
+  <rect x="461.8" y="111" width="84" height="26" rx="4" fill="#fafaf8"/>
+  <text id="val_dev_a" x="465.8" y="131" font-family="DejaVu Sans, Liberation Sans, Arial, Helvetica, sans-serif" font-size="21" font-weight="700" fill="#0f172a">0.6692</text>
+  <text id="lbl_sum" x="24" y="202" font-family="DejaVu Sans, Liberation Sans, Arial, Helvetica, sans-serif" font-size="21" font-weight="700" fill="#0f172a">Summer 2026</text>
+  <rect id="bar_sum_p" x="204.0" y="164" width="194.5" height="28" rx="5" fill="#94a3b8"/>
+  <rect x="404.5" y="165" width="84" height="26" rx="4" fill="#fafaf8"/>
+  <text id="val_sum_p" x="408.5" y="185" font-family="DejaVu Sans, Liberation Sans, Arial, Helvetica, sans-serif" font-size="21" font-weight="600" fill="#475569">0.5168</text>
+  <rect id="bar_sum_a" x="204.0" y="198" width="247.1" height="28" rx="5" fill="#0f766e"/>
+  <rect x="457.1" y="199" width="84" height="26" rx="4" fill="#fafaf8"/>
+  <text id="val_sum_a" x="461.1" y="219" font-family="DejaVu Sans, Liberation Sans, Arial, Helvetica, sans-serif" font-size="21" font-weight="700" fill="#0f172a">0.6566</text>
+  <text id="lbl_fal" x="24" y="290" font-family="DejaVu Sans, Liberation Sans, Arial, Helvetica, sans-serif" font-size="21" font-weight="700" fill="#0f172a">Fall 2026</text>
+  <rect id="bar_fal_p" x="204.0" y="252" width="173.9" height="28" rx="5" fill="#94a3b8"/>
+  <rect x="383.9" y="253" width="84" height="26" rx="4" fill="#fafaf8"/>
+  <text id="val_fal_p" x="387.9" y="273" font-family="DejaVu Sans, Liberation Sans, Arial, Helvetica, sans-serif" font-size="21" font-weight="600" fill="#475569">0.4620</text>
+  <rect id="bar_fal_a" x="204.0" y="286" width="246.8" height="28" rx="5" fill="#0f766e"/>
+  <rect x="456.8" y="287" width="84" height="26" rx="4" fill="#fafaf8"/>
+  <text id="val_fal_a" x="460.8" y="307" font-family="DejaVu Sans, Liberation Sans, Arial, Helvetica, sans-serif" font-size="21" font-weight="700" fill="#0f172a">0.6559</text>
+  <text id="lbl_chance" x="392.2" y="356" text-anchor="middle" font-family="DejaVu Sans, Liberation Sans, Arial, Helvetica, sans-serif" font-size="21" fill="#475569">0.5 chance</text>
+</svg>

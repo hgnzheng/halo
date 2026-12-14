@@ -1,0 +1,91 @@
+{
+  "eos_token_id": 199999,
+  "files": {
+    "rl.jsonl": {
+      "rows": 1332,
+      "sha256": "0b1d53260cea540516aaecbce24bff945f874c348bf502a5902caa4335ccb7b7"
+    },
+    "sft_v2_eos.jsonl": {
+      "rows": 6978,
+      "sha256": "7402c0178ee547dc9031006a4bfc839c6c8443515292ec46a3a1ec8edd8df036"
+    }
+  },
+  "init_adapter_sha256": "a1b659389f3724675a00587838cd2aeaa3d3f009aadc31e6f0cb0400eacbb760",
+  "max_length": 8192,
+  "model": "thinkingmachines/Inkling-2-Mini-Base",
+  "revision": "b733a3f3232b24bf3f8015d80ca16705d972d40a",
+  "rl": {
+    "lengths": {
+      "max": 6664,
+      "min": 339,
+      "n": 1332,
+      "p50": 1009,
+      "p95": 5247,
+      "total_tokens": 2043015
+    },
+    "packing": {
+      "max_batch_tokens": 7765,
+      "microbatches": 352,
+      "padded_tokens": 2050226,
+      "rows": 1332,
+      "updates": 91
+    },
+    "rows": 1332,
+    "truncated": 0,
+    "views_by_kind": {
+      "binary": 600,
+      "replay": 300,
+      "three": 432
+    }
+  },
+  "schema": "ft_inkling_v2_stage2_train_manifest_v2",
+  "sft": {
+    "am_single_rows": 5714,
+    "bd_single_k3_class_counts": {
+      "0": 288,
+      "1": 288,
+      "2": 288
+    },
+    "bd_single_k3_rows": 864,
+    "clinical_weight_sum": 6644.263855,
+    "eos_coverage": "6978/6978",
+    "eos_verified_spans": 6978,
+    "gsm8k_train_replay_rows": 400,
+    "k3_total_class_counts": {
+      "0": 954,
+      "1": 293,
+      "2": 964
+    },
+    "k3_total_class_weights": {
+      "0": 544.666748,
+      "1": 75.333328,
+      "2": 572.346069
+    },
+    "lengths": {
+      "max": 2197,
+      "min": 74,
+      "n": 6978,
+      "p50": 1111,
+      "p95": 1693,
+      "total_tokens": 7924477
+    },
+    "packing": {
+      "max_batch_tokens": 7800,
+      "max_logit_rows": 1536,
+      "microbatches": 1314,
+      "padded_tokens": 7928574,
+      "rows": 6978,
+      "updates": 384
+    },
+    "rows": 6978,
+    "total_spans": 6978,
+    "truncated": 0
+  },
+  "tokenizer_sha256": "7f332727f9a3f093dd452a39cc978e6757627e5dad1b0673aa4e75174f236dd6",
+  "train_seed": 42,
+  "truncation_check": {
+    "summary": "0/8310",
+    "total_train_rows": 8310,
+    "truncated": 0
+  }
+}

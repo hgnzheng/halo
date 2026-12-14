@@ -1,0 +1,15 @@
+track: ft-inkling
+model: thinkingmachines/Inkling-2-Mini-Base
+revision: b733a3f3232b24bf3f8015d80ca16705d972d40a
+image: public.ecr.aws/whitecircle/halo:hopper-1.3.0
+partners:
+- lovable
+- modal
+- nebius
+seeds:
+- 42
+- 123
+- 2026
+requests_per_seed: 2031
+budget_seconds: 7100
+retention: 400

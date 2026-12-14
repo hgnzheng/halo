@@ -1,0 +1,15 @@
+{
+  "lovable": {
+    "browser_check_sha256": "42ec51ceed2a265d89a17818fd7dd1aed13b9add208e15da650f4393e5023e3b",
+    "local_widths": [
+      360,
+      1360
+    ],
+    "public_verified": false,
+    "sections": 5
+  },
+  "white_circle": {
+    "matching_journal_rows": 0,
+    "verified_current_run": false
+  }
+}

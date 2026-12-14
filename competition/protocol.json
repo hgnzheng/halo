@@ -1,0 +1,24 @@
+{
+  "longest": 2966,
+  "seeds": [
+    42,
+    123,
+    2026
+  ],
+  "settings": {
+    "dtype": "bfloat16",
+    "max_model_len": 12288,
+    "seed": 42,
+    "tensor_parallel_size": 1
+  },
+  "tasks": {
+    "BFCL": 240,
+    "GSM8K": 300,
+    "IFEval": 240,
+    "MMLU-Pro": 420,
+    "clinical": 4893
+  },
+  "token_file_sha256": "74ea6a9648ba70ef454524b00c0cbeea59feb4d56b2a57fe5e698b7636e806e9",
+  "tokenizer_sha256": "7f332727f9a3f093dd452a39cc978e6757627e5dad1b0673aa4e75174f236dd6",
+  "track": "ft-inkling"
+}

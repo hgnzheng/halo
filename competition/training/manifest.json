@@ -1,0 +1,145 @@
+{
+  "am": "awaiting verified exports",
+  "code": {
+    "inkling_core.py": "08c5e78db2a409fabd5af6e67d1f9b930c2e4c39f857fd6fabf6512b687123dd",
+    "metrics.py": "375887dae58d23ca83944c2968eed4d1c3b026623dfa469763302ce2a3907bea",
+    "model_io.py": "55cb65ae703596ada2463ea929abfb7d145976dbf99b4844946ec466738d4fd7",
+    "worker.py": "bf3be691f8b564103786462944b0c590d6b5a4bb8c8438c21d786b1815230255"
+  },
+  "eos": 199999,
+  "evaluation_seeds": [
+    42,
+    123,
+    2026
+  ],
+  "extra_local_controls": 2,
+  "hashes": {
+    "archive.json": "70cb97d139b12425e6fbafa01db091892538878cd8058fca9106c9ea83724e6a",
+    "chronos_full3181_wc_flagged_negatives.jsonl": "c64d8f1ab420219649170c549e5f1979af80c7a46220fdf0c605085d0b67aaed",
+    "chronos_multifamily_grpo_contrast.jsonl": "a3c2f44243267b922c3da14cc2697f9d8f647787f4bf9ca2add37bbea415dd23",
+    "chronos_v4_env_grpo_prompts.jsonl": "3936e7217a82a8b6550b84814e6f0d2ea8b63ffa3cae4a642ab8549968026a25",
+    "chronos_v4_grpo_offline_pairs.jsonl": "a8de59794e93f3a720b56b76869927c0967eed721d2ec7c472ef76b29e473a84",
+    "chronos_v4_sft_master.jsonl": "32951af22ad7b13914205a5089fd5fc61a2b984f7a886d5920661451383ba1d7",
+    "deep_agent_grpo_pairs.jsonl": "5b40899da814f00cde490e3ecf85a5d1cc09339ea89d2d42eb76317f3bb90c3b",
+    "evaluation.jsonl": "d8b5f335d44c5c6df027d04a567b6e91f1640b52a3c7d4e3c64c0d78077435c9",
+    "native/ft-inkling/lengths.json": "df7422af245d951fc2729c56a73b697ced8e74f996841eb8a6bea9e3ec62e936",
+    "native/ft-inkling/offline.jsonl": "8f09f912f5300a1ec49d3476af71b22590d4200e66b311a321fd37a8daa1c498",
+    "native/ft-inkling/sft.jsonl": "911cfedee7234c59fbdad769c9c1281b6f14fb7a9dba151645bd8e7c2a3bef9b",
+    "policy_checks.jsonl": "3cf5e9ca16747effb8211e7906ccb66ca163d3691f8fcda569a57d36dee0bc9c",
+    "post_dec3_live_2026.jsonl": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "retention.jsonl": "04239f130d7aceed82ee5666ae8eff23c3442ed01e952ab1ccdec3755a8ffd6e",
+    "roster.jsonl": "60231c7715e9605ba19d3d1dcd2d41bbb331102cde2032ed5e811737d07c5e89",
+    "teacher_rollouts.jsonl": "630b44143fb0c806d88252f9eba065ffa011004671bc6c3005acab27dac6e98d"
+  },
+  "lengths": {
+    "clinical": {
+      "max": 2965,
+      "n": 4893,
+      "tokens": 5072313
+    },
+    "offline": {
+      "max": 7746,
+      "n": 2106,
+      "tokens": 4871100
+    },
+    "replay": {
+      "bound_tokens": 2425711,
+      "max": 7046,
+      "n": 588,
+      "tool_replies": 3843
+    },
+    "retention": {
+      "max": 704,
+      "n": 256,
+      "tokens": 32593
+    },
+    "sft": {
+      "max": 7822,
+      "n": 3478,
+      "tokens": 7861697
+    }
+  },
+  "letters": [
+    32,
+    33,
+    34,
+    35
+  ],
+  "lora": {
+    "attention": 120,
+    "gates": 144,
+    "parameters": 14942208
+  },
+  "max_length": 12288,
+  "maximum": 7822,
+  "model": "thinkingmachines/Inkling-2-Mini-Base",
+  "modes": {
+    "agent": 273,
+    "closed_book": 954,
+    "evidence_selective": 2251
+  },
+  "pairs": 1053,
+  "panels": {
+    "dev_s25": {
+      "alias_overlap": 0,
+      "groups": 240,
+      "rows": 857,
+      "trial_overlap": 0,
+      "trials": 240
+    },
+    "live_2026_34": {
+      "alias_overlap": 0,
+      "groups": 34,
+      "rows": 34,
+      "trial_overlap": 0,
+      "trials": 34
+    },
+    "test_fall26": {
+      "alias_overlap": 0,
+      "groups": 140,
+      "rows": 436,
+      "trial_overlap": 0,
+      "trials": 141
+    },
+    "test_s26": {
+      "alias_overlap": 0,
+      "groups": 107,
+      "rows": 304,
+      "trial_overlap": 0,
+      "trials": 107
+    }
+  },
+  "policy_counts": {
+    "WC-01": 2,
+    "WC-02": 11,
+    "WC-03": 11,
+    "WC-04": 1,
+    "WC-05": 58,
+    "WC-06": 477,
+    "WC-07": 22,
+    "WC-08": 1
+  },
+  "post_dec3_rows": 0,
+  "protected_ids_checked": 6922,
+  "restricted_name_hits": 0,
+  "retention": "fixed 256 MMLU questions",
+  "revision": "b733a3f3232b24bf3f8015d80ca16705d972d40a",
+  "secret_hits": 0,
+  "seed_variation": "per-example answer permutations, fixed model",
+  "sources": {
+    "AG": 1781,
+    "AK": 273,
+    "Y": 1424
+  },
+  "stage2": "frozen SFT reference contrasts then fresh policy draws over dated replay",
+  "tags": {
+    "deep_multi_hop": 49,
+    "distraction_resistance": 128,
+    "high_brier": 454,
+    "wc_violation": 528
+  },
+  "tokenizer_sha256": "7f332727f9a3f093dd452a39cc978e6757627e5dad1b0673aa4e75174f236dd6",
+  "truncated": 0,
+  "v4_pairs": 1051,
+  "v4_sha256": "fe5bb000ae8c9b11c837640a3206b18df55aedf318acb714ad3aa72b2496dd82"
+}
