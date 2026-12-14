@@ -1,0 +1,56 @@
+{
+  "launches_counted": 30,
+  "launches_truncated": 0,
+  "per_point": [
+    {
+      "key": "1024x1",
+      "point": "seq 1k, batch 1",
+      "repeats_per_side": 3,
+      "revised_s": 85.1,
+      "saved_pct": 4.7,
+      "saved_s": 4.2,
+      "stock_s": 89.3
+    },
+    {
+      "key": "1024x7",
+      "point": "seq 1k, batch 7",
+      "repeats_per_side": 3,
+      "revised_s": 113.3,
+      "saved_pct": 62.2,
+      "saved_s": 186.7,
+      "stock_s": 300.0
+    },
+    {
+      "key": "2048x1",
+      "point": "seq 2k, batch 1",
+      "repeats_per_side": 3,
+      "revised_s": 92.0,
+      "saved_pct": 5.5,
+      "saved_s": 5.4,
+      "stock_s": 97.4
+    },
+    {
+      "key": "2048x3",
+      "point": "seq 2k, batch 3",
+      "repeats_per_side": 3,
+      "revised_s": 108.6,
+      "saved_pct": 61.0,
+      "saved_s": 170.0,
+      "stock_s": 278.6
+    },
+    {
+      "key": "4096x1",
+      "point": "seq 4k, batch 1",
+      "repeats_per_side": 3,
+      "revised_s": 101.4,
+      "saved_pct": 68.1,
+      "saved_s": 216.4,
+      "stock_s": 317.8
+    }
+  ],
+  "revised_s": 500.4,
+  "saved_pct": 53.8,
+  "saved_s": 582.7,
+  "shared_workloads": 5,
+  "stock_s": 1083.1
+}

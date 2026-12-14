@@ -1,0 +1,26 @@
+muse-glimmer-30b-data-processing-cpu16: base 12fac07e1422, head 49bc07bd9dcd
+CPU only: 16 map workers on CPUs 144-159
+point                          base rows/s         head rows/s  speedup  checks
+whole sample                       3,637.8            32,289.3    8.876  inputs ok, batch_digests ok, cold_launches ok, whole_launch ok
+gain (geometric mean over 1 of 1 points): 8.876 (+787.6%, 1 points outside noise)
+
+result:
+  metric: rows per second over the whole pinned text sample, on 16 pinned CPUs
+  unit: rows/s
+  repeats: 3
+  baseline: 3637.8
+  value: 32289.3
+  conditions: 'reference row muse-glimmer-30b-data-processing-cpu16 (scripts/benchmarks/reference/rows.yaml), CPU only, 16
+    map workers on CPUs 144-159, a cold run of the whole sample per launch, one discarded warm-up launch per side, 3 interleaved
+    repeats per side, base 12fac07e14228bdd873c2dd06283f4f0325bb36f, gain 8.8760 (+787.60%): the geometric mean of the speedups
+    of the 1 points both sides fit, a point within noise counted as 1.0 (none). Not measured: none. Checks passed on every
+    repeat: inputs, batch_digests, cold_launches, whole_launch. Seconds from launch to exit, the median base/head and the
+    head''s warm-up launch: whole sample 82.2/58.5, 59.9. Seconds the head''s median saves in the clock and from launch to
+    exit: whole sample 24.4/23.7. The head''s warm-up launch in the clock over its measured median: whole sample 1.02. CPU
+    seconds in the clock per pinned CPU and second, the median base/head: whole sample 0.67/0.22 by process tree, 0.67/0.22
+    by cgroup.'
+  points:
+  - label: whole sample
+    baseline: 3637.8
+    value: 32289.3
+

@@ -1,0 +1,50 @@
+{
+  "missing": [],
+  "pair_sha256": "85add10bfc9ea32714b5dc2a634fed2f2f9136da8d6543bd2c75b0ef86aaabfd",
+  "phases": {
+    "data-processing": {
+      "device": "16 CPUs",
+      "gain": 8.876009041007428,
+      "measured": 1,
+      "model": "meta-models/Muse-Glimmer-30B",
+      "rate": 32289.312237649337,
+      "ref": 3637.818763869184,
+      "repeats": 3,
+      "report": "b0e3b6fd8ea31f3e68192b8a3dfd763d486921055372e19ab2099e8240527417",
+      "revision": "49bc07bd9dcd980b275af3660e81516ea14fef5b",
+      "row": "muse-glimmer-30b-data-processing-cpu16",
+      "sha256": "b5e3e5c5e5112e3f367a69c31b85e85d9fafb8556fe43c8a77f89cc8e9c68209",
+      "total": 1
+    },
+    "sft": {
+      "device": "8 × NVIDIA H100 80GB HBM3",
+      "gain": 4.02448098251136,
+      "measured": 5,
+      "model": "meta-models/Muse-Glimmer-30B",
+      "rate": 1810.8,
+      "ref": 449.9,
+      "repeats": 3,
+      "report": "4ed37f47742e0bd9432052fceba82b6abc2a3da689a6d245eacb5af580969f36",
+      "revision": "49bc07bd9dcd980b275af3660e81516ea14fef5b",
+      "row": "muse-glimmer-30b-sft-tp2",
+      "sha256": "ca099480bad21ee9c32f2db9780d15e665896fe812a98368a7156c4b2415d413",
+      "total": 8
+    },
+    "tokenization": {
+      "device": "16 CPUs",
+      "gain": 4.365973295979159,
+      "measured": 1,
+      "model": "meta-models/Muse-Glimmer-30B",
+      "rate": 16874577.48000699,
+      "ref": 3865020.7722405503,
+      "repeats": 3,
+      "report": "bdfaad71d21bcf8dcc5cdc0853eef091553ab7cd8e790c93914256c9b1b545fd",
+      "revision": "49bc07bd9dcd980b275af3660e81516ea14fef5b",
+      "row": "muse-glimmer-30b-tokenization-cpu16",
+      "sha256": "f2f257f95960b088a8ff5d05bf9d716e6a41c012d57f1f42267cc25442651fb5",
+      "total": 1
+    }
+  },
+  "revision": "49bc07bd9dcd980b275af3660e81516ea14fef5b",
+  "status": "VERIFIED_RECEIPT"
+}
